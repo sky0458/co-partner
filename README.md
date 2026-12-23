@@ -146,3 +146,5 @@ Global shared resource authority: set CO_PARTNER_TRUSTED_RESOURCES_FILE to a can
 Before upgrading to migration 0007, stop all pre-0007 binaries and operator CLI processes; those earlier binaries do not understand resource registry generations. Thereafter generation CAS fences stale instances at every business transaction, including trusted principal provisioning.
 
 [中文部署与正式验收操作手册](docs/feat/sdlc-loop-foundation/20261223/deployment-runbook.zh-CN.md) describes the remaining actual environment, credentials/authorization, external-provider and deployment verification; it is not a claim that those operations were performed.
+
+See also [受信部署占位配置样例（无真实凭据）](docs/feat/sdlc-loop-foundation/20261223/deployment-config.example.zh-CN.md); actual target deployment requires authorization and environment-specific validation.
