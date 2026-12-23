@@ -1,0 +1,157 @@
+//! Native SQLite connection settings, migration and integrity checks.
+
+use std::{path::Path, time::Duration};
+
+use sqlx::{
+    migrate::Migrator,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    SqlitePool,
+};
+
+static MIGRATIONS: Migrator = sqlx::migrate!("../../migrations/sqlite");
+
+/// Database startup and diagnostic errors; no SQL or credentials are returned to an API client.
+#[derive(Debug)]
+pub enum SqliteOpenError {
+    /// A non-file/invalid database path.
+    InvalidPath,
+    /// Native connection/settings failure.
+    Database(sqlx::Error),
+    /// SQLx versioned schema migration failure.
+    Migration(sqlx::migrate::MigrateError),
+    /// SQLite version, schema, durability or integrity check failed.
+    Unhealthy,
+}
+
+impl From<sqlx::Error> for SqliteOpenError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Observed database configuration and integrity, sampled on a reserved connection.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SqliteHealth {
+    /// Native engine version used by SQLx.
+    pub version: String,
+    /// Application tables, excluding SQLx metadata and SQLite internal tables.
+    pub table_count: i64,
+    /// Native journal mode (must be WAL).
+    pub journal_mode: String,
+    /// Native synchronous level (2 = FULL).
+    pub synchronous: i64,
+    /// Native foreign key enforcement.
+    pub foreign_keys: bool,
+    /// Busy timeout in milliseconds.
+    pub busy_timeout_ms: i64,
+    /// Native JSON/FK/integrity checks.
+    pub checks_passed: bool,
+}
+
+/// Owns the production SQLite pool. No database handle crosses business-layer boundaries.
+#[derive(Clone)]
+pub struct SqliteRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteRepository {
+    /// Open a real local database file, run versioned migrations and refuse unhealthy settings.
+    pub async fn open(path: &Path) -> Result<Self, SqliteOpenError> {
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            return Err(SqliteOpenError::InvalidPath);
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        // SQLite serializes writers; this modest pool permits independent readers without
+        // implying multiple concurrent write transactions.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options)
+            .await?;
+        let repository = Self { pool };
+        // SQLite STRICT requires 3.37+. Check before migration to give a stable startup failure.
+        let version = sqlx::query_scalar::<_, String>("SELECT sqlite_version()")
+            .fetch_one(&repository.pool)
+            .await?;
+        if !supported_version(&version) {
+            repository.close().await;
+            return Err(SqliteOpenError::Unhealthy);
+        }
+        if let Err(error) = MIGRATIONS.run(&repository.pool).await {
+            repository.close().await;
+            return Err(SqliteOpenError::Migration(error));
+        }
+        let health = repository.health().await?;
+        if health.table_count != 24
+            || health.journal_mode != "wal"
+            || health.synchronous != 2
+            || !health.foreign_keys
+            || health.busy_timeout_ms != 5_000
+            || !health.checks_passed
+        {
+            repository.close().await;
+            return Err(SqliteOpenError::Unhealthy);
+        }
+        Ok(repository)
+    }
+
+    /// Inspect actual native settings and validate schema integrity without changing records.
+    pub async fn health(&self) -> Result<SqliteHealth, SqliteOpenError> {
+        let mut conn = self.pool.acquire().await?;
+        let version = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let table_count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
+        ).fetch_one(&mut *conn).await?;
+        let journal_mode = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await?;
+        let synchronous = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *conn)
+            .await?;
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *conn)
+            .await?;
+        let busy_timeout_ms = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut *conn)
+            .await?;
+        let valid_json: i64 = sqlx::query_scalar("SELECT json_valid('{}')")
+            .fetch_one(&mut *conn)
+            .await?;
+        let foreign_key_violation = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some();
+        let integrity = sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+            .fetch_all(&mut *conn)
+            .await?;
+        Ok(SqliteHealth {
+            version,
+            table_count,
+            journal_mode,
+            synchronous,
+            foreign_keys: foreign_keys == 1,
+            busy_timeout_ms,
+            checks_passed: valid_json == 1
+                && !foreign_key_violation
+                && integrity.as_slice() == ["ok"],
+        })
+    }
+
+    /// Close the pool and wait for its connections to return.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+fn supported_version(version: &str) -> bool {
+    let components: Vec<_> = version.split('.').map(str::parse::<u32>).collect();
+    matches!(components.as_slice(), [Ok(major), Ok(minor), ..] if (*major, *minor) >= (3, 37))
+}

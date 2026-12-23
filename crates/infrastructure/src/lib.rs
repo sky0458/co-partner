@@ -18,3 +18,6 @@ pub trait RequirementRepository: Send + Sync {
         requirement: Requirement,
     ) -> Result<Requirement, RequirementError>;
 }
+
+mod sqlite;
+pub use sqlite::{SqliteHealth, SqliteOpenError, SqliteRepository};

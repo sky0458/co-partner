@@ -49,7 +49,7 @@ outputSchema 对 success/error 做互斥约束；result 为表中定义的 DTO�
 | WorkItem | id, run_id, plan_key, title, instructions, criterion_ids[], dependency_ids[], allowed_paths[], required_capabilities[], resource_keys[], role (CHANGE/ANCHOR), phase, state, blocked_reason?, paused_from?, priority, attempt_counts, candidate_sha?, candidate_epoch, revision, available_at, active_execution_id? |
 | Execution | id, work_item_id, phase, attempt_no, fence, actor_id, engine?, model_label?, state, leased_at, lease_expires_at, heartbeat_seq, last_heartbeat_at?, candidate_epoch?, candidate_sha?, external_ref?, outcome_code?, summary?, ended_at? |
 | Assignment | project, policy（冻结版本）, requirement_version, run, work_item, dependency_outputs[{work_item_id,sha}], unresolved_findings[], resolved_decisions[], execution, workspace_spec{repository_url,target_ref,base_sha,work_ref,allowed_paths}, lease_expires_at；不返回凭据 |
-| Evidence | id, item_id, execution_id?, candidate_epoch, candidate_sha, kind, source, check_key?, external_ref?, uri?, sha256?, conclusion, metadata, verification, verified_by?, verified_at?, created_at |
+| Evidence | id, item_id, execution_id?, candidate_epoch, candidate_sha, kind, source, check_key?, external_ref?, uri?, sha256?, conclusion, metadata, verification, provider_subject?, provider_revision?, verified_by?, verified_at?, created_at |
 | Review | id, execution_id, work_item_id, candidate_epoch, target_sha, reviewer_id, verdict, summary, criterion_results[{criterion_id,conclusion,evidence_ids[]}], finding_ids[], resolved_finding_ids[], created_at |
 | Finding | id, review_id, severity, fingerprint, location?, description, reproduction?, status, resolution_review_id?, resolution_sha? |
 | Decision | id, run_id, item_id?, question, options[{id,label}], allow_free_text, status, response?, requested_by, resolved_by?, revision, created_at, resolved_at? |
@@ -140,6 +140,36 @@ Evidence.kind: COMMIT / TEST / CI / LOG / BUILD / ARTIFACT / RECONCILIATION / DE
 另有 `co_partner_audit_list(P,L,aggregate_type?,aggregate_id?,after_seq?) -> List<AuditEvent>`（授权成员），为增量监控与故障追踪；不公开认证信息、正文和敏感日志。总计 41 个工具（含审计）。首阶段按能力分批暴露；tools/list 不宣称未实现的能力；实际部署不暴露空壳接口。内部 reaper、外部 manager listener、对账 worker 经 entry -> service 调用相同用例，不额外开放任意状态修改。
 
 Review verdict=APPROVE / REQUEST_CHANGES；REQUEST_CHANGES 必须描述至少一项可行动 finding。APPROVE 必须覆盖节点全部负责的 criterion（anchor 覆盖整份冻结需求），criterion conclusion=PASS/FAIL/UNKNOWN，每个 PASS 引用适用证据或独立审核依据；FAIL/UNKNOWN 不得当作通过。severity=BLOCKER/HIGH/MEDIUM/LOW/INFO，阻断级别由冻结策略规定，默认 BLOCKER/HIGH；阻断 finding 只能由独立复审确认关闭。APPROVE 如仍有阻断缺陷、缺少必需 evidence 或审查人数不足，则拒绝通过门禁；允许当前合规独立审查记为 APPROVE 但继续 REVIEW 等待其他身份，不提前完成 WorkItem。
+
+### 3.1 常见字段中文释义与可信证据补充
+
+| 字段 | 中文业务含义 |
+|---|---|
+| project_id / requirement_id / run_id / work_item_id / execution_id | 项目、稳定需求、冻结运行轮次、任务节点、执行尝试 UUID；各自独立，不可混用 |
+| idempotency_key / expected_revision | 同一业务意图的重试键 / 聚合预期修订号；与内容版本不同 |
+| principal_id / owner_principal_id / actor_id / reviewer_id | 认证主体、项目所有者、实际调用者、独立审查者；不接受自报身份提升权限 |
+| slug / name / repository_url / target_ref | 项目标识、名称、绑定代码仓库、Git 目标引用 |
+| policy / policy_version / enabled / reason | 业务策略、不可变策略版本、启用标志、操作原因 |
+| version / head_version / requirement_version / run_no / rerun_from | 不可变内容版本、当前版本、冻结运行版本、运行轮次、重运行来源 |
+| title / body_markdown / external_ref / priority | 标题、需求正文、外部引用、调度优先级（0～100） |
+| acceptance_criteria / references / criterion_ids / criterion_results | 验收标准、授权引用、任务负责验收 ID、逐项核验结论 |
+| plan / plan_key / delivery_key / depends_on / dependency_outputs | 冻结 DAG 计划、节点键、唯一交付节点、依赖边、前置候选输出 |
+| allowed_paths / required_capabilities / resource_keys | 允许仓库路径、所需能力、规范排他资源键 |
+| phase / state / status / blocked_reason / paused_from | 执行阶段、独立状态、派生或对应状态筛选、阻塞原因、暂停原状态 |
+| engine / model_label / capabilities | 登记执行引擎、非身份模型标签、登记能力 |
+| fence / attempt_no / lease_seconds / lease_expires_at / heartbeat_seq | 单调栅栏令牌、阶段尝试序号、租约时长秒数、服务端到期 UTC 时刻、心跳序号 |
+| progress_summary / summary / outcome / outcome_code / failure_code | 进度摘要、结果摘要、业务结果及分类、失败类别 |
+| base_sha / candidate_sha / candidate_epoch / target_sha / expected_target_sha / observed_sha | 基准完整 SHA、候选完整 SHA、候选轮次、审查目标、授权预期交付目标、远端实际观察 SHA |
+| evidence_id / evidence_ids / kind / source / check_key / sha256 / uri / metadata | 证据标识及关联集合、类型、真实来源、检查标识、内容摘要、授权引用、脱敏元数据 |
+| verification / source_check_ref / provider_subject / provider_revision | 可信来源核验状态、核验凭证、提供方稳定检查对象、经提供方核验的有序版本 |
+| verdict / findings / severity / fingerprint / location / description / reproduction / resolved_finding_ids | 审查结论、缺陷集合、严重度、稳定指纹、位置、描述、复现、复审关闭项 |
+| decision_id / question / options / allow_free_text / option_id / free_text | 人工决策、问题、备选项、是否自由回答、所选项或自由回答（二选一） |
+| delivery_id / mode / observed_sha / external_ref | 交付意图、授权交付模式、可信实际 SHA、外部系统引用 |
+| limit / cursor / updated_since / after_seq / aggregate_type / aggregate_id | 有界分页大小、签名不透明游标、更新时间筛选、审计序号、聚合类型与标识 |
+| claimed / assignment / retry_after_ms / eligible_only | 是否领到任务、冻结执行上下文、退避毫秒数、仅筛选可能可领取项 |
+| api_version / request_id / server_time / ok / result / error | 业务契约版本、请求关联标识、服务器时间、成功标志、业务结果、结构化错误 |
+
+详细数据库字段及枚举中文业务含义、类型、可空性、默认值、约束见 [中文数据字典](data-dictionary.zh-CN.md)。证据的 provider_subject 与 provider_revision 只能由可信 manager/核验路径派生，不新增客户端自行声明“最新”的参数。不支持有序来源时不得假设后到 PASS 更新；必须对账。交付确认及独立审查遵循工作流 §7.1 的累计贡献者和再次核验不变量。
 
 ## 4. 业务错误码全集（稳定机器可读）
 

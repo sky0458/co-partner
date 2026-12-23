@@ -91,6 +91,10 @@ def main():
         winner = conn.execute("SELECT id FROM executions WHERE project_id='a' AND state='LEASED'").fetchone()[0]
         conn.execute("INSERT INTO resource_reservations VALUES ('res1','a',?,'deploy-target',0,NULL,NULL)",(winner,))
         rejected(conn,"INSERT INTO resource_reservations VALUES ('res2','a',?,'deploy-target',0,NULL,NULL)",(winner,))
+        insert_execution(conn,"shared-other-project",1,1,item="item-b",project="b")
+        rejected(conn,"INSERT INTO resource_reservations VALUES ('res-cross','b','shared-other-project','deploy-target',0,NULL,NULL)")
+        conn.execute("INSERT INTO resource_reservations VALUES ('res-distinct','b','shared-other-project','project:b:worktree',0,NULL,NULL)")
+
         conn.execute("UPDATE executions SET state='EXPIRED',ended_at_ms=300000,reconciliation_state='PENDING' WHERE id=?",(winner,))
         # Expiry does not release the reservation: second claim may exist only for the physical
         # attempt index test; the application domain must prevent it until reconciliation.
@@ -104,7 +108,7 @@ def main():
         assert reopened.execute("SELECT count(*) FROM executions WHERE project_id='a'").fetchone()[0]==2
         assert reopened.execute("SELECT count(*) FROM idempotency_receipts").fetchone()[0]==1
         reopened.close()
-        print(f"SQLite {sqlite3.sqlite_version}: {table_count} tables; DDL/FK/CHECK/unique/reopen checks passed; 32 concurrent inserts -> {successful} live attempt.")
+        print(f"SQLite {sqlite3.sqlite_version}: {table_count} tables; DDL/FK/CHECK/unique/reopen checks passed; 32 candidate inserts (8 workers; not real claim) -> {successful} live attempt.")
 
 
 if __name__ == "__main__":

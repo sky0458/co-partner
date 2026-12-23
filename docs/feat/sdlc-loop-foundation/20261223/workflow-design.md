@@ -115,6 +115,14 @@ delivery_confirm 只能针对当前授权记录；ACCEPTED 需模式对应 evide
 
 表中多 Domain 对应由其 service 顺序编排，不意味着任何一个 Domain 调另一个 Domain；Infrastructure 名称是能力分类，不强制一表一 crate。一组强耦合不变量由同一个 Domain aggregate 判断；例如 claim/report 的事务原子边界由 ExecutionDomain 通过一个事务型 repository port 执行原子命令，service 先协调其他 domain 获取受信任快照，然后在事务内再次 CAS/校验，避免跨库事务假象。跨聚合写入要求同一事务：使用共享的技术性 TransactionScope（无 SQLx 类型、业务层不直接访问数据库）；service 通过 Domain 暴露的事务用例边界组织同一个 scope，domain 只将 scope 传给自己的 repository。具体连接由 Infrastructure 事务 runner 管理，不能让 service 依赖 repo/manager 或绕过四层。实施时若无法证明共享 scope 的边界安全，将强耦合操作收敛为单一 domain 命令+原子 repository port，不添加同层调用和间接重导出。
 
+## 7.1 独立审查补充的门禁不变量
+
+- **累计贡献者**：候选的贡献主体集合由本项历次已纳入代码的候选及递归纳入的依赖候选记录生成；保守地包括历次开发者。A 开发、B 修复继承 A 内容，A 不得承担独立审查。Anchor 对其整合的全部祖先输出同样递归校验，不只比较末次 developer。不能用客户端自报作者或 Git display name 作为身份。
+- **可信 Git 候选**：实际启动前核验 base SHA 的仓库与引用；开发成功后真实 Git manager 核验候选存在，属于该项目仓库及分配的 work_ref，包含冻结基准和纳入的前置输出；实际 diff 必须在允许路径内。若 manager 暂未接入，只能处于待核验/阻塞，不能认定已满足验证与交付门禁。
+- **证据先后**：同一可信提供方的同一检查对象用其稳定 subject + 经核验的有序 revision 比较；客户端提交时间及 id 不代表提供方新旧。更新的可信 FAIL/UNKNOWN 立即阻止该门禁，迟到旧 PASS 不能覆盖。若无法获得可信排序或存在同版本矛盾，必须对账后才可通过；不同提供方检查不得互相覆盖。
+- **交付重新核验**：delivery_prepare 仅记录授权意图。真正外部操作前与 delivery_confirm 时再次核验当前 epoch/SHA、最新可信 CI/Evidence、审查、未解决缺陷、目标引用的预期 SHA、项目启用与当前授权；任一不成立不得标记 DONE。若外部操作已经发生，保留事实和证据，转入对账/阻塞，不宣称回滚或成功。
+- **资源键作用域**：占用键采用全局规范键。项目私有资源使用包含项目 UUID 的命名空间，共享仓库或部署目标使用统一、不可由请求任意指定的规范 ID；不同项目同一真实资源必须争用同一全局唯一索引；独立工作树不因共用仓库而被无谓串行。失效执行未核实停止，不释放占用。
+
 ## 8. TDD 与验收矩阵（每条有公共接口/数据库/端到端证据）
 
 | 编号 | 场景 | 必须成立 |

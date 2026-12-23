@@ -31,7 +31,7 @@ project / actor / business aggregate --< audit_event
 actor + project scope + tool + key -- idempotency_receipt
 ```
 
-每个 project 绑定单一 repository_url、target_ref（注册后不可变；多个仓库通过多个 Project 管理）；跨仓依赖/组织级身份与跨主机数据库不在首版。全局 principal 由可信身份提供者/部署预配，executor profile 只能由管理员登记，不能从请求字段自认身份。Project 的业务策略为版本化 snapshot，不将当前项目策略覆盖历史 run。各表以 project_id 建立复合外键，防止跨租户的记录关联，即使 globally unique ID 已存在。
+完整逐列中文数据字典见 [数据字典](data-dictionary.zh-CN.md)，由实际 DDL 自动生成并在 CI 核对。每个 project 绑定单一 repository_url、target_ref（注册后不可变；多个仓库通过多个 Project 管理）；跨仓依赖/组织级身份与跨主机数据库不在首版。全局 principal 由可信身份提供者/部署预配，executor profile 只能由管理员登记，不能从请求字段自认身份。Project 的业务策略为版本化 snapshot，不将当前项目策略覆盖历史 run。各表以 project_id 建立复合外键，防止跨租户的记录关联，即使 globally unique ID 已存在。
 
 ## 3. 数据字典（24 表）
 
@@ -51,8 +51,8 @@ actor + project scope + tool + key -- idempotency_receipt
 | work_item_dependencies | 同 run 内有向边 (item,depends_on)，主键去重、反向索引；无环与 anchor 可达性由 plan domain 验证 |
 | executions | 一次阶段尝试：item、phase、attempt_no、fence、认证 principal、能力标签快照、lease start/expiry/hard deadline、heartbeat seq、候选快照、工作分支、结果、对账状态 |
 | candidates | (item,epoch) 不可变 SHA、开发 execution、贡献者、时间；同 item 当前 epoch/SHA 指针 |
-| resource_reservations | 外部排他资源占用，execution、resource_key、释放时间/原因；未释放 key 唯一 |
-| evidence | 候选 epoch/SHA + item + 可选 execution、kind、check_key、来源、URI/摘要、conclusion、verification、可信验证者及来源核验引用 |
+| resource_reservations | 外部排他资源占用，execution、resource_key、释放时间/原因；全局规范 resource_key 未释放时唯一（项目私有资源有项目命名空间） |
+| evidence | 候选 epoch/SHA + item + 可选 execution、kind、check_key、来源、URI/摘要、conclusion、verification、可信验证者、来源核验引用、提供方稳定检查标识 provider_subject 与可信顺序 provider_revision |
 | reviews | 绑定 candidate target SHA、独立 reviewer、执行、结论、摘要及 criterion_results；execution 唯一 |
 | findings | 稳定 fingerprint、原始 review、级别、位置、复现、未解决/已解决、复审记录及修复 SHA |
 | review_finding_links | 每次审查报告/解决的缺陷关系，保留重复发现历史但避免重复有效阻断项 |
