@@ -4393,17 +4393,46 @@ impl ControlDomain {
                 }
                 let prior = w.paused_from.take().unwrap_or(w.state.clone());
                 if prior == "BLOCKED" {
-                    return Err(error(
-                        ErrorCode::InvalidTransition,
-                        "Blocked reason must be resolved by its dedicated workflow.",
-                    ));
-                }
-                w.state = if prior == "RETRY_WAIT" && w.available_at_ms > context.now {
-                    "RETRY_WAIT"
+                    if w.block_reason.as_deref() == Some("RETRY_POLICY_CONFLICT") {
+                        let frozen = policy_dto(
+                            &tx.policy(&w.project_id, run.policy_version)
+                                .await?
+                                .ok_or_else(internal)?,
+                        )?
+                        .policy;
+                        let project = tx.project(&w.project_id).await?.ok_or_else(not_found)?;
+                        let current = policy_dto(
+                            &tx.policy(&w.project_id, project.policy_version)
+                                .await?
+                                .ok_or_else(internal)?,
+                        )?
+                        .policy;
+                        let base = frozen.retry.base_seconds.max(current.retry.base_seconds);
+                        if base > frozen.retry.max_seconds.min(current.retry.max_seconds) {
+                            return Err(error(
+                                ErrorCode::InvalidTransition,
+                                "Retry policy windows remain incompatible.",
+                            ));
+                        }
+                        w.state = "RETRY_WAIT".into();
+                        w.available_at_ms = context.now + i64::from(base) * 1000;
+                        w.block_reason = Some("RETRY_AUTHORIZED".into());
+                    } else if w.state == "PAUSED" {
+                        w.state = "BLOCKED".into();
+                    } else {
+                        return Err(error(
+                            ErrorCode::InvalidTransition,
+                            "Blocked reason must be resolved by its dedicated workflow.",
+                        ));
+                    }
                 } else {
-                    "QUEUED"
+                    w.state = if prior == "RETRY_WAIT" && w.available_at_ms > context.now {
+                        "RETRY_WAIT"
+                    } else {
+                        "QUEUED"
+                    }
+                    .into();
                 }
-                .into();
                 w.revision += 1;
                 if !tx.set_work_control(&w, expected, context.now, None).await? {
                     return Err(conflict(expected));
@@ -5051,7 +5080,6 @@ impl ControlDomain {
                     .await?
                     .ok_or_else(internal)?;
                 if run.state != "ACTIVE"
-                    || !run.base_verified
                     || tx
                         .dependency_outputs(&r.project_id, &r.run_id, &r.id)
                         .await?

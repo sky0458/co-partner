@@ -887,6 +887,9 @@ fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
     )
 }
 
+const REQUIREMENT_UPDATED: &str = "MAX(r.updated_at_ms,COALESCE((SELECT MAX(MAX(x.updated_at_ms,COALESCE((SELECT MAX(w.updated_at_ms) FROM work_items w WHERE w.project_id=x.project_id AND w.run_id=x.id),0))) FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version),0))";
+const REQUIREMENT_COLUMNS: &str =
+    "r.id,r.project_id,r.external_ref,r.head_version,r.revision,r.created_by,r.created_at_ms";
 const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution, EXISTS(SELECT 1 FROM run_base_proofs b WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.base_sha=r.base_sha) AS base_verified FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
 
 #[async_trait]
@@ -907,7 +910,16 @@ impl ControlTransaction for SqliteControlTransaction {
         after: &PagePosition,
         limit: i64,
     ) -> ControlResult<Vec<RequirementRow>> {
-        sqlx::query("SELECT r.* FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version WHERE r.project_id=? AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR r.updated_at_ms>=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?").bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
+        let status = f.status.map(|v| match v {
+            co_partner_contracts::v1::RequirementStatus::Draft => "DRAFT",
+            co_partner_contracts::v1::RequirementStatus::Ready => "READY",
+            co_partner_contracts::v1::RequirementStatus::Active => "ACTIVE",
+            co_partner_contracts::v1::RequirementStatus::Paused => "PAUSED",
+            co_partner_contracts::v1::RequirementStatus::Cancelling => "CANCELLING",
+            co_partner_contracts::v1::RequirementStatus::Cancelled => "CANCELLED",
+            co_partner_contracts::v1::RequirementStatus::Done => "DONE",
+        });
+        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
     }
     async fn versions_page(
         &mut self,
@@ -1279,7 +1291,7 @@ impl ControlTransaction for SqliteControlTransaction {
         project: &str,
         id: &str,
     ) -> ControlResult<Option<RequirementRow>> {
-        sqlx::query("SELECT * FROM requirements WHERE project_id=? AND id=?")
+        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r WHERE r.project_id=? AND r.id=?"))
             .bind(project)
             .bind(id)
             .fetch_optional(&mut *self.tx)

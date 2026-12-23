@@ -61,6 +61,8 @@ CREATE TABLE principals (
 ```
 
 **索引：**
+- `ix_principal_page`：认证主体创建时间与标识分页。
+  `CREATE INDEX ix_principal_page ON principals(created_at_ms,id)`
 - `sqlite_autoindex_principals_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_principals_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 
@@ -148,6 +150,8 @@ CREATE TABLE projects (
 ```
 
 **索引：**
+- `ix_project_page`：项目全局稳定创建时间与标识分页。
+  `CREATE INDEX ix_project_page ON projects(created_at_ms,id)`
 - `sqlite_autoindex_projects_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_projects_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 
@@ -264,6 +268,8 @@ CREATE TABLE requirements (
 ```
 
 **索引：**
+- `ix_requirement_page`：需求按项目与创建时间稳定分页。
+  `CREATE INDEX ix_requirement_page ON requirements(project_id,created_at_ms,id)`
 - `ix_requirements_project`：项目需求按最近更新稳定分页。
   `CREATE INDEX ix_requirements_project ON requirements(project_id,updated_at_ms DESC,id)`
 - `sqlite_autoindex_requirements_1`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -535,6 +541,8 @@ CREATE TABLE work_items (
   `CREATE INDEX ix_claim_queue ON work_items(project_id,phase,priority DESC,available_at_ms,created_at_ms,id)     WHERE state IN ('QUEUED','RETRY_WAIT')`
 - `ix_item_run_state`：按运行与状态读取工作项。
   `CREATE INDEX ix_item_run_state ON work_items(project_id,run_id,state,id)`
+- `ix_work_page`：工作项按项目与创建时间稳定分页。
+  `CREATE INDEX ix_work_page ON work_items(project_id,created_at_ms,id)`
 - `sqlite_autoindex_work_items_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_work_items_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_work_items_3`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -689,6 +697,10 @@ CREATE TABLE executions (
   `CREATE INDEX ix_exec_reconcile ON executions(project_id,reconciliation_state,ended_at_ms) WHERE reconciliation_state='PENDING'`
 - `ix_execution_expiry`：扫描到期活跃执行。
   `CREATE INDEX ix_execution_expiry ON executions(lease_expires_at_ms,id) WHERE state IN ('LEASED','RUNNING')`
+- `ix_execution_latest`：任务最近执行按租约时间及栅栏顺序读取。
+  `CREATE INDEX ix_execution_latest ON executions(project_id,work_item_id,leased_at_ms DESC,fence DESC)`
+- `ix_execution_page`：执行记录按项目修订租约授予时间及标识分页。
+  `CREATE INDEX ix_execution_page ON executions(project_id,leased_at_ms,id)`
 - `sqlite_autoindex_executions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_executions_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_executions_3`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -880,6 +892,8 @@ CREATE TABLE evidence (
   `CREATE INDEX ix_evidence_execution ON evidence(project_id,execution_id,created_at_ms,id)`
 - `ix_evidence_gate`：寻找精确候选、门禁来源及可信版本的证据。
   `CREATE INDEX ix_evidence_gate ON evidence(project_id,work_item_id,candidate_epoch,candidate_sha,kind,check_key,verification,provider_subject,provider_revision,id)`
+- `ix_evidence_page`：证据按项目创建时间与标识分页。
+  `CREATE INDEX ix_evidence_page ON evidence(project_id,created_at_ms,id)`
 - `sqlite_autoindex_evidence_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_evidence_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_evidence_3`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -994,6 +1008,8 @@ CREATE TABLE reviews (
 **索引：**
 - `ix_review_gate`：按候选和独立审查主体筛查结论。
   `CREATE INDEX ix_review_gate ON reviews(project_id,work_item_id,candidate_epoch,target_sha,reviewer_id,verdict)`
+- `ix_review_page`：审查按项目创建时间与标识分页。
+  `CREATE INDEX ix_review_page ON reviews(project_id,created_at_ms,id)`
 - `sqlite_autoindex_reviews_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_reviews_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_reviews_3`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -1061,6 +1077,8 @@ CREATE TABLE findings (
 ```
 
 **索引：**
+- `ix_finding_page`：缺陷按项目创建时间与标识分页。
+  `CREATE INDEX ix_finding_page ON findings(project_id,created_at_ms,id)`
 - `ix_finding_status`：按工作项、状态、严重度筛选缺陷。
   `CREATE INDEX ix_finding_status ON findings(project_id,work_item_id,status,severity,id)`
 - `sqlite_autoindex_findings_1`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -1200,6 +1218,8 @@ CREATE TABLE decisions (
 ```
 
 **索引：**
+- `ix_decision_page`：决策按项目创建时间与标识分页。
+  `CREATE INDEX ix_decision_page ON decisions(project_id,created_at_ms,id)`
 - `ix_decision_run`：按运行和决策状态分页。
   `CREATE INDEX ix_decision_run ON decisions(project_id,run_id,state,created_at_ms,id)`
 - `sqlite_autoindex_decisions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
@@ -1286,6 +1306,8 @@ CREATE TABLE deliveries (
 ```
 
 **索引：**
+- `ix_delivery_page`：交付按项目、运行、创建时间与标识分页。
+  `CREATE INDEX ix_delivery_page ON deliveries(project_id,run_id,created_at_ms,id)`
 - `sqlite_autoindex_deliveries_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_deliveries_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_deliveries_3`：SQLite 根据主键/UNIQUE 约束自动创建。

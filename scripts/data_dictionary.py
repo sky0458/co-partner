@@ -213,6 +213,18 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "ix_project_page":"项目全局稳定创建时间与标识分页",
+    "ix_principal_page":"认证主体创建时间与标识分页",
+    "ix_requirement_page":"需求按项目与创建时间稳定分页",
+    "ix_work_page":"工作项按项目与创建时间稳定分页",
+    "ix_execution_page":"执行记录按项目修订租约授予时间及标识分页",
+    "ix_execution_latest":"任务最近执行按租约时间及栅栏顺序读取",
+    "ix_evidence_page":"证据按项目创建时间与标识分页",
+    "ix_review_page":"审查按项目创建时间与标识分页",
+    "ix_finding_page":"缺陷按项目创建时间与标识分页",
+    "ix_decision_page":"决策按项目创建时间与标识分页",
+    "ix_delivery_page":"交付按项目、运行、创建时间与标识分页",
+
     "ix_member_principal":"按主体查找未撤销的项目成员资格",
     "ix_requirements_project":"项目需求按最近更新稳定分页",
     "uq_active_requirement_run":"同一需求最多一个非终态运行",

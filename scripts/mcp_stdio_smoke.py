@@ -262,6 +262,8 @@ def main():
         claim={"project_id":project,"idempotency_key":key(14),
                "work_item_id":verified["result"]["work_items"][0]["id"],"phase":"DEVELOP","lease_seconds":300}
         with Client(binary,db,EXECUTOR) as worker:
+            hint=worker.tool("co_partner_work_item_list",{"project_id":project,"run_id":activated["result"]["run"]["id"],"eligible_only":True})
+            assert hint["ok"] and hint["result"]["items"][0]["id"]==activated["result"]["work_items"][0]["id"],hint
             denied=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(15)})
             assert denied["ok"] and not denied["result"]["claimed"],denied
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
@@ -288,7 +290,13 @@ def main():
             preattest={"project_id":project,"idempotency_key":key(124),"run_id":assignment["run"]["id"],"work_item_id":assignment["work_item"]["id"],"execution_id":assignment["execution"]["id"],"candidate_epoch":"0","kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"}
             assert not owner.tool("co_partner_evidence_attest",preattest)["ok"] # cannot pre-sign while active
             pc={"project_id":project,"idempotency_key":key(110),"expected_revision":assignment["run"]["revision"],"run_id":run,"reason":"maintenance"}
+            from datetime import datetime,timezone
+            import time
+            time.sleep(0.01)
+            since=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
             paused=owner.tool("co_partner_requirement_pause",pc)
+            incremental=owner.tool("co_partner_requirement_list",{"project_id":project,"updated_since":since,"status":"PAUSED"})
+            assert incremental["ok"] and any(r["id"]==req2 for r in incremental["result"]["items"]),incremental
             assert paused["ok"] and paused["result"]["state"]=="PAUSED",paused
             assert owner.tool("co_partner_requirement_pause",pc)==paused
             with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
@@ -712,6 +720,36 @@ def main():
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
+        # Incompatible frozen/current retry windows must block, never retry early.
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            retry_project=admin.tool("co_partner_project_register",{**registration,"idempotency_key":key(145),"slug":"retry-conflict"})["result"]["project"]["id"]
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
+            membership=owner.tool("co_partner_project_member_set",{"project_id":retry_project,"principal_id":FIXER,"idempotency_key":key(146),"expected_revision":"1","roles":["DEVELOPER"],"enabled":True,"reason":"maintenance"})
+            assert membership["ok"],membership
+            draft=owner.tool("co_partner_requirement_create",{**content,"project_id":retry_project,"idempotency_key":key(147),"external_ref":"conflict-fixture"})
+            act=owner.tool("co_partner_requirement_activate",{**proof_command,"project_id":retry_project,"idempotency_key":key(148),"requirement_id":draft["result"]["requirement"]["id"]})
+            assert act["ok"],act
+            wi=act["result"]["work_items"][0]["id"]
+            with Client(binary,db,FIXER,git_config=(registration["repository_url"],str(repo))) as worker:
+                a=worker.tool("co_partner_work_item_claim",{**claim,"project_id":retry_project,"idempotency_key":key(149),"work_item_id":wi})["result"]["assignment"]
+                x=a["execution"]
+                report=worker.tool("co_partner_execution_report",{"project_id":retry_project,"idempotency_key":key(150),"execution_id":x["id"],"fence":x["fence"],"outcome":"FAILED","summary":"fixture retry window","failure_code":"TRANSIENT"})
+                assert report["ok"],report
+            conflicting=policy()
+            conflicting["retry"]["base_seconds"]=1
+            conflicting["retry"]["max_seconds"]=5
+            updated=owner.tool("co_partner_project_policy_update",{"project_id":retry_project,"idempotency_key":key(151),"expected_revision":"2","policy":conflicting,"reason":"maintenance"})
+            assert updated["ok"],updated
+            stop=owner.tool("co_partner_evidence_attest",{**preattest,"project_id":retry_project,"idempotency_key":key(152),"run_id":a["run"]["id"],"work_item_id":wi,"execution_id":x["id"]})
+            assert stop["ok"],stop
+            rec=owner.tool("co_partner_execution_reconcile",{"project_id":retry_project,"idempotency_key":key(153),"execution_id":x["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"})
+            assert rec["ok"] and rec["result"]["work_item"]["state"]=="BLOCKED" and rec["result"]["work_item"]["blocked_reason"]=="RETRY_POLICY_CONFLICT",rec
+            resume={"project_id":retry_project,"idempotency_key":key(154),"work_item_id":wi,"expected_revision":rec["result"]["work_item"]["revision"],"reason":"maintenance"}
+            assert not owner.tool("co_partner_work_item_resume",resume)["ok"]
+            corrected=owner.tool("co_partner_project_policy_update",{"project_id":retry_project,"idempotency_key":key(155),"expected_revision":"3","policy":policy(),"reason":"maintenance"})
+            assert corrected["ok"],corrected
+            restarted=owner.tool("co_partner_work_item_resume",resume)
+            assert restarted["ok"] and restarted["result"]["state"]=="RETRY_WAIT",restarted
         print("MCP stdio 2025-11-25 initialize/tools/list/call: 41 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":

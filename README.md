@@ -4,7 +4,9 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Early development. Real local MCP stdio with SQLite is available for all 41 v1 tool names (local implementation; external adapter-dependent modes are deliberately unavailable). Durable task leases, candidate validation, independent review and manual owner acceptance are available in the isolated local trusted deployment. No live external execution-tool invocation, remote authenticated HTTP, verified merge/release adapter or automated delivery is available. Not ready for production deployment.
 
-## 0.1.3 独立审查与整改闭环 — 2026-12-24
+## 历史开发阶段快照（以下条目仅表示当时的实现状态）
+
+### 0.1.3 独立审查与整改闭环 — 2026-12-24
 - 独立审查发现→后继开发者领取缺陷和前候选→真实修复commit必须继承前候选→重新验证→累计贡献者排除→独立复审关闭阻断项→多人批准才DELIVER/APPROVED。
 - 审查批准前即时重核权威证据；同一provider版本矛盾持久CONFLICT，仅更高独立版本可恢复。项目依赖原始tree完全相同条目判为继承，自身越权改变不被豁免。
 - 当前真实核心工作流到APPROVED，交付与外部CI认证、其余接口尚未完成。
@@ -43,7 +45,7 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 - 本地 SQLite 强制 Linux 专用私有目录与当前账户私有文件，拒绝不安全模式及链接；其他平台 ACL 尚未实现，拒绝启动。
 - 独立 JSON Schema 2020-12 验证真实响应，补充字段限制；字节限制仍由 Domain 精确执行。
 
-## Version 0.1.3 — 2026-12-24
+## Historical development snapshots: 0.1.3 — 2026-12-24
 - RMCP 3.17.0 原生 JSON-RPC stdio 握手与五个真实工具，独立客户端跨进程验证 SQLite 幂等原始完整回执。
 - 启动检查拒绝伪装 SQLite 内建前缀的触发器，需求版本保留未修改验收项 ID。
 - 仅可信本地 OS 启动配置；非远程认证配置。
@@ -115,3 +117,5 @@ Normal stdio runtime requires only the Rust executable; Python is used for indep
 ### Read pagination and decision privacy
 
 Keyset cursors are ten-minute signed continuations of live reads, not a frozen snapshot; state or membership can change between pages. The eligible-only view is a hint; only claim establishes authorization and a lease. A filtered page may be sparse and still have a continuation. Decision questions/answers are bounded project business content, readable only by authorized project members; never place key material, credentials, or bearer tokens in them. An answer does not grant new system permissions; claims still recheck all policy and role boundaries.
+
+The requirement updated_since filter includes its current run and work-item updated timestamps; audit sequence is the lossless append-only incremental monitor. Eligible hints can include previously unverified Git bases for subsequent trusted-manager verification.
