@@ -1,0 +1,11 @@
+[package]
+name = "co-partner-domain"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.co-partner]
+layer = "domain"
+
+[dependencies]
+co-partner-contracts = { path = "../contracts" }
+co-partner-infrastructure = { path = "../infrastructure" }

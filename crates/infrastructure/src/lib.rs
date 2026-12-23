@@ -1,0 +1,20 @@
+//! Persistence and external system boundaries.
+#![forbid(unsafe_code)]
+
+use co_partner_contracts::{Requirement, RequirementError};
+
+/// Storage operations only. State transitions are owned by the domain layer.
+pub trait RequirementRepository: Send + Sync {
+    /// Insert exactly once, rejecting duplicate identifiers.
+    fn insert(&self, requirement: Requirement) -> Result<Requirement, RequirementError>;
+
+    /// Load a snapshot or return NotFound.
+    fn get(&self, id: &str) -> Result<Requirement, RequirementError>;
+
+    /// Atomically replace only if the stored optimistic revision equals the expected one.
+    fn replace_if_revision(
+        &self,
+        expected_revision: u64,
+        requirement: Requirement,
+    ) -> Result<Requirement, RequirementError>;
+}

@@ -1,0 +1,9 @@
+[package]
+name = "co-partner-contracts"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.co-partner]
+layer = "contract"
+
+[dependencies]
