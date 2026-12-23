@@ -41,6 +41,31 @@ async fn trusted_record_is_bound_to_exact_candidate_and_provider_version() {
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].provider_revision, 10);
     assert_eq!(latest[0].expectation.conclusion, "FAIL");
+    let mut conflict = record.clone();
+    conflict["provider_revision"] = json!(10);
+    let conflict_file = dir.path().join("conflicting.json");
+    fs::write(&conflict_file, serde_json::to_vec(&conflict).unwrap()).unwrap();
+    fs::set_permissions(&conflict_file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        manager
+            .latest(&[co_partner_infrastructure::EvidenceScope::from(&expected)])
+            .await
+            .unwrap()[0]
+            .expectation
+            .conclusion,
+        "CONFLICT"
+    );
+    conflict["provider_revision"] = json!(11);
+    fs::write(&conflict_file, serde_json::to_vec(&conflict).unwrap()).unwrap();
+    assert_eq!(
+        manager
+            .latest(&[co_partner_infrastructure::EvidenceScope::from(&expected)])
+            .await
+            .unwrap()[0]
+            .expectation
+            .conclusion,
+        "PASS"
+    );
     let mut wrong = expected.clone();
     wrong.candidate_sha = "b".repeat(40);
     assert!(manager.verify("fixture", &wrong).await.is_err());

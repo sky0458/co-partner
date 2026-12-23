@@ -2,7 +2,12 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. Real local MCP stdio with SQLite is available for fifteen of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+> Early development. Real local MCP stdio with SQLite is available for sixteen of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+
+## 0.1.3 独立审查与整改闭环 — 2026-12-24
+- 独立审查发现→后继开发者领取缺陷和前候选→真实修复commit必须继承前候选→重新验证→累计贡献者排除→独立复审关闭阻断项→多人批准才DELIVER/APPROVED。
+- 审查批准前即时重核权威证据；同一provider版本矛盾持久CONFLICT，仅更高独立版本可恢复。项目依赖原始tree完全相同条目判为继承，自身越权改变不被豁免。
+- 当前真实核心工作流到APPROVED，交付与外部CI认证、其余接口尚未完成。
 
 ## 0.1.3 权威证据水位修复 — 2026-12-24
 - 独立可信证据目录直接按scope查最新provider revision；最新FAIL即使尚无客户端上报也阻断。0003持久化水位，移除或回滚较新记录不能恢复旧PASS；验证报告、审查领取与重放均重查。
@@ -105,4 +110,4 @@ python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
 
 To enable actual local Git base verification, the trusted deployment may also set `CO_PARTNER_TRUSTED_GIT_URL` to the exact registered repository URL and `CO_PARTNER_TRUSTED_GIT_CHECKOUT` to an explicit canonical dedicated 0700 trusted local checkout (Linux, no external executor write access, no shared alternate object directory). No tool may configure this mapping. The local Git executable must be installed at /usr/bin/git; no network, fetch or push is performed.
 
-Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented fifteen tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `project_member_set`, `executor_register`, `requirement_create`, `requirement_update` `requirement_get`, `requirement_activate`, `work_item_claim` `execution_heartbeat` `execution_report`, `evidence_add` and `evidence_verify`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).
+Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented sixteen tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `project_member_set`, `executor_register`, `requirement_create`, `requirement_update` `requirement_get`, `requirement_activate`, `work_item_claim` `execution_heartbeat` `execution_report`, `evidence_add` `evidence_verify` and `review_submit`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).

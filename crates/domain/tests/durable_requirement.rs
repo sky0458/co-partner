@@ -2186,6 +2186,83 @@ async fn report_develop_success_requires_real_scoped_candidate() {
         )
         .await
         .unwrap();
+    // Same highest revision with contradictory records must persist CONFLICT even if
+    // one conflicting file is subsequently removed.
+    let conflict_file = evidence_dir.path().join("same-rev-conflict.json");
+    std::fs::write(
+        &conflict_file,
+        serde_json::to_vec(&authority_record(5, "FAIL")).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&conflict_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        domain
+            .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceRequired
+    );
+    let head: (i64, String) = sqlx::query_as(
+        "SELECT provider_revision,conclusion FROM evidence_provider_heads WHERE work_item_id=?",
+    )
+    .bind(&val.work_item.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(head, (5, "CONFLICT".into()));
+    std::fs::remove_file(&conflict_file).unwrap();
+    assert_eq!(
+        domain
+            .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceRequired
+    );
+    let newer = evidence_dir.path().join("newer-pass.json");
+    std::fs::write(
+        &newer,
+        serde_json::to_vec(&authority_record(6, "PASS")).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let newer_evidence = domain
+        .evidence_add(
+            &auth(VALIDATOR, false),
+            EvidenceAdd {
+                project_id: project.id.clone(),
+                idempotency_key: key(745),
+                execution_id: val.execution.id.clone(),
+                fence: val.execution.fence.clone(),
+                kind: EvidenceKind::Test,
+                source: "trusted-validator".into(),
+                check_key: Some("test".into()),
+                external_ref: None,
+                uri: None,
+                sha256: None,
+                conclusion: EvidenceConclusion::Pass,
+                metadata: None,
+                candidate_sha: Some(good.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    domain
+        .evidence_verify(
+            &auth(STRANGER, false),
+            EvidenceVerify {
+                project_id: project.id.clone(),
+                idempotency_key: key(746),
+                evidence_id: newer_evidence.id,
+                verification: EvidenceVerification::Verified,
+                source_check_ref: "newer-pass".into(),
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
     let reviewed = domain
         .execution_report(&auth(VALIDATOR, false), verify_report)
         .await
@@ -2211,7 +2288,7 @@ async fn report_develop_success_requires_real_scoped_candidate() {
     let late = evidence_dir.path().join("late-fail.json");
     std::fs::write(
         &late,
-        serde_json::to_vec(&authority_record(6, "FAIL")).unwrap(),
+        serde_json::to_vec(&authority_record(7, "FAIL")).unwrap(),
     )
     .unwrap();
     std::fs::set_permissions(&late, std::fs::Permissions::from_mode(0o600)).unwrap();

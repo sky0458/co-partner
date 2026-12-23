@@ -140,6 +140,45 @@ pub trait ControlTransaction: Send {
         epoch: i64,
         sha: &str,
     ) -> ControlResult<Vec<EvidenceRow>>;
+    async fn insert_review(&mut self, row: &ReviewRow) -> ControlResult<()>;
+    async fn open_findings(&mut self, project: &str, item: &str) -> ControlResult<Vec<FindingRow>>;
+    async fn insert_finding(&mut self, row: &FindingRow) -> ControlResult<()>;
+    async fn update_finding_severity(
+        &mut self,
+        project: &str,
+        id: &str,
+        severity: &str,
+    ) -> ControlResult<()>;
+    async fn resolve_finding(&mut self, row: &FindingRow) -> ControlResult<bool>;
+    async fn link_review_finding(
+        &mut self,
+        project: &str,
+        item: &str,
+        review: &str,
+        finding: &str,
+        relation: &str,
+    ) -> ControlResult<()>;
+    async fn link_review_evidence(
+        &mut self,
+        project: &str,
+        item: &str,
+        review: &str,
+        evidence: &str,
+    ) -> ControlResult<()>;
+    async fn approved_reviewers(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<String>>;
+    async fn settle_review_work(
+        &mut self,
+        row: &WorkRow,
+        expected: i64,
+        now: i64,
+        ended: Option<i64>,
+    ) -> ControlResult<bool>;
     async fn candidate_source(
         &mut self,
         project: &str,
@@ -575,6 +614,27 @@ fn evidence_record(row: SqliteRow) -> ControlResult<EvidenceRow> {
         created_at_ms
     )
 }
+fn finding_record(row: SqliteRow) -> ControlResult<FindingRow> {
+    record!(
+        row,
+        FindingRow,
+        id,
+        project_id,
+        work_item_id,
+        origin_review_id,
+        origin_epoch,
+        severity,
+        fingerprint,
+        location,
+        description,
+        reproduction,
+        status,
+        resolution_review_id,
+        resolution_sha,
+        created_at_ms,
+        resolved_at_ms
+    )
+}
 fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
     record!(
         row,
@@ -895,6 +955,74 @@ impl ControlTransaction for SqliteControlTransaction {
         sha: &str,
     ) -> ControlResult<Vec<EvidenceRow>> {
         sqlx::query("SELECT * FROM evidence WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
+    }
+    async fn insert_review(&mut self, r: &ReviewRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO reviews(id,project_id,work_item_id,execution_id,candidate_epoch,target_sha,reviewer_id,verdict,summary,criterion_results_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.execution_id).bind(r.candidate_epoch).bind(&r.target_sha).bind(&r.reviewer_id).bind(&r.verdict).bind(&r.summary).bind(&r.criterion_results_json).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn open_findings(&mut self, project: &str, item: &str) -> ControlResult<Vec<FindingRow>> {
+        sqlx::query("SELECT f.*,r.candidate_epoch AS origin_epoch FROM findings f JOIN reviews r ON r.project_id=f.project_id AND r.id=f.origin_review_id WHERE f.project_id=? AND f.work_item_id=? AND f.status='OPEN' ORDER BY f.id").bind(project).bind(item).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(finding_record).collect()
+    }
+    async fn insert_finding(&mut self, r: &FindingRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO findings(id,project_id,work_item_id,origin_review_id,severity,fingerprint,location,description,reproduction,status,resolution_review_id,resolution_sha,created_at_ms,resolved_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.origin_review_id).bind(&r.severity).bind(&r.fingerprint).bind(&r.location).bind(&r.description).bind(&r.reproduction).bind(&r.status).bind(&r.resolution_review_id).bind(&r.resolution_sha).bind(r.created_at_ms).bind(r.resolved_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn update_finding_severity(
+        &mut self,
+        project: &str,
+        id: &str,
+        severity: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("UPDATE findings SET severity=? WHERE project_id=? AND id=? AND status='OPEN'")
+            .bind(severity)
+            .bind(project)
+            .bind(id)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+    async fn resolve_finding(&mut self, r: &FindingRow) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE findings SET status=?,resolution_review_id=?,resolution_sha=?,resolved_at_ms=? WHERE project_id=? AND id=? AND status='OPEN'").bind(&r.status).bind(&r.resolution_review_id).bind(&r.resolution_sha).bind(r.resolved_at_ms).bind(&r.project_id).bind(&r.id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn link_review_finding(
+        &mut self,
+        project: &str,
+        item: &str,
+        review: &str,
+        finding: &str,
+        relation: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO review_finding_links(project_id,work_item_id,review_id,finding_id,relation) VALUES (?,?,?,?,?)").bind(project).bind(item).bind(review).bind(finding).bind(relation).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn link_review_evidence(
+        &mut self,
+        project: &str,
+        item: &str,
+        review: &str,
+        evidence: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO review_evidence(project_id,work_item_id,review_id,evidence_id) VALUES (?,?,?,?)").bind(project).bind(item).bind(review).bind(evidence).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn approved_reviewers(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<String>> {
+        sqlx::query_scalar("SELECT DISTINCT reviewer_id FROM reviews WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND target_sha=? AND verdict='APPROVE' ORDER BY reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn settle_review_work(
+        &mut self,
+        r: &WorkRow,
+        expected: i64,
+        now: i64,
+        ended: Option<i64>,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE work_items SET phase=?,state=?,block_reason=?,fence_seq=?,revision=?,available_at_ms=?,updated_at_ms=?,ended_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='RUNNING'").bind(&r.phase).bind(&r.state).bind(&r.block_reason).bind(r.fence_seq).bind(r.revision).bind(r.available_at_ms).bind(now).bind(ended).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn candidate_source(
         &mut self,

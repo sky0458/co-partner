@@ -14,10 +14,12 @@ STRANGER = "00000000-0000-4000-8000-000000000003"
 EXECUTOR = "00000000-0000-4000-8000-000000000005"
 VALIDATOR = "00000000-0000-4000-8000-000000000006"
 VERIFIER = "00000000-0000-4000-8000-000000000007"
+FIXER = "00000000-0000-4000-8000-000000000008"
+REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit"}
 
 class Client:
     validators = {}
@@ -94,7 +96,7 @@ def policy():
         "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
         "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
         "validation":{"required":[{"check_key":"test","kind":"TEST","allowed_sources":["trusted-validator"]}]},
-        "review":{"min_distinct_approvals":1,"blocking_severities":["BLOCKER","HIGH"],"independent":True},
+        "review":{"min_distinct_approvals":2,"blocking_severities":["BLOCKER","HIGH"],"independent":True},
         "delivery":{"allowed_modes":["MANUAL_ACCEPT"],"require_owner_authorization":True},
         "resource_policy":{"require_isolated_worktree":True,"exclusive_keys":[]}
     }
@@ -114,6 +116,8 @@ def main():
             subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,EXECUTOR,"local-test-issuer","worker","worker"],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,VALIDATOR,"local-test-issuer","validator","validator"],env=env,check=True,capture_output=True)
+        subprocess.run([binary,"provision-executor",db,FIXER,"local-test-issuer","fixer","fixer"],env=env,check=True,capture_output=True)
+        subprocess.run([binary,"provision-executor",db,REVIEWER2,"local-test-issuer","reviewer2","reviewer2"],env=env,check=True,capture_output=True)
         registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
             "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
             "owner_principal_id":OWNER,"policy":policy()}
@@ -341,13 +345,97 @@ def main():
             review=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(45),"work_item_id":val["work_item"]["id"],"phase":"REVIEW"})
             assert review["ok"] and review["result"]["claimed"],review
             assert review["result"]["assignment"]["execution"]["phase"]=="REVIEW"
+            review_assignment=review["result"]["assignment"]
+            review_input={"project_id":project,"idempotency_key":key(46),"execution_id":review_assignment["execution"]["id"],
+                          "fence":review_assignment["execution"]["fence"],"target_sha":candidate,"verdict":"APPROVE","summary":"reviewed",
+                          "findings":[],"resolved_finding_ids":[],"criterion_results":[]}
+            assert not worker.tool("co_partner_review_submit",review_input)["ok"]
+            criterion={"criterion_id":"c1","conclusion":"PASS","evidence_ids":[checked["result"]["id"]]}
+            changes={**review_input,"verdict":"REQUEST_CHANGES","criterion_results":[criterion],
+                     "findings":[{"severity":"HIGH","fingerprint":"a"*64,"location":"change.txt","description":"Improve the fixture change"}]}
+            requested=worker.tool("co_partner_review_submit",changes)
+            assert requested["ok"] and requested["result"]["work_item"]["phase"]=="DEVELOP",requested
+            finding=requested["result"]["findings"][0]["id"]
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            assert admin.tool("co_partner_executor_register",{"principal_id":FIXER,"idempotency_key":key(47),"engine":"test-engine","capabilities":["develop","review"],"enabled":True,"reason":"maintenance"})["ok"]
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            assert admin.tool("co_partner_executor_register",{"principal_id":REVIEWER2,"idempotency_key":key(60),"engine":"test-engine","capabilities":["review"],"enabled":True,"reason":"maintenance"})["ok"]
         with Client(binary,db,OWNER) as owner:
-            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"7","roles":[],"enabled":False,"reason":"security incident"})
+            for rev,k,principal,roles in [("7",48,FIXER,["DEVELOPER","REVIEWER"]),("8",49,EXECUTOR,["DEVELOPER","REVIEWER"]),("9",61,REVIEWER2,["REVIEWER"])]:
+                added=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":principal,"idempotency_key":key(k),"expected_revision":rev,"roles":roles,"enabled":True,"reason":"maintenance"})
+                assert added["ok"],added
+        with Client(binary,db,FIXER,git_config=(registration["repository_url"],str(repo))) as fixer:
+            fix=fixer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(50),"work_item_id":val["work_item"]["id"],"phase":"DEVELOP"})
+            assert fix["ok"] and fix["result"]["claimed"],fix
+            fixed_assignment=fix["result"]["assignment"]
+            assert fixed_assignment["workspace_spec"]["checkout_sha"]==candidate
+            assert fixed_assignment["unresolved_findings"][0]["id"]==finding
+            git("checkout","--detach",candidate)
+            (repo/"change.txt").write_text("fixed fixture change")
+            git("add","change.txt");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","fix")
+            fixed_candidate=git("rev-parse","HEAD")
+            git("update-ref",fixed_assignment["workspace_spec"]["work_ref"],fixed_candidate)
+            fixed=fixer.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(51),"execution_id":fixed_assignment["execution"]["id"],"fence":fixed_assignment["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":fixed_candidate})
+            assert fixed["ok"] and fixed["result"]["work_item"]["candidate_epoch"]=="2",fixed
+        with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as worker:
+            validation2=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(52),"work_item_id":val["work_item"]["id"],"phase":"VALIDATE"})
+            assert validation2["ok"] and validation2["result"]["claimed"],validation2
+            val2=validation2["result"]["assignment"]
+            ev=worker.tool("co_partner_evidence_add",{"project_id":project,"idempotency_key":key(53),"execution_id":val2["execution"]["id"],"fence":val2["execution"]["fence"],"kind":"TEST","source":"trusted-validator","check_key":"test","candidate_sha":fixed_candidate,"conclusion":"PASS"})
+            assert ev["ok"],ev
+            new_record={"repository_url":registration["repository_url"],"project_id":project,"work_item_id":val2["work_item"]["id"],"candidate_sha":fixed_candidate,"candidate_epoch":2,"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":"PASS","sha256":None,"provider_revision":8}
+            f=trusted_records/"repair-check.json";f.write_text(json.dumps(new_record));f.chmod(0o600)
+            with Client(binary,db,VERIFIER,evidence_root=trusted_records) as verifier:
+                verified2=verifier.tool("co_partner_evidence_verify",{"project_id":project,"idempotency_key":key(54),"evidence_id":ev["result"]["id"],"verification":"VERIFIED","source_check_ref":"repair-check","reason":"maintenance"})
+                assert verified2["ok"],verified2
+            val_report=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(55),"execution_id":val2["execution"]["id"],"fence":val2["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":fixed_candidate})
+            assert val_report["ok"] and val_report["result"]["work_item"]["phase"]=="REVIEW",val_report
+            # Both cumulative code contributors, including the original developer,
+            # must be unable to serve as the independent reviewer for epoch 2.
+            for ident,k in [(EXECUTOR,56),(FIXER,57)]:
+                with Client(binary,db,ident,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as contributor:
+                    denied=contributor.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(k),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+                    assert denied["ok"] and not denied["result"]["claimed"],denied
+            review2=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(58),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+            assert review2["ok"] and review2["result"]["claimed"],review2
+            review2_assignment=review2["result"]["assignment"]
+            approve={"project_id":project,"idempotency_key":key(59),"execution_id":review2_assignment["execution"]["id"],"fence":review2_assignment["execution"]["fence"],"target_sha":fixed_candidate,"verdict":"APPROVE","summary":"reviewed","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[verified2["result"]["id"]]}]}
+            assert worker.tool("co_partner_review_submit",approve)["error"]["code"]=="FINDING_UNRESOLVED"
+            approve["resolved_finding_ids"]=[finding]
+            approved=worker.tool("co_partner_review_submit",approve)
+            assert approved["ok"] and approved["result"]["work_item"]["phase"]=="REVIEW" and approved["result"]["work_item"]["state"]=="QUEUED",approved
+            assert approved["result"]["findings"][0]["status"]=="RESOLVED"
+            assert worker.tool("co_partner_review_submit",approve)==approved
+            repeat=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(62),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+            assert repeat["ok"] and not repeat["result"]["claimed"]
+        with Client(binary,db,REVIEWER2,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer2:
+            second_review=reviewer2.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(63),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+            assert second_review["ok"] and second_review["result"]["claimed"],second_review
+            second_assignment=second_review["result"]["assignment"]
+            second_approve={**approve,"idempotency_key":key(64),"execution_id":second_assignment["execution"]["id"],"fence":second_assignment["execution"]["fence"],"resolved_finding_ids":[]}
+            # A later independent provider FAIL after a real REVIEW lease must
+            # block approval immediately, even without a client-reported evidence row.
+            late=trusted_records/"late-review-fail.json"
+            late.write_text(json.dumps({**new_record,"provider_revision":9,"conclusion":"FAIL"}));late.chmod(0o600)
+            assert reviewer2.tool("co_partner_review_submit",second_approve)["error"]["code"]=="EVIDENCE_REQUIRED"
+            late.unlink()
+            assert reviewer2.tool("co_partner_review_submit",second_approve)["error"]["code"]=="EVIDENCE_REQUIRED"
+            healed=reviewer2.tool("co_partner_evidence_add",{"project_id":project,"idempotency_key":key(65),"execution_id":second_assignment["execution"]["id"],"fence":second_assignment["execution"]["fence"],"kind":"TEST","source":"trusted-validator","check_key":"test","candidate_sha":fixed_candidate,"conclusion":"PASS"})
+            assert healed["ok"],healed
+            record=trusted_records/"latest-pass.json";record.write_text(json.dumps({**new_record,"provider_revision":10}));record.chmod(0o600)
+            with Client(binary,db,VERIFIER,evidence_root=trusted_records) as verifier:
+                healed_verify=verifier.tool("co_partner_evidence_verify",{"project_id":project,"idempotency_key":key(66),"evidence_id":healed["result"]["id"],"verification":"VERIFIED","source_check_ref":"latest-pass","reason":"maintenance"})
+                assert healed_verify["ok"],healed_verify
+            second_approve["criterion_results"]=[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[healed_verify["result"]["id"]]}]
+            approved2=reviewer2.tool("co_partner_review_submit",second_approve)
+            assert approved2["ok"] and approved2["result"]["work_item"]["phase"]=="DELIVER" and approved2["result"]["work_item"]["state"]=="APPROVED",approved2
+        with Client(binary,db,OWNER) as owner:
+            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"10","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 15 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 16 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

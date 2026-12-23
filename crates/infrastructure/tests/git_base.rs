@@ -240,3 +240,105 @@ async fn candidate_diff_cannot_hide_gitlink_with_ignore_config() {
         .unwrap();
     assert_eq!(proof.changed_paths, vec!["forbidden-submodule".to_string()]);
 }
+
+#[tokio::test]
+async fn approved_dependency_entries_are_inherited_only_when_exactly_unchanged() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let path = dir.path();
+    git(path, &["init", "--initial-branch=main"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(path, &["rev-parse", "HEAD"]);
+    let url = "https://example.invalid/anchor.git";
+    git(path, &["remote", "add", "origin", url]);
+    git(path, &["checkout", "--detach", &base]);
+    fs::write(path.join("dependency.txt"), "approved dependency").unwrap();
+    git(path, &["add", "dependency.txt"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "dependency",
+        ],
+    );
+    let dependency = git(path, &["rev-parse", "HEAD"]);
+    fs::write(path.join("anchor.txt"), "anchor change").unwrap();
+    git(path, &["add", "anchor.txt"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "anchor",
+        ],
+    );
+    let candidate = git(path, &["rev-parse", "HEAD"]);
+    let work_ref = "refs/heads/co-partner/test/test/anchor";
+    git(path, &["update-ref", work_ref, &candidate]);
+    let manager = LocalGitManager::new(url.into(), path.into()).unwrap();
+    let proof = manager
+        .verify_candidate(
+            url,
+            "refs/heads/main",
+            &base,
+            work_ref,
+            &candidate,
+            std::slice::from_ref(&dependency),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof.changed_paths, vec!["anchor.txt", "dependency.txt"]);
+    assert_eq!(proof.inherited_paths, vec!["dependency.txt"]);
+    fs::write(path.join("dependency.txt"), "unauthorized replacement").unwrap();
+    git(path, &["add", "dependency.txt"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "tamper",
+        ],
+    );
+    let candidate = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["update-ref", work_ref, &candidate]);
+    let proof = manager
+        .verify_candidate(
+            url,
+            "refs/heads/main",
+            &base,
+            work_ref,
+            &candidate,
+            &[dependency],
+        )
+        .await
+        .unwrap();
+    assert!(proof.inherited_paths.is_empty());
+}

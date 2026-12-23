@@ -234,9 +234,14 @@ fn latest_records(root: &Path, scopes: &[EvidenceScope]) -> ControlResult<Vec<Ev
             }
             Some(previous)
                 if proof.provider_revision == previous.provider_revision
+                    && previous.expectation.conclusion != "CONFLICT"
                     && proof.expectation != previous.expectation =>
             {
-                return Err(unverified())
+                let mut conflict = previous.clone();
+                conflict.expectation.conclusion = "CONFLICT".into();
+                conflict.expectation.sha256 = None;
+                conflict.source_check_ref = "trusted-source-conflict".into();
+                latest.insert(scope, conflict);
             }
             _ => {}
         }

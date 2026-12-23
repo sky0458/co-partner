@@ -17,6 +17,8 @@ pub struct CandidateProof {
     pub work_ref: String,
     pub dependency_shas: Vec<String>,
     pub changed_paths: Vec<String>,
+    /// Changed paths whose resulting tree entries exactly equal an approved dependency.
+    pub inherited_paths: Vec<String>,
 }
 #[async_trait]
 pub trait TrustedGit: Send + Sync {
@@ -128,7 +130,7 @@ impl LocalGitManager {
             slots: Arc::new(Semaphore::new(4)),
         })
     }
-    async fn git_raw(&self, args: &[&str]) -> ControlResult<Vec<u8>> {
+    async fn git_raw(&self, args: &[&str], limit: u64) -> ControlResult<Vec<u8>> {
         let mut command = Command::new("/usr/bin/git");
         command
             .env_clear()
@@ -157,7 +159,7 @@ impl LocalGitManager {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().map_err(|_| unverified())?;
-        let mut stdout = child.stdout.take().ok_or_else(unverified)?.take(8193);
+        let mut stdout = child.stdout.take().ok_or_else(unverified)?.take(limit + 1);
         let mut stderr = child.stderr.take().ok_or_else(unverified)?.take(4097);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -171,16 +173,67 @@ impl LocalGitManager {
         .await
         .map_err(|_| unverified())?
         .map_err(|_| unverified())?;
-        if !result.2.success() || out.len() > 8192 || err.len() > 4096 {
+        if !result.2.success() || out.len() as u64 > limit || err.len() > 4096 {
             return Err(unverified());
         }
         Ok(out)
     }
     async fn git(&self, args: &[&str]) -> ControlResult<String> {
-        Ok(String::from_utf8(self.git_raw(args).await?)
+        Ok(String::from_utf8(self.git_raw(args, 8192).await?)
             .map_err(|_| unverified())?
             .trim()
             .into())
+    }
+    async fn tree_changes(
+        &self,
+        base: &str,
+        candidate: &str,
+    ) -> ControlResult<std::collections::BTreeMap<String, (String, String)>> {
+        let bytes = self
+            .git_raw(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
+                    "--raw",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                    "-z",
+                    base,
+                    candidate,
+                    "--",
+                ],
+                1048576,
+            )
+            .await?;
+        if !bytes.is_empty() && bytes.last() != Some(&0) {
+            return Err(unverified());
+        }
+        let values: Vec<_> = bytes.split(|b| *b == 0).collect();
+        let mut changes = std::collections::BTreeMap::new();
+        let mut i = 0;
+        while i + 1 < values.len() {
+            let fields = String::from_utf8(values[i].to_vec()).map_err(|_| unverified())?;
+            let fields: Vec<_> = fields.split_whitespace().collect();
+            if fields.len() != 5
+                || !fields[0].starts_with(':')
+                || fields[4].starts_with(['R', 'C'])
+                || !oid(fields[3])
+            {
+                return Err(unverified());
+            }
+            let path = String::from_utf8(values[i + 1].to_vec()).map_err(|_| unverified())?;
+            if path.is_empty()
+                || changes
+                    .insert(path, (fields[1].into(), fields[3].into()))
+                    .is_some()
+            {
+                return Err(unverified());
+            }
+            i += 2;
+        }
+        Ok(changes)
     }
 }
 #[async_trait]
@@ -311,30 +364,16 @@ impl TrustedGit for LocalGitManager {
                 self.git(&["merge-base", "--is-ancestor", predecessor, candidate])
                     .await?;
             }
-            let changes = self
-                .git_raw(&[
-                    "diff-tree",
-                    "-r",
-                    "--no-commit-id",
-                    "--name-only",
-                    "--no-renames",
-                    "--ignore-submodules=none",
-                    "-z",
-                    base,
-                    candidate,
-                    "--",
-                ])
-                .await?;
-            if !changes.is_empty() && changes.last() != Some(&0) {
-                return Err(unverified());
+            let changes = self.tree_changes(base, candidate).await?;
+            let mut inherited = std::collections::BTreeSet::new();
+            for predecessor in dependencies {
+                for (path, result) in self.tree_changes(base, predecessor).await? {
+                    if changes.get(&path) == Some(&result) {
+                        inherited.insert(path);
+                    }
+                }
             }
-            let mut paths = Vec::new();
-            for value in changes
-                .split(|byte| *byte == 0)
-                .filter(|part| !part.is_empty())
-            {
-                paths.push(String::from_utf8(value.to_vec()).map_err(|_| unverified())?);
-            }
+            let paths = changes.into_keys().collect();
             if self
                 .git(&["show-ref", "--verify", "--hash", work_ref])
                 .await?
@@ -358,6 +397,7 @@ impl TrustedGit for LocalGitManager {
                 work_ref: work_ref.into(),
                 dependency_shas: dependencies.to_vec(),
                 changed_paths: paths,
+                inherited_paths: inherited.into_iter().collect(),
             })
         })
         .await
