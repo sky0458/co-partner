@@ -2,7 +2,7 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. Real local MCP stdio with SQLite is available for sixteen of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+> Early development. Real local MCP stdio with SQLite is available for eighteen of 41 v1 tools. Durable task leases, candidate validation, independent review and manual owner acceptance are available in the isolated local trusted deployment. No live external execution-tool invocation, remote authenticated HTTP, verified merge/release adapter or automated delivery is available. Not ready for production deployment.
 
 ## 0.1.3 独立审查与整改闭环 — 2026-12-24
 - 独立审查发现→后继开发者领取缺陷和前候选→真实修复commit必须继承前候选→重新验证→累计贡献者排除→独立复审关闭阻断项→多人批准才DELIVER/APPROVED。

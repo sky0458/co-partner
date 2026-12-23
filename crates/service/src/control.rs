@@ -125,6 +125,20 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<ReviewResult>> {
         self.domain.review_submit(actor, input).await
     }
+    pub async fn delivery_prepare(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryPrepare,
+    ) -> ControlResult<ApiSuccess<Delivery>> {
+        self.domain.delivery_prepare(actor, input).await
+    }
+    pub async fn delivery_confirm(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryConfirm,
+    ) -> ControlResult<ApiSuccess<DeliveryResult>> {
+        self.domain.delivery_confirm(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

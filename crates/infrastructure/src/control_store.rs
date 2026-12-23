@@ -98,6 +98,27 @@ pub trait ControlTransaction: Send {
         requirement: &str,
         id: &str,
     ) -> ControlResult<Option<RunRow>>;
+    async fn delivery(&mut self, project: &str, id: &str) -> ControlResult<Option<DeliveryRow>>;
+    async fn open_delivery(
+        &mut self,
+        project: &str,
+        run: &str,
+    ) -> ControlResult<Option<DeliveryRow>>;
+    async fn insert_delivery(&mut self, row: &DeliveryRow) -> ControlResult<()>;
+    async fn settle_delivery(&mut self, row: &DeliveryRow, expected: i64) -> ControlResult<bool>;
+    async fn link_delivery_evidence(&mut self, row: &DeliveryRow, id: &str) -> ControlResult<()>;
+    async fn count_unfinished_dependencies(
+        &mut self,
+        project: &str,
+        run: &str,
+        anchor: &str,
+    ) -> ControlResult<i64>;
+    async fn finish_delivery_run(
+        &mut self,
+        run: &RunRow,
+        item: &WorkRow,
+        now: i64,
+    ) -> ControlResult<bool>;
     async fn claim_candidates(
         &mut self,
         project: &str,
@@ -528,6 +549,31 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
         policy_digest
     )
 }
+fn delivery_record(row: SqliteRow) -> ControlResult<DeliveryRow> {
+    record!(
+        row,
+        DeliveryRow,
+        id,
+        project_id,
+        run_id,
+        work_item_id,
+        candidate_epoch,
+        candidate_sha,
+        target_ref,
+        expected_target_sha,
+        mode,
+        state,
+        authorized_by,
+        confirmed_by,
+        external_ref,
+        observed_sha,
+        reason,
+        revision,
+        created_at_ms,
+        updated_at_ms,
+        ended_at_ms
+    )
+}
 fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
     record!(
         row,
@@ -854,6 +900,55 @@ impl ControlTransaction for SqliteControlTransaction {
             .map(run_row)
             .transpose()
     }
+    async fn delivery(&mut self, project: &str, id: &str) -> ControlResult<Option<DeliveryRow>> {
+        sqlx::query("SELECT * FROM deliveries WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(delivery_record)
+            .transpose()
+    }
+    async fn open_delivery(
+        &mut self,
+        project: &str,
+        run: &str,
+    ) -> ControlResult<Option<DeliveryRow>> {
+        sqlx::query("SELECT * FROM deliveries WHERE project_id=? AND run_id=? AND state IN ('AUTHORIZED','IN_FLIGHT','UNKNOWN')").bind(project).bind(run).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(delivery_record).transpose()
+    }
+    async fn insert_delivery(&mut self, r: &DeliveryRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO deliveries(id,project_id,run_id,work_item_id,candidate_epoch,candidate_sha,target_ref,expected_target_sha,mode,state,authorized_by,confirmed_by,external_ref,observed_sha,reason,revision,created_at_ms,updated_at_ms,ended_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(&r.id).bind(&r.project_id).bind(&r.run_id).bind(&r.work_item_id).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.target_ref).bind(&r.expected_target_sha).bind(&r.mode).bind(&r.state).bind(&r.authorized_by).bind(&r.confirmed_by).bind(&r.external_ref).bind(&r.observed_sha).bind(&r.reason).bind(r.revision).bind(r.created_at_ms).bind(r.updated_at_ms).bind(r.ended_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn settle_delivery(&mut self, r: &DeliveryRow, expected: i64) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE deliveries SET state=?,confirmed_by=?,external_ref=?,observed_sha=?,reason=?,revision=?,updated_at_ms=?,ended_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='AUTHORIZED'").bind(&r.state).bind(&r.confirmed_by).bind(&r.external_ref).bind(&r.observed_sha).bind(&r.reason).bind(r.revision).bind(r.updated_at_ms).bind(r.ended_at_ms).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn link_delivery_evidence(&mut self, r: &DeliveryRow, id: &str) -> ControlResult<()> {
+        sqlx::query("INSERT INTO delivery_evidence(project_id,work_item_id,delivery_id,evidence_id) VALUES(?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(&r.id).bind(id).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn count_unfinished_dependencies(
+        &mut self,
+        project: &str,
+        run: &str,
+        anchor: &str,
+    ) -> ControlResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE project_id=? AND run_id=? AND id<>? AND state<>'DONE'").bind(project).bind(run).bind(anchor).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn finish_delivery_run(
+        &mut self,
+        run: &RunRow,
+        item: &WorkRow,
+        now: i64,
+    ) -> ControlResult<bool> {
+        let updated=sqlx::query("UPDATE work_items SET state='DONE',revision=revision+1,ended_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND phase='DELIVER' AND state='APPROVED'").bind(now).bind(now).bind(&item.project_id).bind(&item.id).bind(item.revision).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1;
+        if !updated {
+            return Ok(false);
+        }
+        Ok(sqlx::query("UPDATE requirement_runs SET state='DONE',revision=revision+1,ended_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='ACTIVE'").bind(now).bind(now).bind(&run.project_id).bind(&run.id).bind(run.revision).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
     async fn claim_candidates(
         &mut self,
         project: &str,
@@ -1013,7 +1108,7 @@ impl ControlTransaction for SqliteControlTransaction {
         epoch: i64,
         sha: &str,
     ) -> ControlResult<Vec<String>> {
-        sqlx::query_scalar("SELECT DISTINCT r.reviewer_id FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.target_sha=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) ORDER BY r.reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT DISTINCT r.reviewer_id FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.target_sha=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) ORDER BY r.reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
     }
     async fn settle_review_work(
         &mut self,
@@ -1047,7 +1142,7 @@ impl ControlTransaction for SqliteControlTransaction {
         epoch: i64,
         reviewer: &str,
     ) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) )").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) )").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn insert_candidate(&mut self, r: &CandidateRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO candidates(project_id,work_item_id,epoch,sha,development_execution_id,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(r.epoch).bind(&r.sha).bind(&r.development_execution_id).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;

@@ -107,6 +107,8 @@ fn tools() -> Vec<Tool> {
         tool::<EvidenceAdd,Evidence>("co_partner_evidence_add","当前有效执行报告证据，始终先标记REPORTED，不自动可信。",false,false),
         tool::<EvidenceVerify,Evidence>("co_partner_evidence_verify","独立VERIFIER及受信证据manager核验精确候选和提供方版本。",false,true),
         tool::<ReviewSubmit,ReviewResult>("co_partner_review_submit","独立审查提交结构化发现、判定及验收证据；当前候选与可信最新检查须符合门禁。",false,true),
+        tool::<DeliveryPrepare,Delivery>("co_partner_delivery_prepare","OWNER精确候选授权，仅MANUAL_ACCEPT，不自动合并/发布。",false,true),
+        tool::<DeliveryConfirm,DeliveryResult>("co_partner_delivery_confirm","人工认可精确候选，重核当前证据/审批及目标引用；不宣称合并发布。",false,true),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -271,6 +273,14 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_review_submit" => match decode::<ReviewSubmit>(args) {
                 Ok(input) => committed(&actor, self.service.review_submit(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_delivery_prepare" => match decode::<DeliveryPrepare>(args) {
+                Ok(input) => committed(&actor, self.service.delivery_prepare(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_delivery_confirm" => match decode::<DeliveryConfirm>(args) {
+                Ok(input) => committed(&actor, self.service.delivery_confirm(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

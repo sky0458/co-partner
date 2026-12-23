@@ -19,7 +19,7 @@ REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm"}
 
 class Client:
     validators = {}
@@ -435,13 +435,37 @@ def main():
             ex=refreshed["result"]["assignment"]["execution"]
             updated=worker.tool("co_partner_review_submit",{**second_approve,"idempotency_key":key(68),"execution_id":ex["id"],"fence":ex["fence"]})
             assert updated["ok"] and updated["result"]["work_item"]["phase"]=="DELIVER" and updated["result"]["work_item"]["state"]=="APPROVED",updated
+        # Real current anchor and independent confirmed manual acceptance. Neither call mutates Git.
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as owner:
+            run_id=val2["work_item"]["run_id"]
+            prepare={"project_id":project,"idempotency_key":key(70),"run_id":run_id,"expected_revision":"1","candidate_sha":fixed_candidate,"expected_target_sha":base,"mode":"MANUAL_ACCEPT","reason":"maintenance"}
+            target_before=git("rev-parse","refs/heads/main")
+            assert target_before==base
+            bad={**prepare,"expected_target_sha":fixed_candidate}
+            assert not owner.tool("co_partner_delivery_prepare",bad)["ok"]
+            authorized=owner.tool("co_partner_delivery_prepare",prepare)
+            assert authorized["ok"] and authorized["result"]["state"]=="AUTHORIZED",authorized
+            assert owner.tool("co_partner_delivery_prepare",prepare)==authorized
+            assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(72)})["ok"]
+            confirm={"project_id":project,"idempotency_key":key(71),"delivery_id":authorized["result"]["id"],"expected_revision":"1","outcome":"ACCEPTED","observed_sha":fixed_candidate,"evidence_ids":[healed_verify["result"]["id"]],"reason":"maintenance"}
+            assert not owner.tool("co_partner_delivery_confirm",{**confirm,"observed_sha":base})["ok"]
+            with Client(binary,db,VERIFIER,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as unauthorized:
+                assert not unauthorized.tool("co_partner_delivery_confirm",confirm)["ok"]
+            assert not owner.tool("co_partner_delivery_confirm",{**confirm,"expected_revision":"2"})["ok"]
+            git("update-ref","refs/heads/main",fixed_candidate)
+            assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"]
+            git("update-ref","refs/heads/main",base)
+            accepted=owner.tool("co_partner_delivery_confirm",confirm)
+            assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
+            assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
+            assert git("rev-parse","refs/heads/main")==target_before
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"10","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 16 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 18 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

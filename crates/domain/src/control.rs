@@ -1113,16 +1113,36 @@ impl ControlDomain {
                         } else {
                             None
                         };
-                        Ok::<_, ControlError>((base, authority, candidate_proof))
+                        if candidate.phase == "REVIEW" {
+                            let mut check = self.store.begin_read().await?;
+                            if check
+                                .reviewer_already_approved(
+                                    project_id,
+                                    &candidate.id,
+                                    candidate.candidate_epoch,
+                                    &actor.principal_id,
+                                )
+                                .await?
+                            {
+                                check.commit().await?;
+                                return Ok::<_, ControlError>(None);
+                            }
+                            check.commit().await?;
+                        }
+                        Ok::<_, ControlError>(Some((base, authority, candidate_proof)))
                     })
                     .await;
                     match check {
-                        Ok(Ok((p, authority, candidate_proof))) => {
+                        Ok(Ok(Some((p, authority, candidate_proof)))) => {
                             observed = Some((candidate, run, source, deps));
                             proof = Some(p);
                             review_authority = authority;
                             observed_candidate_proof = candidate_proof;
                             break 'scan;
+                        }
+                        Ok(Ok(None)) => {
+                            after = Some(position);
+                            continue;
                         }
                         Ok(Err(e)) if input.work_item_id.is_some() => return Err(e),
                         Ok(Err(_)) => {
@@ -3202,6 +3222,401 @@ impl ControlDomain {
         Ok(response)
     }
 
+    /// Manual owner acceptance is an authorization record, not a merge or release.
+    pub async fn delivery_prepare(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryPrepare,
+    ) -> ControlResult<ApiSuccess<Delivery>> {
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_delivery_prepare",
+            &input.idempotency_key,
+            &input,
+        )?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let mut read = self.store.begin_read().await?;
+        authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(r) = context.replay(&mut *read).await? {
+            read.commit().await?;
+            return Ok(r);
+        }
+        let run = read
+            .run_by_id(&input.project_id, &input.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if run.revision != positive_integer(&input.expected_revision, "expected_revision")? {
+            return Err(error(ErrorCode::RevisionConflict, "Run revision changed."));
+        }
+        if input.mode != DeliveryMode::ManualAccept {
+            return Err(delivery_gate_error(
+                "External merge/release provider is not configured.",
+            ));
+        }
+        read.commit().await?;
+        let proof = self
+            .delivery_proof(
+                actor,
+                &input.project_id,
+                &run.id,
+                &input.candidate_sha,
+                &input.expected_target_sha,
+                input.mode,
+            )
+            .await?;
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_delivery_prepare",
+            &input.idempotency_key,
+            &input,
+        )?;
+        delivery_gate(&mut *tx, &proof).await?;
+        if proof.run.revision != positive_integer(&input.expected_revision, "expected_revision")? {
+            return Err(error(ErrorCode::RevisionConflict, "Run revision changed."));
+        }
+        if tx
+            .open_delivery(&input.project_id, &run.id)
+            .await?
+            .is_some()
+        {
+            return Err(delivery_gate_error(
+                "An unresolved authorization already exists.",
+            ));
+        }
+        let row = DeliveryRow {
+            id: new_id(),
+            project_id: input.project_id.clone(),
+            run_id: run.id.clone(),
+            work_item_id: proof.item.id.clone(),
+            candidate_epoch: proof.item.candidate_epoch,
+            candidate_sha: input.candidate_sha,
+            target_ref: proof.project.target_ref.clone(),
+            expected_target_sha: input.expected_target_sha,
+            mode: enum_text(input.mode)?,
+            state: "AUTHORIZED".into(),
+            authorized_by: actor.principal_id.clone(),
+            confirmed_by: None,
+            external_ref: None,
+            observed_sha: None,
+            reason: canonical(&audit_reason(&input.reason))?,
+            revision: 1,
+            created_at_ms: context.now,
+            updated_at_ms: context.now,
+            ended_at_ms: None,
+        };
+        tx.insert_delivery(&row).await?;
+        let result = delivery_dto(&row)?;
+        let event=context.event(&row.project_id,"DELIVERY",&row.id,"DELIVERY_AUTHORIZED",json!({"mode":row.mode,"candidate_sha":row.candidate_sha,"reason":audit_reason(&input.reason)}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn delivery_confirm(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryConfirm,
+    ) -> ControlResult<ApiSuccess<DeliveryResult>> {
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_delivery_confirm",
+            &input.idempotency_key,
+            &input,
+        )?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        if input.external_ref.is_some() {
+            return Err(delivery_gate_error(
+                "Unverified external references are not accepted for manual delivery.",
+            ));
+        }
+        let mut read = self.store.begin_read().await?;
+        authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(r) = context.replay(&mut *read).await? {
+            read.commit().await?;
+            return Ok(r);
+        }
+        let initial = read
+            .delivery(&input.project_id, &input.delivery_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if initial.mode != "MANUAL_ACCEPT" || initial.state != "AUTHORIZED" {
+            return Err(delivery_gate_error(
+                "Current manual authorization required.",
+            ));
+        }
+        if initial.revision != positive_integer(&input.expected_revision, "expected_revision")? {
+            return Err(error(
+                ErrorCode::RevisionConflict,
+                "Delivery revision changed.",
+            ));
+        }
+        read.commit().await?;
+        let proof = if input.outcome == DeliveryOutcome::Accepted {
+            if input.observed_sha.as_ref() != Some(&initial.candidate_sha) {
+                return Err(error(
+                    ErrorCode::CandidateMismatch,
+                    "Manual acceptance must explicitly name the authorized candidate.",
+                ));
+            }
+            Some(
+                self.delivery_proof(
+                    actor,
+                    &input.project_id,
+                    &initial.run_id,
+                    &initial.candidate_sha,
+                    &initial.expected_target_sha,
+                    DeliveryMode::ManualAccept,
+                )
+                .await?,
+            )
+        } else {
+            if input.observed_sha.is_some() || !input.evidence_ids.is_empty() {
+                return Err(invalid("evidence_ids"));
+            }
+            None
+        };
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_delivery_confirm",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let mut row = tx
+            .delivery(&input.project_id, &input.delivery_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if row != initial {
+            return Err(delivery_gate_error("Delivery changed during verification."));
+        }
+        let mut run = tx
+            .run_by_id(&row.project_id, &row.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        let expected = row.revision;
+        row.revision = expected.checked_add(1).ok_or_else(internal)?;
+        row.state = enum_text(input.outcome)?;
+        row.confirmed_by = Some(actor.principal_id.clone());
+        row.observed_sha = input.observed_sha;
+        row.reason = canonical(&audit_reason(&input.reason))?;
+        row.updated_at_ms = context.now;
+        row.ended_at_ms = if input.outcome == DeliveryOutcome::Unknown {
+            None
+        } else {
+            Some(context.now)
+        };
+        if let Some(proof) = proof {
+            delivery_gate(&mut *tx, &proof).await?;
+            if !tx
+                .roles(&row.project_id, &row.authorized_by)
+                .await?
+                .iter()
+                .any(|r| r == "OWNER")
+                || !tx
+                    .principal(&row.authorized_by)
+                    .await?
+                    .is_some_and(|p| p.enabled)
+            {
+                return Err(delivery_gate_error(
+                    "Original authorization no longer valid.",
+                ));
+            }
+            let evidence = tx
+                .candidate_evidence(
+                    &row.project_id,
+                    &row.work_item_id,
+                    row.candidate_epoch,
+                    &row.candidate_sha,
+                )
+                .await?;
+            let heads = tx
+                .provider_heads(
+                    &row.project_id,
+                    &row.work_item_id,
+                    row.candidate_epoch,
+                    &row.candidate_sha,
+                )
+                .await?;
+            let ids: BTreeSet<_> = input.evidence_ids.iter().cloned().collect();
+            if ids.len() != input.evidence_ids.len() || ids.len() > 1000 {
+                return Err(invalid("evidence_ids"));
+            }
+            for id in &ids {
+                if !evidence
+                    .iter()
+                    .any(|e| &e.id == id && e.verification == "VERIFIED" && head_matches(e, &heads))
+                {
+                    return Err(delivery_gate_error(
+                        "Delivery evidence is not current and independently verified.",
+                    ));
+                }
+            }
+            // Persist the evidence actually used, regardless of whether the owner lists it.
+            for e in evidence
+                .iter()
+                .filter(|e| e.verification == "VERIFIED" && head_matches(e, &heads))
+            {
+                tx.link_delivery_evidence(&row, &e.id).await?;
+            }
+            if !tx
+                .finish_delivery_run(&proof.run, &proof.item, context.now)
+                .await?
+            {
+                return Err(delivery_gate_error("Run changed before completion."));
+            }
+            run = tx
+                .run_by_id(&row.project_id, &row.run_id)
+                .await?
+                .ok_or_else(internal)?;
+        }
+        if !tx.settle_delivery(&row, expected).await? {
+            return Err(delivery_gate_error("Delivery changed before commit."));
+        }
+        let result = DeliveryResult {
+            delivery: delivery_dto(&row)?,
+            run: run_dto(&run)?,
+        };
+        let event=context.event(&row.project_id,"DELIVERY",&row.id,"DELIVERY_CONFIRMED",json!({"state":row.state,"mode":row.mode,"observed_sha":row.observed_sha,"reason":audit_reason(&input.reason)}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    async fn delivery_proof(
+        &self,
+        actor: &AuthContext,
+        project_id: &str,
+        run_id: &str,
+        sha: &str,
+        target: &str,
+        mode: DeliveryMode,
+    ) -> ControlResult<DeliveryProof> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, project_id, &["OWNER"]).await?;
+        let project = tx.project(project_id).await?.ok_or_else(not_found)?;
+        let run = tx
+            .run_by_id(project_id, run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let item = tx
+            .work_row(project_id, &run.delivery_item_id)
+            .await?
+            .ok_or_else(internal)?;
+        if !project.enabled
+            || run.state != "ACTIVE"
+            || !run.base_verified
+            || item.state != "APPROVED"
+            || item.phase != "DELIVER"
+            || item.role != "ANCHOR"
+            || item.candidate_sha.as_deref() != Some(sha)
+        {
+            return Err(delivery_gate_error(
+                "Run and exact anchor candidate are not eligible.",
+            ));
+        }
+        let source = tx
+            .candidate_source(project_id, &item.id, item.candidate_epoch)
+            .await?
+            .ok_or_else(internal)?;
+        let frozen = policy_dto(
+            &tx.policy(project_id, run.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let current = policy_dto(
+            &tx.policy(project_id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let deps = tx
+            .dependency_outputs(project_id, run_id, &item.id)
+            .await?
+            .into_iter()
+            .map(|(_, sha, state)| {
+                if state == "DONE" {
+                    sha.ok_or_else(internal)
+                } else {
+                    Err(delivery_gate_error("Unfinished dependency."))
+                }
+            })
+            .collect::<ControlResult<Vec<_>>>()?;
+        tx.commit().await?;
+        if !frozen.delivery.allowed_modes.contains(&mode)
+            || !current.delivery.allowed_modes.contains(&mode)
+        {
+            return Err(delivery_gate_error(
+                "Mode not allowed by frozen/current policy.",
+            ));
+        }
+        let git = self
+            .git
+            .as_ref()
+            .ok_or_else(|| delivery_gate_error("Trusted Git required."))?;
+        let git_proof = git
+            .verify_candidate(
+                &project.repository_url,
+                &project.target_ref,
+                &run.base_sha,
+                &source.work_ref,
+                sha,
+                &deps,
+            )
+            .await?;
+        if git_proof.base_sha != run.base_sha
+            || git_proof.candidate_sha != sha
+            || git_proof.work_ref != source.work_ref
+            || git_proof.dependency_shas != deps
+        {
+            return Err(delivery_gate_error("Candidate proof mismatch."));
+        }
+        validate_candidate_paths(&item, &current, &git_proof)?;
+        let authority = self
+            .refresh_authority(actor, &project, &item, &frozen)
+            .await?;
+        let current_authority = if current == frozen {
+            authority.clone()
+        } else {
+            self.refresh_authority(actor, &project, &item, &current)
+                .await?
+        };
+        // Observe exact target last, after evidence and immutable source verification.
+        let actual = git
+            .verify_base(&project.repository_url, &project.target_ref, &run.base_sha)
+            .await?;
+        validate_base_proof(&run.base_sha, &actual)?;
+        if actual.target_sha != target {
+            return Err(delivery_gate_error("Trusted target reference changed."));
+        }
+        Ok(DeliveryProof {
+            project,
+            run,
+            item,
+            source,
+            frozen,
+            current,
+            authority,
+            current_authority,
+            deps,
+        })
+    }
+
     /// Retrieve current or explicitly requested immutable content and its matching run.
     pub async fn requirement_get(
         &self,
@@ -3783,6 +4198,137 @@ fn evidence_dto(row: &EvidenceRow) -> ControlResult<Evidence> {
         verified_by: row.verified_by.clone(),
         verified_at: row.verified_at_ms.map(dt).transpose()?,
         created_at: dt(row.created_at_ms)?,
+    })
+}
+struct DeliveryProof {
+    project: ProjectRow,
+    run: RunRow,
+    item: WorkRow,
+    source: CandidateSource,
+    frozen: Policy,
+    current: Policy,
+    authority: Vec<co_partner_infrastructure::EvidenceProof>,
+    current_authority: Vec<co_partner_infrastructure::EvidenceProof>,
+    deps: Vec<String>,
+}
+fn delivery_gate_error(message: &str) -> ControlError {
+    error(ErrorCode::DeliveryGateFailed, message)
+}
+async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> ControlResult<()> {
+    let project = tx.project(&p.project.id).await?.ok_or_else(not_found)?;
+    let run = tx
+        .run_by_id(&p.project.id, &p.run.id)
+        .await?
+        .ok_or_else(not_found)?;
+    let item = tx
+        .work_row(&p.project.id, &p.item.id)
+        .await?
+        .ok_or_else(not_found)?;
+    if project != p.project
+        || run != p.run
+        || item != p.item
+        || tx
+            .candidate_source(&project.id, &item.id, item.candidate_epoch)
+            .await?
+            .as_ref()
+            != Some(&p.source)
+        || tx
+            .count_unfinished_dependencies(&project.id, &run.id, &item.id)
+            .await?
+            > 0
+    {
+        return Err(delivery_gate_error(
+            "Run, project, candidate or dependencies changed.",
+        ));
+    }
+    let deps = tx
+        .dependency_outputs(&project.id, &run.id, &item.id)
+        .await?
+        .into_iter()
+        .map(|(_, sha, state)| {
+            if state == "DONE" {
+                sha.ok_or_else(internal)
+            } else {
+                Err(delivery_gate_error("Unfinished dependency."))
+            }
+        })
+        .collect::<ControlResult<Vec<_>>>()?;
+    if deps != p.deps {
+        return Err(delivery_gate_error("Dependency SHA changed."));
+    }
+    let evidence = tx
+        .candidate_evidence(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
+        .await?;
+    let heads = tx
+        .provider_heads(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
+        .await?;
+    evidence_gate(&evidence, &p.frozen, &p.authority, &heads)?;
+    evidence_gate(&evidence, &p.current, &p.current_authority, &heads)?;
+    let findings = tx.open_findings(&project.id, &item.id).await?;
+    if findings.iter().any(|f| {
+        p.frozen
+            .review
+            .blocking_severities
+            .iter()
+            .chain(&p.current.review.blocking_severities)
+            .any(|s| enum_text(*s).ok().as_ref() == Some(&f.severity))
+    }) {
+        return Err(delivery_gate_error("Blocking finding remains."));
+    }
+    let contributors = tx.contributor_ids(&project.id, &run.id, &item.id).await?;
+    let mut count = 0;
+    for reviewer in tx
+        .approved_reviewers(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
+        .await?
+    {
+        let profile = tx.executor_profile(&reviewer).await?;
+        if !contributors.contains(&reviewer)
+            && tx.principal(&reviewer).await?.is_some_and(|p| p.enabled)
+            && profile
+                .as_ref()
+                .is_some_and(|q| q.enabled && p.current.allowed_engines.contains(&q.engine))
+            && tx
+                .roles(&project.id, &reviewer)
+                .await?
+                .iter()
+                .any(|r| r == "REVIEWER")
+        {
+            count += 1;
+        }
+    }
+    if count
+        < p.frozen
+            .review
+            .min_distinct_approvals
+            .max(p.current.review.min_distinct_approvals)
+    {
+        return Err(delivery_gate_error(
+            "Current independent approval quorum is insufficient.",
+        ));
+    }
+    Ok(())
+}
+fn delivery_dto(r: &DeliveryRow) -> ControlResult<Delivery> {
+    Ok(Delivery {
+        id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        run_id: r.run_id.clone(),
+        work_item_id: r.work_item_id.clone(),
+        candidate_epoch: r.candidate_epoch.to_string(),
+        candidate_sha: r.candidate_sha.clone(),
+        target_ref: r.target_ref.clone(),
+        expected_target_sha: r.expected_target_sha.clone(),
+        mode: serde_json::from_value(Value::String(r.mode.clone())).map_err(|_| internal())?,
+        state: serde_json::from_value(Value::String(r.state.clone())).map_err(|_| internal())?,
+        authorized_by: r.authorized_by.clone(),
+        confirmed_by: r.confirmed_by.clone(),
+        external_ref: r.external_ref.clone(),
+        observed_sha: r.observed_sha.clone(),
+        reason: serde_json::from_str(&r.reason).map_err(|_| internal())?,
+        revision: r.revision.to_string(),
+        created_at: dt(r.created_at_ms)?,
+        updated_at: dt(r.updated_at_ms)?,
+        ended_at: r.ended_at_ms.map(dt).transpose()?,
     })
 }
 fn head_matches(row: &EvidenceRow, heads: &[ProviderHeadRow]) -> bool {
