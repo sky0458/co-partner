@@ -1,0 +1,270 @@
+//! Actual command boundary exercised through the native file-backed repository.
+use co_partner_contracts::v1::*;
+use co_partner_domain::ControlDomain;
+use co_partner_infrastructure::SqliteRepository;
+use serde_json::json;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const ADMIN: &str = "00000000-0000-4000-8000-000000000001";
+const OWNER: &str = "00000000-0000-4000-8000-000000000002";
+const STRANGER: &str = "00000000-0000-4000-8000-000000000003";
+fn auth(id: &str, admin: bool) -> AuthContext {
+    AuthContext {
+        principal_id: id.into(),
+        global_admin: admin,
+        request_id: "test-request".into(),
+    }
+}
+fn key(number: u32) -> String {
+    format!("test-key-{number:020}")
+}
+fn project_command(number: u32) -> ProjectRegister {
+    serde_json::from_value(json!({
+        "idempotency_key":key(number), "slug":format!("project-{number}"), "name":"测试项目",
+        "repository_url":"https://github.com/example/test", "target_ref":"refs/heads/main",
+        "owner_principal_id": OWNER,
+        "policy": {
+            "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
+            "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":3,
+            "max_failed_attempts_per_item":10,
+            "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
+            "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
+            "validation":{"required":[{"check_key":"test","kind":"TEST","allowed_sources":["trusted-validator"]}]},
+            "review":{"min_distinct_approvals":1,"blocking_severities":["BLOCKER","HIGH"],"independent":true},
+            "delivery":{"allowed_modes":["MANUAL_ACCEPT"],"require_owner_authorization":true},
+            "resource_policy":{"require_isolated_worktree":true,"exclusive_keys":[]}
+        }
+    })).unwrap()
+}
+fn requirement_command(project_id: &str, number: u32) -> RequirementCreate {
+    serde_json::from_value(json!({
+        "project_id": project_id, "idempotency_key": key(number),
+        "external_ref":format!("REQ-{number}"),"title":"需求标题",
+        "body_markdown":"# 需求\n必须保存原始内容。",
+        "acceptance_criteria":[{"id":"criterion-1","text":"重启后可读取"}],
+        "references":[], "priority":50
+    }))
+    .unwrap()
+}
+async fn fixture() -> (TempDir, SqliteRepository, ControlDomain) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteRepository::open(&dir.path().join("test.db"))
+        .await
+        .unwrap();
+    for (id, subject) in [(ADMIN, "admin"), (OWNER, "owner"), (STRANGER, "stranger")] {
+        store
+            .provision_human(id, "test-issuer", subject, subject)
+            .await
+            .unwrap();
+    }
+    let domain = ControlDomain::new(Arc::new(store.clone()));
+    (dir, store, domain)
+}
+#[tokio::test]
+async fn register_and_replay_without_membership_bypass() {
+    let (_dir, _store, domain) = fixture().await;
+    let input = project_command(1);
+    let error = domain
+        .project_register(&auth(OWNER, false), input.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Forbidden);
+    let registered = domain
+        .project_register(&auth(ADMIN, true), input.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        domain
+            .project_register(&auth(ADMIN, true), input.clone())
+            .await
+            .unwrap(),
+        registered
+    );
+    let mut different = input.clone();
+    different.name.push_str("变化");
+    assert_eq!(
+        domain
+            .project_register(&auth(ADMIN, true), different)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::IdempotencyConflict
+    );
+    let id = registered.project.id;
+    assert_eq!(
+        domain
+            .project_get(&auth(ADMIN, true), &id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        domain
+            .project_get(&auth(OWNER, false), &id)
+            .await
+            .unwrap()
+            .project
+            .id,
+        id
+    );
+}
+#[tokio::test]
+async fn draft_persists_and_replay_survives_restart() {
+    let (dir, store, domain) = fixture().await;
+    let project = domain
+        .project_register(&auth(ADMIN, true), project_command(1))
+        .await
+        .unwrap()
+        .project;
+    let command = requirement_command(&project.id, 2);
+    let created = domain
+        .requirement_create(&auth(OWNER, false), command.clone())
+        .await
+        .unwrap();
+    assert_eq!(created.requirement.derived_status, RequirementStatus::Draft);
+    assert_eq!(created.requirement.head_version, "1");
+    assert_eq!(created.requirement.revision, "1");
+    assert_eq!(created.version.body_markdown, "# 需求\n必须保存原始内容。");
+    assert_eq!(
+        domain
+            .requirement_create(&auth(STRANGER, false), command.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    drop(domain);
+    store.close().await;
+    let reopened = SqliteRepository::open(&dir.path().join("test.db"))
+        .await
+        .unwrap();
+    let domain = ControlDomain::new(Arc::new(reopened));
+    assert_eq!(
+        domain
+            .requirement_create(&auth(OWNER, false), command)
+            .await
+            .unwrap(),
+        created
+    );
+    assert_eq!(
+        domain
+            .requirement_get(
+                &auth(OWNER, false),
+                RequirementGet {
+                    project_id: project.id,
+                    requirement_id: created.requirement.id.clone(),
+                    version: None,
+                    run_id: None
+                },
+            )
+            .await
+            .unwrap(),
+        created
+    );
+}
+#[tokio::test]
+async fn rollback_if_audit_write_fails() {
+    let (dir, _store, domain) = fixture().await;
+    let project = domain
+        .project_register(&auth(ADMIN, true), project_command(1))
+        .await
+        .unwrap()
+        .project;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db"));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fault_audit BEFORE INSERT ON audit_events WHEN NEW.event_type='REQUIREMENT_CREATED' BEGIN SELECT RAISE(ABORT,'synthetic fault'); END").execute(&pool).await.unwrap();
+    let command = requirement_command(&project.id, 2);
+    assert!(domain
+        .requirement_create(&auth(OWNER, false), command.clone())
+        .await
+        .is_err());
+    let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM requirements")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM idempotency_receipts WHERE tool_name='co_partner_requirement_create'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    sqlx::query("DROP TRIGGER fault_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(domain
+        .requirement_create(&auth(OWNER, false), command)
+        .await
+        .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_cas_has_one_winner() {
+    let (_dir, _store, domain) = fixture().await;
+    let p = domain
+        .project_register(&auth(ADMIN, true), project_command(1))
+        .await
+        .unwrap()
+        .project;
+    let original = domain
+        .requirement_create(&auth(OWNER, false), requirement_command(&p.id, 2))
+        .await
+        .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(33));
+    let mut joins = Vec::new();
+    for i in 0..32u32 {
+        let d = domain.clone();
+        let b = barrier.clone();
+        let p = p.id.clone();
+        let id = original.requirement.id.clone();
+        joins.push(tokio::spawn(async move {
+            let command = RequirementUpdate {
+                project_id: p,
+                idempotency_key: key(100 + i),
+                expected_revision: "1".into(),
+                requirement_id: id,
+                title: format!("修改 {i}"),
+                body_markdown: format!("内容 {i}"),
+                acceptance_criteria: vec![],
+                references: vec![],
+                priority: None,
+                reason: "版本并发测试".into(),
+            };
+            b.wait().await;
+            d.requirement_update(&auth(OWNER, false), command).await
+        }));
+    }
+    barrier.wait().await;
+    let mut winners = 0;
+    for join in joins {
+        match join.await.unwrap() {
+            Ok(result) => {
+                winners += 1;
+                assert_eq!(result.requirement.revision, "2");
+                assert_eq!(result.version.version, "2");
+            }
+            Err(err) => assert_eq!(err.code, ErrorCode::RevisionConflict),
+        }
+    }
+    assert_eq!(winners, 1);
+    let history = domain
+        .requirement_get(
+            &auth(OWNER, false),
+            RequirementGet {
+                project_id: p.id,
+                requirement_id: original.requirement.id.clone(),
+                version: Some("1".into()),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.version, original.version);
+}

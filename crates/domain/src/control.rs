@@ -1,0 +1,853 @@
+//! Durable project and requirement invariants. No SQLx, HTTP, MCP or external I/O.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use co_partner_contracts::v1::{records::*, *};
+use co_partner_infrastructure::{ControlStore, ControlTransaction, SummaryFacts};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+const REGISTER: &str = "co_partner_project_register";
+const CREATE: &str = "co_partner_requirement_create";
+const UPDATE: &str = "co_partner_requirement_update";
+
+/// Owns project/requirement invariants and atomic persistence decisions.
+#[derive(Clone)]
+pub struct ControlDomain {
+    store: Arc<dyn ControlStore>,
+}
+impl ControlDomain {
+    /// Construct the domain independently of the concrete database implementation.
+    pub fn new(store: Arc<dyn ControlStore>) -> Self {
+        Self { store }
+    }
+
+    /// Register a new project, policy v1 and its owner atomically.
+    pub async fn project_register(
+        &self,
+        actor: &AuthContext,
+        input: ProjectRegister,
+    ) -> ControlResult<ProjectResult> {
+        let mut tx = self.store.begin_write().await?;
+        authenticate(&mut *tx, actor).await?;
+        if !actor.global_admin {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Global project registration is not permitted.",
+            ));
+        }
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(actor, None, REGISTER, &input.idempotency_key, &input)?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        let owner = tx
+            .principal(&input.owner_principal_id)
+            .await?
+            .filter(|p| p.enabled && p.kind == "HUMAN")
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::InvalidArgument,
+                    "The project owner must be an enabled preprovisioned human.",
+                )
+            })?;
+        if !canonical_uuid(&owner.id) {
+            return Err(invalid("owner_principal_id"));
+        }
+        validate_project(&input)?;
+        validate_policy(&input.policy)?;
+        let policy_json = canonical(&input.policy)?;
+        let row = ProjectRow {
+            id: new_id(),
+            slug: input.slug,
+            name: input.name,
+            repository_url: input.repository_url,
+            target_ref: input.target_ref,
+            enabled: true,
+            policy_version: 1,
+            revision: 1,
+            created_at_ms: context.now,
+            updated_at_ms: context.now,
+        };
+        let policy_row = PolicyRow {
+            project_id: row.id.clone(),
+            version: 1,
+            digest: digest(policy_json.as_bytes()),
+            policy_json,
+            created_by: actor.principal_id.clone(),
+            created_at_ms: context.now,
+        };
+        let result = ProjectResult {
+            project: project_dto(&row)?,
+            policy: policy_dto(&policy_row)?,
+        };
+        tx.insert_project(&row).await?;
+        tx.insert_policy(&policy_row).await?;
+        tx.insert_owner(&row.id, &owner.id, context.now).await?;
+        let event = context.event(
+            &row.id,
+            "PROJECT",
+            &row.id,
+            "PROJECT_REGISTERED",
+            json!({"policy_version":"1"}),
+        );
+        context.finish(&mut *tx, &result, event).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Return a project only to its presently authorized members, even for a global administrator.
+    pub async fn project_get(
+        &self,
+        actor: &AuthContext,
+        project: &str,
+    ) -> ControlResult<ProjectDetails> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, project, &[]).await?;
+        let row = tx.project(project).await?.ok_or_else(not_found)?;
+        let policy = tx
+            .policy(project, row.policy_version)
+            .await?
+            .ok_or_else(internal)?;
+        let facts = tx.summary(project).await?;
+        let result = ProjectDetails {
+            project: project_dto(&row)?,
+            policy: policy_dto(&policy)?,
+            status_summary: summary_dto(facts)?,
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Create a draft and its immutable first content version.
+    pub async fn requirement_create(
+        &self,
+        actor: &AuthContext,
+        input: RequirementCreate,
+    ) -> ControlResult<RequirementResult> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            CREATE,
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        if let Some(reference) = &input.external_ref {
+            bounded_nonempty(reference, 512, "external_ref")?;
+        }
+        let content = Content::new(
+            &input.title,
+            &input.body_markdown,
+            &input.acceptance_criteria,
+            &input.references,
+            input.priority.unwrap_or(50),
+        )?;
+        let row = RequirementRow {
+            id: new_id(),
+            project_id: input.project_id.clone(),
+            external_ref: input.external_ref,
+            head_version: 1,
+            revision: 1,
+            created_by: actor.principal_id.clone(),
+            created_at_ms: context.now,
+            updated_at_ms: context.now,
+        };
+        let version = content.record(&row, 1, &actor.principal_id, context.now)?;
+        let result = requirement_result(&row, &version, &version, None, None)?;
+        tx.insert_requirement(&row).await?;
+        tx.insert_version(&version).await?;
+        let event = context.event(
+            &row.project_id,
+            "REQUIREMENT",
+            &row.id,
+            "REQUIREMENT_CREATED",
+            json!({"version":"1","revision":"1"}),
+        );
+        context.finish(&mut *tx, &result, event).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Atomically CAS the head and append a new version, provided no run is nonterminal.
+    pub async fn requirement_update(
+        &self,
+        actor: &AuthContext,
+        input: RequirementUpdate,
+    ) -> ControlResult<RequirementResult> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            UPDATE,
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        let mut row = tx
+            .requirement(&input.project_id, &input.requirement_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if row.revision != expected {
+            return Err(conflict(row.revision));
+        }
+        if tx
+            .latest_run(&row.project_id, &row.id, None)
+            .await?
+            .is_some_and(|run| matches!(run.state.as_str(), "ACTIVE" | "PAUSED" | "CANCELLING"))
+        {
+            return Err(error(
+                ErrorCode::PlanFrozen,
+                "A nonterminal run freezes this requirement.",
+            ));
+        }
+        let prior = tx
+            .version(&row.project_id, &row.id, row.head_version)
+            .await?
+            .ok_or_else(internal)?;
+        let priority = input
+            .priority
+            .unwrap_or(u8::try_from(prior.priority).map_err(|_| internal())?);
+        let content = Content::new(
+            &input.title,
+            &input.body_markdown,
+            &input.acceptance_criteria,
+            &input.references,
+            priority,
+        )?;
+        row.head_version = row.head_version.checked_add(1).ok_or_else(internal)?;
+        row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
+        row.updated_at_ms = context.now;
+        let version = content.record(&row, row.head_version, &actor.principal_id, context.now)?;
+        tx.insert_version(&version).await?;
+        if !tx.replace_requirement_head(&row, expected).await? {
+            return Err(conflict(expected));
+        }
+        let result = requirement_result(&row, &version, &version, None, None)?;
+        // Avoid copying arbitrary user-written reason/description into audit event payload.
+        let event = context.event(
+            &row.project_id,
+            "REQUIREMENT",
+            &row.id,
+            "REQUIREMENT_UPDATED",
+            json!({"version":row.head_version.to_string(),"revision":row.revision.to_string()}),
+        );
+        context.finish(&mut *tx, &result, event).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Retrieve current or explicitly requested immutable content and its matching run.
+    pub async fn requirement_get(
+        &self,
+        actor: &AuthContext,
+        input: RequirementGet,
+    ) -> ControlResult<RequirementResult> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let row = tx
+            .requirement(&input.project_id, &input.requirement_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let head = tx
+            .version(&row.project_id, &row.id, row.head_version)
+            .await?
+            .ok_or_else(internal)?;
+        let head_run = tx
+            .latest_run(&row.project_id, &row.id, Some(row.head_version))
+            .await?;
+        let version_requested = input
+            .version
+            .as_deref()
+            .map(|v| positive_integer(v, "version"))
+            .transpose()?;
+        let explicit_run = if let Some(run_id) = input.run_id {
+            Some(
+                tx.run(&row.project_id, &row.id, &run_id)
+                    .await?
+                    .ok_or_else(not_found)?,
+            )
+        } else {
+            None
+        };
+        let selected = match (&explicit_run, version_requested) {
+            (Some(run), Some(version)) if run.requirement_version != version => {
+                return Err(invalid("version/run_id"))
+            }
+            (Some(run), _) => run.requirement_version,
+            (None, Some(version)) => version,
+            (None, None) => row.head_version,
+        };
+        let version = if selected == row.head_version {
+            head.clone()
+        } else {
+            tx.version(&row.project_id, &row.id, selected)
+                .await?
+                .ok_or_else(not_found)?
+        };
+        let selected_run = if explicit_run.is_some() {
+            explicit_run
+        } else if selected == row.head_version {
+            head_run.clone()
+        } else {
+            tx.latest_run(&row.project_id, &row.id, Some(selected))
+                .await?
+        };
+        let result = requirement_result(
+            &row,
+            &head,
+            &version,
+            head_run.as_ref(),
+            selected_run.as_ref(),
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+fn error(code: ErrorCode, message: &str) -> ControlError {
+    ControlError {
+        code,
+        message: message.into(),
+        retryable: false,
+        details: BTreeMap::new(),
+    }
+}
+fn internal() -> ControlError {
+    error(
+        ErrorCode::InternalError,
+        "A persistent record could not be interpreted.",
+    )
+}
+fn not_found() -> ControlError {
+    error(
+        ErrorCode::NotFound,
+        "The requested resource is unavailable.",
+    )
+}
+fn invalid(field: &str) -> ControlError {
+    let mut e = error(ErrorCode::InvalidArgument, "Input is invalid.");
+    e.details.insert("field".into(), field.into());
+    e
+}
+fn conflict(revision: i64) -> ControlError {
+    let mut e = error(
+        ErrorCode::RevisionConflict,
+        "Record changed; refresh before retrying.",
+    );
+    e.details
+        .insert("current_revision".into(), revision.to_string());
+    e
+}
+fn limit(field: &str) -> ControlError {
+    let mut e = error(
+        ErrorCode::LimitExceeded,
+        "Input exceeds a documented limit.",
+    );
+    e.details.insert("field".into(), field.into());
+    e
+}
+fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+fn canonical_uuid(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+}
+fn positive_integer(value: &str, field: &str) -> ControlResult<i64> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|v| *v > 0 && v.to_string() == value)
+        .ok_or_else(|| invalid(field))
+}
+fn key(value: &str) -> ControlResult<()> {
+    if (16..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(())
+    } else {
+        Err(invalid("idempotency_key"))
+    }
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn canonical<T: Serialize>(value: &T) -> ControlResult<String> {
+    // serde_json Value uses sorted maps (preserve_order is not enabled); arrays retain order.
+    serde_json::to_string(&serde_json::to_value(value).map_err(|_| internal())?)
+        .map_err(|_| internal())
+}
+fn request_digest<T: Serialize>(input: &T) -> ControlResult<String> {
+    let mut value = serde_json::to_value(input).map_err(|_| internal())?;
+    value
+        .as_object_mut()
+        .ok_or_else(internal)?
+        .remove("idempotency_key");
+    Ok(digest(canonical(&value)?.as_bytes()))
+}
+fn dt(ms: i64) -> ControlResult<String> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .ok_or_else(internal)
+}
+async fn authenticate(tx: &mut dyn ControlTransaction, actor: &AuthContext) -> ControlResult<()> {
+    if !canonical_uuid(&actor.principal_id)
+        || !tx
+            .principal(&actor.principal_id)
+            .await?
+            .is_some_and(|p| p.enabled)
+    {
+        return Err(error(
+            ErrorCode::AuthenticationRequired,
+            "An enabled authenticated principal is required.",
+        ));
+    }
+    Ok(())
+}
+async fn authorize(
+    tx: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    project: &str,
+    permitted: &[&str],
+) -> ControlResult<()> {
+    authenticate(tx, actor).await?;
+    if !canonical_uuid(project) {
+        return Err(not_found());
+    }
+    let roles = tx.roles(project, &actor.principal_id).await?;
+    if roles.is_empty() {
+        return Err(not_found());
+    }
+    if !permitted.is_empty() && !roles.iter().any(|role| permitted.contains(&role.as_str())) {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "The project role does not permit this operation.",
+        ));
+    }
+    Ok(())
+}
+
+/// Domain-owned command metadata. The receipt and audit event commit with all mutations.
+struct WriteContext<'a> {
+    actor: &'a AuthContext,
+    project: Option<&'a str>,
+    tool: &'static str,
+    key: &'a str,
+    hash: String,
+    now: i64,
+}
+impl<'a> WriteContext<'a> {
+    fn new<T: Serialize>(
+        actor: &'a AuthContext,
+        project: Option<&'a str>,
+        tool: &'static str,
+        key: &'a str,
+        input: &T,
+    ) -> ControlResult<Self> {
+        Ok(Self {
+            actor,
+            project,
+            tool,
+            key,
+            hash: request_digest(input)?,
+            now: Utc::now().timestamp_millis(),
+        })
+    }
+    fn scope(&self) -> &str {
+        self.project.unwrap_or("GLOBAL")
+    }
+    async fn replay<T: DeserializeOwned>(
+        &self,
+        tx: &mut dyn ControlTransaction,
+    ) -> ControlResult<Option<T>> {
+        let Some(row) = tx
+            .receipt(&self.actor.principal_id, self.scope(), self.tool, self.key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if row.request_sha256 != self.hash {
+            return Err(error(
+                ErrorCode::IdempotencyConflict,
+                "The idempotency key is already bound to different parameters.",
+            ));
+        }
+        serde_json::from_str(&row.result_json)
+            .map(Some)
+            .map_err(|_| internal())
+    }
+    fn event(&self, project: &str, kind: &str, id: &str, event: &str, payload: Value) -> EventRow {
+        EventRow {
+            project_id: project.into(),
+            aggregate_type: kind.into(),
+            aggregate_id: id.into(),
+            event_type: event.into(),
+            actor_id: self.actor.principal_id.clone(),
+            request_id: self.actor.request_id.clone(),
+            payload,
+            occurred_at_ms: self.now,
+        }
+    }
+    async fn finish<T: Serialize>(
+        &self,
+        tx: &mut dyn ControlTransaction,
+        result: &T,
+        event: EventRow,
+    ) -> ControlResult<()> {
+        tx.insert_event(&event).await?;
+        let row = ReceiptRow {
+            principal_id: self.actor.principal_id.clone(),
+            scope_key: self.scope().into(),
+            project_id: self.project.map(str::to_owned),
+            tool_name: self.tool.into(),
+            idempotency_key: self.key.into(),
+            request_sha256: self.hash.clone(),
+            result_json: canonical(result)?,
+            created_at_ms: self.now,
+        };
+        tx.insert_receipt(&row).await
+    }
+}
+
+fn bounded_nonempty(value: &str, max: usize, field: &str) -> ControlResult<()> {
+    if value.trim().is_empty() || value.contains('\0') {
+        Err(invalid(field))
+    } else if value.len() > max {
+        Err(limit(field))
+    } else {
+        Ok(())
+    }
+}
+fn normalized_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+}
+fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
+    bounded_nonempty(&input.name, 1024, "name")?;
+    bounded_nonempty(&input.slug, 128, "slug")?;
+    if !input
+        .slug
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(invalid("slug"));
+    }
+    let url = url::Url::parse(&input.repository_url).map_err(|_| invalid("repository_url"))?;
+    if !matches!(url.scheme(), "https" | "ssh")
+        || url.host_str().is_none()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.scheme() == "https" && !url.username().is_empty())
+    {
+        return Err(invalid("repository_url"));
+    }
+    let target = &input.target_ref;
+    if !target.starts_with("refs/heads/")
+        || target.len() <= 11
+        || target.contains("..")
+        || target.contains("@{")
+        || target.contains('\\')
+        || target.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[')
+        })
+        || target
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Err(invalid("target_ref"));
+    }
+    Ok(())
+}
+fn distinct_labels(values: &[String], field: &str) -> ControlResult<()> {
+    if values.is_empty() {
+        return Err(invalid(field));
+    }
+    let mut seen = BTreeSet::new();
+    for value in values {
+        bounded_nonempty(value, 256, field)?;
+        if !seen.insert(value) {
+            return Err(invalid(field));
+        }
+    }
+    Ok(())
+}
+fn validate_policy(p: &Policy) -> ControlResult<()> {
+    distinct_labels(&p.allowed_engines, "allowed_engines")?;
+    distinct_labels(&p.allowed_capabilities, "allowed_capabilities")?;
+    distinct_labels(&p.allowed_paths, "allowed_paths")?;
+    if p.allowed_paths.iter().any(|path| !normalized_path(path)) {
+        return Err(invalid("allowed_paths"));
+    }
+    if p.max_parallel_executions == 0
+        || p.max_attempts_per_phase == 0
+        || p.max_failed_attempts_per_item == 0
+        || p.lease.min_seconds < 60
+        || p.lease.max_seconds > 900
+        || p.lease.min_seconds > p.lease.default_seconds
+        || p.lease.default_seconds > p.lease.max_seconds
+        || p.lease.hard_deadline_seconds < p.lease.max_seconds
+        || p.retry.base_seconds == 0
+        || p.retry.base_seconds > p.retry.max_seconds
+        || p.retry.max_reconciliation_seconds == 0
+        || !p.review.independent
+        || p.review.min_distinct_approvals == 0
+        || !p.review.blocking_severities.contains(&Severity::Blocker)
+        || !p.delivery.require_owner_authorization
+        || p.delivery.allowed_modes.is_empty()
+        || !p.resource_policy.require_isolated_worktree
+    {
+        return Err(invalid("policy"));
+    }
+    if p.validation.required.is_empty() {
+        return Err(invalid("validation.required"));
+    }
+    let mut checks = BTreeSet::new();
+    for check in &p.validation.required {
+        bounded_nonempty(&check.check_key, 256, "check_key")?;
+        if !checks.insert(&check.check_key) {
+            return Err(invalid("validation.required"));
+        }
+        if !matches!(
+            check.kind,
+            EvidenceKind::Test
+                | EvidenceKind::Ci
+                | EvidenceKind::Build
+                | EvidenceKind::Artifact
+                | EvidenceKind::Commit
+        ) {
+            return Err(invalid("validation.kind"));
+        }
+        distinct_labels(&check.allowed_sources, "allowed_sources")?;
+    }
+    Ok(())
+}
+
+struct Content<'a> {
+    title: &'a str,
+    body: &'a str,
+    acceptance: &'a [AcceptanceCriterion],
+    references: &'a [RequirementReference],
+    priority: u8,
+}
+impl<'a> Content<'a> {
+    fn new(
+        title: &'a str,
+        body: &'a str,
+        acceptance: &'a [AcceptanceCriterion],
+        references: &'a [RequirementReference],
+        priority: u8,
+    ) -> ControlResult<Self> {
+        bounded_nonempty(title, 4096, "title")?;
+        if body.len() > 256 * 1024 {
+            return Err(limit("body_markdown"));
+        }
+        if acceptance.len() > 100 {
+            return Err(limit("acceptance_criteria"));
+        }
+        if references.len() > 100 {
+            return Err(limit("references"));
+        }
+        if priority > 100 {
+            return Err(invalid("priority"));
+        }
+        let mut ids = BTreeSet::new();
+        for criterion in acceptance {
+            bounded_nonempty(&criterion.id, 256, "acceptance_criteria.id")?;
+            if !ids.insert(&criterion.id) {
+                return Err(invalid("acceptance_criteria.id"));
+            }
+            if criterion.text.len() > 4096 {
+                return Err(limit("acceptance_criteria.text"));
+            }
+        }
+        for reference in references {
+            bounded_nonempty(&reference.label, 1024, "references.label")?;
+            bounded_nonempty(&reference.uri, 4096, "references.uri")?;
+            let uri = url::Url::parse(&reference.uri).map_err(|_| invalid("references.uri"))?;
+            if !matches!(uri.scheme(), "https" | "artifact") || uri.password().is_some() {
+                return Err(invalid("references.uri"));
+            }
+            if reference.sha256.as_deref().is_some_and(|sha| {
+                sha.len() != 64
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            }) {
+                return Err(invalid("references.sha256"));
+            }
+        }
+        Ok(Self {
+            title,
+            body,
+            acceptance,
+            references,
+            priority,
+        })
+    }
+    fn record(
+        &self,
+        row: &RequirementRow,
+        version: i64,
+        actor: &str,
+        now: i64,
+    ) -> ControlResult<VersionRow> {
+        let content = json!({"title":self.title,"body_markdown":self.body,"acceptance_criteria":self.acceptance,"references":self.references,"priority":self.priority});
+        Ok(VersionRow {
+            project_id: row.project_id.clone(),
+            requirement_id: row.id.clone(),
+            version,
+            title: self.title.into(),
+            body_markdown: self.body.into(),
+            acceptance_json: canonical(&self.acceptance)?,
+            references_json: canonical(&self.references)?,
+            priority: i64::from(self.priority),
+            content_sha256: digest(canonical(&content)?.as_bytes()),
+            created_by: actor.into(),
+            created_at_ms: now,
+        })
+    }
+}
+fn project_dto(r: &ProjectRow) -> ControlResult<Project> {
+    Ok(Project {
+        id: r.id.clone(),
+        slug: r.slug.clone(),
+        name: r.name.clone(),
+        repository_url: r.repository_url.clone(),
+        target_ref: r.target_ref.clone(),
+        enabled: r.enabled,
+        policy_version: r.policy_version.to_string(),
+        revision: r.revision.to_string(),
+        created_at: dt(r.created_at_ms)?,
+        updated_at: dt(r.updated_at_ms)?,
+    })
+}
+fn policy_dto(r: &PolicyRow) -> ControlResult<PolicyVersion> {
+    Ok(PolicyVersion {
+        version: r.version.to_string(),
+        digest: r.digest.clone(),
+        policy: serde_json::from_str(&r.policy_json).map_err(|_| internal())?,
+    })
+}
+fn derived(state: &str, has_execution: bool) -> ControlResult<RequirementStatus> {
+    match state {
+        "NONE" => Ok(RequirementStatus::Draft),
+        "ACTIVE" if !has_execution => Ok(RequirementStatus::Ready),
+        "ACTIVE" => Ok(RequirementStatus::Active),
+        "PAUSED" => Ok(RequirementStatus::Paused),
+        "CANCELLING" => Ok(RequirementStatus::Cancelling),
+        "CANCELLED" => Ok(RequirementStatus::Cancelled),
+        "DONE" => Ok(RequirementStatus::Done),
+        _ => Err(internal()),
+    }
+}
+fn run_dto(r: &RunRow) -> ControlResult<Run> {
+    let state = match r.state.as_str() {
+        "ACTIVE" => RunState::Active,
+        "PAUSED" => RunState::Paused,
+        "CANCELLING" => RunState::Cancelling,
+        "CANCELLED" => RunState::Cancelled,
+        "DONE" => RunState::Done,
+        _ => return Err(internal()),
+    };
+    Ok(Run {
+        id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        requirement_id: r.requirement_id.clone(),
+        requirement_version: r.requirement_version.to_string(),
+        run_no: r.run_no.to_string(),
+        policy_version: r.policy_version.to_string(),
+        policy_digest: r.policy_digest.clone(),
+        base_sha: r.base_sha.clone(),
+        state,
+        revision: r.revision.to_string(),
+        delivery_item_id: r.delivery_item_id.clone(),
+        created_at: dt(r.created_at_ms)?,
+        ended_at: r.ended_at_ms.map(dt).transpose()?,
+    })
+}
+fn requirement_result(
+    row: &RequirementRow,
+    head: &VersionRow,
+    selected: &VersionRow,
+    head_run: Option<&RunRow>,
+    run: Option<&RunRow>,
+) -> ControlResult<RequirementResult> {
+    let status = head_run
+        .map(|r| derived(&r.state, r.has_execution))
+        .transpose()?
+        .unwrap_or(RequirementStatus::Draft);
+    Ok(RequirementResult {
+        requirement: Requirement {
+            id: row.id.clone(),
+            project_id: row.project_id.clone(),
+            external_ref: row.external_ref.clone(),
+            head_version: row.head_version.to_string(),
+            priority: u8::try_from(head.priority).map_err(|_| internal())?,
+            revision: row.revision.to_string(),
+            derived_status: status,
+            latest_run_id: head_run.map(|r| r.id.clone()),
+            created_at: dt(row.created_at_ms)?,
+            updated_at: dt(row.updated_at_ms)?,
+        },
+        version: RequirementVersion {
+            project_id: selected.project_id.clone(),
+            requirement_id: selected.requirement_id.clone(),
+            version: selected.version.to_string(),
+            title: selected.title.clone(),
+            body_markdown: selected.body_markdown.clone(),
+            acceptance_criteria: serde_json::from_str(&selected.acceptance_json)
+                .map_err(|_| internal())?,
+            references: serde_json::from_str(&selected.references_json).map_err(|_| internal())?,
+            content_sha256: selected.content_sha256.clone(),
+            created_by: selected.created_by.clone(),
+            created_at: dt(selected.created_at_ms)?,
+        },
+        run: run.map(run_dto).transpose()?,
+    })
+}
+fn summary_dto(facts: SummaryFacts) -> ControlResult<StatusSummary> {
+    let mut summary = StatusSummary::default();
+    for (state, has_execution, count) in facts.requirements {
+        let status = derived(&state, has_execution)?;
+        let label = serde_json::to_value(status)
+            .map_err(|_| internal())?
+            .as_str()
+            .ok_or_else(internal)?
+            .to_owned();
+        *summary.requirements_by_status.entry(label).or_default() +=
+            u64::try_from(count).map_err(|_| internal())?;
+    }
+    for (phase, state, count) in facts.work_items {
+        summary.items_by_phase_state.insert(
+            format!("{phase}/{state}"),
+            u64::try_from(count).map_err(|_| internal())?,
+        );
+    }
+    summary.live_executions = u64::try_from(facts.live_executions).map_err(|_| internal())?;
+    summary.open_decisions = u64::try_from(facts.open_decisions).map_err(|_| internal())?;
+    summary.open_deliveries = u64::try_from(facts.open_deliveries).map_err(|_| internal())?;
+    Ok(summary)
+}

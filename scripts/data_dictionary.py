@@ -1,5 +1,6 @@
 """Generate human-readable Chinese schema documentation and check its coverage."""
 import argparse
+import hashlib
 from pathlib import Path
 import re
 import sqlite3
@@ -10,6 +11,7 @@ DOC = ROOT / "docs/feat/sdlc-loop-foundation/20261223"
 SCHEMA = DOC / "schema-design.sql"
 MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
+FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
     "principals": "认证主体：由可信认证环境预配，不存储凭据或密码。",
     "executor_profiles": "执行器档案：登记已预配主体的引擎、能力和启用状态，不以模型标签证明身份。",
@@ -293,25 +295,44 @@ def render(source):
         conn.close()
     return "\n".join(lines).rstrip() + "\n"
 
+def schema_fingerprint(source):
+    """Hash actual sqlite_schema records including constraints and ordered index predicates."""
+    with tempfile.TemporaryDirectory() as tmp:
+        conn = sqlite3.connect(Path(tmp) / "fingerprint.db")
+        conn.executescript(source)
+        digest = hashlib.sha256()
+        rows = conn.execute("""SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema
+            WHERE tbl_name <> '_sqlx_migrations' AND tbl_name <> 'sqlite_sequence'
+            AND (name NOT LIKE 'sqlite_%' OR name LIKE 'sqlite_autoindex_%')
+            ORDER BY type COLLATE BINARY,name COLLATE BINARY""")
+        for row in rows:
+            for value in row:
+                encoded = value.encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
+        conn.close()
+        return digest.hexdigest() + "\n"
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     source = annotate(SCHEMA.read_text())
-    output = render(source)
+    # Do not rewrite previous migrations. Validate the final schema of the entire chain.
+    migrations = sorted(MIGRATIONS.glob("[0-9]*_*.sql"))
+    assert migrations, "missing SQLite migrations"
+    migration_source = "\n".join(path.read_text() for path in migrations)
+    output = render(migration_source)
+    assert render(source) == output, "design and complete migration chain schema/dictionary differ"
+    fingerprint = schema_fingerprint(migration_source)
     if args.check:
-        # Initial migration must implement all designed DDL statements. Ignore comments/transaction wrappers.
-        migration = MIGRATIONS / "0001_initial_schema.sql"
-        def ddl(text):
-            return "\n".join(line.strip() for line in text.splitlines()
-                if line.strip() and not line.lstrip().startswith("--")
-                and line.strip() not in ("BEGIN;", "COMMIT;", "PRAGMA foreign_keys = ON;"))
-        assert ddl(migration.read_text()) == ddl(source), "initial migration and design DDL differ"
         assert SCHEMA.read_text() == source, "DDL 中文注释未同步"
         assert DICT.read_text() == output, "数据字典与实际 schema 不一致"
+        assert FINGERPRINT.read_text() == fingerprint, "schema fingerprint is stale"
     else:
         SCHEMA.write_text(source)
         DICT.write_text(output)
+        FINGERPRINT.write_text(fingerprint)
 
 if __name__ == "__main__":
     main()

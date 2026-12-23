@@ -15,6 +15,7 @@ async fn migrates_file_and_reopens() {
     assert!(health.foreign_keys);
     assert_eq!(health.busy_timeout_ms, 5_000);
     assert!(health.checks_passed);
+    assert!(health.schema_matches);
     store.close().await;
     let reopened = SqliteRepository::open(&path).await.unwrap();
     assert_eq!(reopened.health().await.unwrap(), health);
@@ -59,4 +60,53 @@ async fn schema_rejects_orphan_rows() {
     assert_eq!(integrity, "ok");
     other.close().await.unwrap();
     store.close().await;
+}
+
+#[tokio::test]
+async fn reopened_file_rejects_missing_unique_index() {
+    use sqlx::{
+        sqlite::{SqliteConnectOptions, SqliteConnection},
+        Connection,
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("co-partner.db");
+    let store = SqliteRepository::open(&path).await.unwrap();
+    store.close().await;
+    let mut external = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    sqlx::query("DROP INDEX uq_live_attempt")
+        .execute(&mut external)
+        .await
+        .unwrap();
+    external.close().await.unwrap();
+    assert!(matches!(
+        SqliteRepository::open(&path).await,
+        Err(co_partner_infrastructure::SqliteOpenError::Unhealthy)
+    ));
+}
+
+#[tokio::test]
+async fn reopened_file_rejects_changed_index_predicate() {
+    use sqlx::{
+        sqlite::{SqliteConnectOptions, SqliteConnection},
+        Connection,
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("co-partner.db");
+    let store = SqliteRepository::open(&path).await.unwrap();
+    store.close().await;
+    let mut external = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    sqlx::query("DROP INDEX uq_active_resource")
+        .execute(&mut external)
+        .await
+        .unwrap();
+    sqlx::query("CREATE INDEX uq_active_resource ON resource_reservations(resource_key) WHERE released_at_ms IS NOT NULL").execute(&mut external).await.unwrap();
+    external.close().await.unwrap();
+    assert!(matches!(
+        SqliteRepository::open(&path).await,
+        Err(co_partner_infrastructure::SqliteOpenError::Unhealthy)
+    ));
 }

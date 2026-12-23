@@ -21,3 +21,6 @@ pub trait RequirementRepository: Send + Sync {
 
 mod sqlite;
 pub use sqlite::{SqliteHealth, SqliteOpenError, SqliteRepository};
+
+mod control_store;
+pub use control_store::{ControlStore, ControlTransaction, SummaryFacts};

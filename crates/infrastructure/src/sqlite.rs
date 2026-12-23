@@ -2,6 +2,7 @@
 
 use std::{path::Path, time::Duration};
 
+use sha2::{Digest, Sha256};
 use sqlx::{
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
@@ -9,6 +10,7 @@ use sqlx::{
 };
 
 static MIGRATIONS: Migrator = sqlx::migrate!("../../migrations/sqlite");
+const SCHEMA_SHA256: &str = include_str!("../../../migrations/sqlite/schema.sha256");
 
 /// Database startup and diagnostic errors; no SQL or credentials are returned to an API client.
 #[derive(Debug)]
@@ -44,6 +46,8 @@ pub struct SqliteHealth {
     pub foreign_keys: bool,
     /// Busy timeout in milliseconds.
     pub busy_timeout_ms: i64,
+    /// Actual schema structure matches the migration-chain fingerprint.
+    pub schema_matches: bool,
     /// Native JSON/FK/integrity checks.
     pub checks_passed: bool,
 }
@@ -51,7 +55,7 @@ pub struct SqliteHealth {
 /// Owns the production SQLite pool. No database handle crosses business-layer boundaries.
 #[derive(Clone)]
 pub struct SqliteRepository {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 impl SqliteRepository {
@@ -93,6 +97,7 @@ impl SqliteRepository {
             || health.synchronous != 2
             || !health.foreign_keys
             || health.busy_timeout_ms != 5_000
+            || !health.schema_matches
             || !health.checks_passed
         {
             repository.close().await;
@@ -132,6 +137,25 @@ impl SqliteRepository {
         let integrity = sqlx::query_scalar::<_, String>("PRAGMA quick_check")
             .fetch_all(&mut *conn)
             .await?;
+        // Migration checksums prove historical script, not currently installed constraints.
+        // Hash actual schema catalog to detect missing or changed UNIQUE indexes, predicates,
+        // foreign keys, table checks, or unexpected triggers/views.
+        let rows = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema
+            WHERE tbl_name <> '_sqlx_migrations' AND tbl_name <> 'sqlite_sequence'
+            AND (name NOT LIKE 'sqlite_%' OR name LIKE 'sqlite_autoindex_%')
+            ORDER BY type COLLATE BINARY,name COLLATE BINARY",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut digest = Sha256::new();
+        for (kind, name, table, sql) in rows {
+            for field in [kind, name, table, sql] {
+                digest.update((field.len() as u64).to_be_bytes());
+                digest.update(field.as_bytes());
+            }
+        }
+        let schema_matches = hex::encode(digest.finalize()) == SCHEMA_SHA256.trim();
         Ok(SqliteHealth {
             version,
             table_count,
@@ -139,6 +163,7 @@ impl SqliteRepository {
             synchronous,
             foreign_keys: foreign_keys == 1,
             busy_timeout_ms,
+            schema_matches,
             checks_passed: valid_json == 1
                 && !foreign_key_violation
                 && integrity.as_slice() == ["ok"],

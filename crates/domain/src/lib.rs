@@ -66,3 +66,6 @@ impl RequirementDomain {
             .replace_if_revision(expected_revision, requirement)
     }
 }
+
+mod control;
+pub use control::ControlDomain;

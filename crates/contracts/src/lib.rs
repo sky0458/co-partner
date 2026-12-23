@@ -38,3 +38,6 @@ pub enum RequirementError {
     Conflict,
     Storage,
 }
+
+/// Stable v1 data contracts shared by the four adjacent application layers.
+pub mod v1;

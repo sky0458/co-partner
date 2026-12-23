@@ -1,0 +1,480 @@
+//! Transaction-scoped, storage-neutral persistence ports for durable control-plane commands.
+//! The SQLite implementation executes SQL and technical constraints; all business decisions
+//! (authorization, versioning, lifecycle and idempotency) are made in Domain.
+
+use async_trait::async_trait;
+use co_partner_contracts::v1::{records::*, ControlError, ControlResult, ErrorCode};
+use sqlx::{sqlite::SqliteRow, Row, Sqlite, Transaction};
+
+use crate::SqliteRepository;
+
+/// Aggregated database facts; interpretation of lifecycle labels is a domain responsibility.
+#[derive(Default)]
+pub struct SummaryFacts {
+    pub requirements: Vec<(String, bool, i64)>,
+    pub work_items: Vec<(String, String, i64)>,
+    pub live_executions: i64,
+    pub open_decisions: i64,
+    pub open_deliveries: i64,
+}
+
+/// A connection and explicit transaction shared by one domain command.
+/// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
+#[async_trait]
+pub trait ControlTransaction: Send {
+    async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>>;
+    async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>>;
+    async fn project(&mut self, id: &str) -> ControlResult<Option<ProjectRow>>;
+    async fn policy(&mut self, project: &str, version: i64) -> ControlResult<Option<PolicyRow>>;
+    async fn insert_project(&mut self, row: &ProjectRow) -> ControlResult<()>;
+    async fn insert_policy(&mut self, row: &PolicyRow) -> ControlResult<()>;
+    async fn insert_owner(
+        &mut self,
+        project: &str,
+        principal: &str,
+        time_ms: i64,
+    ) -> ControlResult<()>;
+    async fn requirement(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Option<RequirementRow>>;
+    async fn version(
+        &mut self,
+        project: &str,
+        id: &str,
+        version: i64,
+    ) -> ControlResult<Option<VersionRow>>;
+    async fn latest_run(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        version: Option<i64>,
+    ) -> ControlResult<Option<RunRow>>;
+    async fn run(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        id: &str,
+    ) -> ControlResult<Option<RunRow>>;
+    async fn insert_requirement(&mut self, row: &RequirementRow) -> ControlResult<()>;
+    async fn insert_version(&mut self, row: &VersionRow) -> ControlResult<()>;
+    async fn replace_requirement_head(
+        &mut self,
+        row: &RequirementRow,
+        expected_revision: i64,
+    ) -> ControlResult<bool>;
+    async fn receipt(
+        &mut self,
+        principal: &str,
+        scope: &str,
+        tool: &str,
+        key: &str,
+    ) -> ControlResult<Option<ReceiptRow>>;
+    async fn insert_receipt(&mut self, row: &ReceiptRow) -> ControlResult<()>;
+    async fn insert_event(&mut self, row: &EventRow) -> ControlResult<()>;
+    async fn summary(&mut self, project: &str) -> ControlResult<SummaryFacts>;
+    async fn commit(self: Box<Self>) -> ControlResult<()>;
+}
+
+/// Backend-neutral transaction factory; later PostgreSQL implements the same boundary.
+#[async_trait]
+pub trait ControlStore: Send + Sync {
+    async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>>;
+    async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>>;
+}
+
+struct SqliteControlTransaction {
+    tx: Transaction<'static, Sqlite>,
+}
+
+fn storage(error: sqlx::Error) -> ControlError {
+    // SQLite extended result codes retain the primary code in their low 8 bits.
+    let (code, message, retryable) = if let sqlx::Error::Database(db) = &error {
+        let number = db.code().and_then(|c| c.parse::<i32>().ok()).unwrap_or(0);
+        if matches!(number & 0xff, 5 | 6) {
+            (
+                ErrorCode::DbBusy,
+                "Database is busy; retry the same operation.",
+                true,
+            )
+        } else if db.is_unique_violation() {
+            (
+                ErrorCode::AlreadyExists,
+                "A record with that identity already exists.",
+                false,
+            )
+        } else {
+            (
+                ErrorCode::InternalError,
+                "Persistent storage rejected the operation.",
+                false,
+            )
+        }
+    } else if matches!(error, sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) {
+        (
+            ErrorCode::ServiceUnavailable,
+            "Storage temporarily unavailable.",
+            true,
+        )
+    } else {
+        (
+            ErrorCode::InternalError,
+            "Persistent storage operation failed.",
+            false,
+        )
+    };
+    ControlError {
+        code,
+        message: message.into(),
+        retryable,
+        details: Default::default(),
+    }
+}
+
+#[async_trait]
+impl ControlStore for SqliteRepository {
+    async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
+        Ok(Box::new(SqliteControlTransaction {
+            tx: self.pool.begin().await.map_err(storage)?,
+        }))
+    }
+
+    async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>> {
+        // SQLite write ownership must precede reading permissions, receipts and CAS facts.
+        Ok(Box::new(SqliteControlTransaction {
+            tx: self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(storage)?,
+        }))
+    }
+}
+
+impl SqliteRepository {
+    /// Provision an explicit human identity through a trusted local bootstrap boundary.
+    /// Never exposed as an MCP tool; a preexisting issuer/subject cannot be silently replaced.
+    pub async fn provision_human(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,'HUMAN',?,1,CAST(unixepoch('subsec')*1000 AS INTEGER))")
+            .bind(id).bind(issuer).bind(subject).bind(display)
+            .execute(&self.pool).await.map_err(storage)?;
+        Ok(())
+    }
+}
+
+// Reading row fields is intentionally fallible; corrupted values do not panic.
+macro_rules! record {
+    ($row:expr, $typ:ident, $($field:ident),+ $(,)?) => {
+        Ok($typ { $($field: $row.try_get(stringify!($field)).map_err(storage)?),+ })
+    };
+}
+fn principal_row(row: SqliteRow) -> ControlResult<Principal> {
+    record!(row, Principal, id, kind, enabled)
+}
+fn project_row(row: SqliteRow) -> ControlResult<ProjectRow> {
+    record!(
+        row,
+        ProjectRow,
+        id,
+        slug,
+        name,
+        repository_url,
+        target_ref,
+        enabled,
+        policy_version,
+        revision,
+        created_at_ms,
+        updated_at_ms
+    )
+}
+fn policy_row(row: SqliteRow) -> ControlResult<PolicyRow> {
+    record!(
+        row,
+        PolicyRow,
+        project_id,
+        version,
+        policy_json,
+        digest,
+        created_by,
+        created_at_ms
+    )
+}
+fn requirement_row(row: SqliteRow) -> ControlResult<RequirementRow> {
+    record!(
+        row,
+        RequirementRow,
+        id,
+        project_id,
+        external_ref,
+        head_version,
+        revision,
+        created_by,
+        created_at_ms,
+        updated_at_ms
+    )
+}
+fn version_row(row: SqliteRow) -> ControlResult<VersionRow> {
+    record!(
+        row,
+        VersionRow,
+        project_id,
+        requirement_id,
+        version,
+        title,
+        body_markdown,
+        acceptance_json,
+        references_json,
+        priority,
+        content_sha256,
+        created_by,
+        created_at_ms
+    )
+}
+fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
+    record!(
+        row,
+        RunRow,
+        id,
+        project_id,
+        requirement_id,
+        requirement_version,
+        policy_version,
+        run_no,
+        base_sha,
+        delivery_item_id,
+        state,
+        revision,
+        created_at_ms,
+        ended_at_ms,
+        has_execution,
+        policy_digest
+    )
+}
+fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
+    record!(
+        row,
+        ReceiptRow,
+        principal_id,
+        scope_key,
+        project_id,
+        tool_name,
+        idempotency_key,
+        request_sha256,
+        result_json,
+        created_at_ms
+    )
+}
+
+const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
+
+#[async_trait]
+impl ControlTransaction for SqliteControlTransaction {
+    async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>> {
+        sqlx::query("SELECT id,kind,enabled FROM principals WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(principal_row)
+            .transpose()
+    }
+    async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>> {
+        sqlx::query_scalar("SELECT role FROM project_members WHERE project_id=? AND principal_id=? AND revoked_at_ms IS NULL ORDER BY role")
+            .bind(project).bind(principal).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn project(&mut self, id: &str) -> ControlResult<Option<ProjectRow>> {
+        sqlx::query("SELECT * FROM projects WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(project_row)
+            .transpose()
+    }
+    async fn policy(&mut self, project: &str, version: i64) -> ControlResult<Option<PolicyRow>> {
+        sqlx::query("SELECT * FROM project_policies WHERE project_id=? AND version=?")
+            .bind(project)
+            .bind(version)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(policy_row)
+            .transpose()
+    }
+    async fn insert_project(&mut self, r: &ProjectRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO projects(id,slug,name,repository_url,target_ref,enabled,policy_version,revision,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .bind(&r.id).bind(&r.slug).bind(&r.name).bind(&r.repository_url).bind(&r.target_ref).bind(r.enabled)
+            .bind(r.policy_version).bind(r.revision).bind(r.created_at_ms).bind(r.updated_at_ms)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_policy(&mut self, r: &PolicyRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO project_policies(project_id,version,policy_json,digest,created_by,created_at_ms) VALUES (?,?,?,?,?,?)")
+            .bind(&r.project_id).bind(r.version).bind(&r.policy_json).bind(&r.digest).bind(&r.created_by).bind(r.created_at_ms)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_owner(
+        &mut self,
+        project: &str,
+        principal: &str,
+        time_ms: i64,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO project_members(project_id,principal_id,role,created_at_ms) VALUES (?,?,'OWNER',?)")
+            .bind(project).bind(principal).bind(time_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn requirement(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Option<RequirementRow>> {
+        sqlx::query("SELECT * FROM requirements WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(requirement_row)
+            .transpose()
+    }
+    async fn version(
+        &mut self,
+        project: &str,
+        id: &str,
+        version: i64,
+    ) -> ControlResult<Option<VersionRow>> {
+        sqlx::query("SELECT * FROM requirement_versions WHERE project_id=? AND requirement_id=? AND version=?")
+            .bind(project).bind(id).bind(version)
+            .fetch_optional(&mut *self.tx).await.map_err(storage)?.map(version_row).transpose()
+    }
+    async fn latest_run(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        version: Option<i64>,
+    ) -> ControlResult<Option<RunRow>> {
+        let query = format!("{RUN_SELECT} WHERE r.project_id=? AND r.requirement_id=? AND (? IS NULL OR r.requirement_version=?) ORDER BY r.run_no DESC LIMIT 1");
+        sqlx::query(&query)
+            .bind(project)
+            .bind(requirement)
+            .bind(version)
+            .bind(version)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(run_row)
+            .transpose()
+    }
+    async fn run(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        id: &str,
+    ) -> ControlResult<Option<RunRow>> {
+        let query = format!("{RUN_SELECT} WHERE r.project_id=? AND r.requirement_id=? AND r.id=?");
+        sqlx::query(&query)
+            .bind(project)
+            .bind(requirement)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(run_row)
+            .transpose()
+    }
+    async fn insert_requirement(&mut self, r: &RequirementRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO requirements(id,project_id,external_ref,head_version,revision,created_by,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?)")
+            .bind(&r.id).bind(&r.project_id).bind(&r.external_ref).bind(r.head_version).bind(r.revision)
+            .bind(&r.created_by).bind(r.created_at_ms).bind(r.updated_at_ms)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_version(&mut self, r: &VersionRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&r.project_id).bind(&r.requirement_id).bind(r.version).bind(&r.title).bind(&r.body_markdown)
+            .bind(&r.acceptance_json).bind(&r.references_json).bind(r.priority).bind(&r.content_sha256)
+            .bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn replace_requirement_head(
+        &mut self,
+        r: &RequirementRow,
+        expected_revision: i64,
+    ) -> ControlResult<bool> {
+        let count=sqlx::query("UPDATE requirements SET head_version=?,revision=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=?")
+            .bind(r.head_version).bind(r.revision).bind(r.updated_at_ms).bind(&r.project_id).bind(&r.id).bind(expected_revision)
+            .execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
+        Ok(count == 1)
+    }
+    async fn receipt(
+        &mut self,
+        principal: &str,
+        scope: &str,
+        tool: &str,
+        key: &str,
+    ) -> ControlResult<Option<ReceiptRow>> {
+        sqlx::query("SELECT * FROM idempotency_receipts WHERE principal_id=? AND scope_key=? AND tool_name=? AND idempotency_key=?")
+            .bind(principal).bind(scope).bind(tool).bind(key)
+            .fetch_optional(&mut *self.tx).await.map_err(storage)?.map(receipt_row).transpose()
+    }
+    async fn insert_receipt(&mut self, r: &ReceiptRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO idempotency_receipts(principal_id,scope_key,project_id,tool_name,idempotency_key,request_sha256,result_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?)")
+            .bind(&r.principal_id).bind(&r.scope_key).bind(&r.project_id).bind(&r.tool_name).bind(&r.idempotency_key)
+            .bind(&r.request_sha256).bind(&r.result_json).bind(r.created_at_ms)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_event(&mut self, r: &EventRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO audit_events(project_id,aggregate_type,aggregate_id,event_type,actor_id,request_id,payload_json,occurred_at_ms) VALUES (?,?,?,?,?,?,?,?)")
+            .bind(&r.project_id).bind(&r.aggregate_type).bind(&r.aggregate_id).bind(&r.event_type)
+            .bind(&r.actor_id).bind(&r.request_id).bind(r.payload.to_string()).bind(r.occurred_at_ms)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn summary(&mut self, project: &str) -> ControlResult<SummaryFacts> {
+        let requirements = sqlx::query_as::<_,(String,bool,i64)>(
+            "SELECT COALESCE(r.state,'NONE'), EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id),COUNT(*) FROM requirements q LEFT JOIN requirement_runs r ON r.id=(SELECT latest.id FROM requirement_runs latest WHERE latest.project_id=q.project_id AND latest.requirement_id=q.id AND latest.requirement_version=q.head_version ORDER BY latest.run_no DESC LIMIT 1) WHERE q.project_id=? GROUP BY 1,2")
+            .bind(project).fetch_all(&mut *self.tx).await.map_err(storage)?;
+        let work_items = sqlx::query_as(
+            "SELECT phase,state,COUNT(*) FROM work_items WHERE project_id=? GROUP BY phase,state",
+        )
+        .bind(project)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(storage)?;
+        let live_executions = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM executions WHERE project_id=? AND state IN ('LEASED','RUNNING')",
+        )
+        .bind(project)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)?;
+        let open_decisions = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM decisions WHERE project_id=? AND state='OPEN'",
+        )
+        .bind(project)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)?;
+        let open_deliveries=sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE project_id=? AND state IN ('AUTHORIZED','IN_FLIGHT','UNKNOWN')")
+            .bind(project).fetch_one(&mut *self.tx).await.map_err(storage)?;
+        Ok(SummaryFacts {
+            requirements,
+            work_items,
+            live_executions,
+            open_decisions,
+            open_deliveries,
+        })
+    }
+    async fn commit(self: Box<Self>) -> ControlResult<()> {
+        self.tx.commit().await.map_err(storage)
+    }
+}

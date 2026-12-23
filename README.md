@@ -2,7 +2,12 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. This is not yet an operational MCP server. No live Codex invocation, business data persistence, task leasing, or automated delivery is available.
+> Early development. This is not yet an operational MCP server. The initial durable project/requirement command slice is real; no live execution-tool invocation, operational MCP transport, task leasing, or automated delivery is available.
+
+## Version 0.1.2 — 2026-12-23
+- 原生 SQLite 项目注册/查询、需求创建/不可变版本更新/查询五个 Domain 命令；身份/项目授权、幂等和审计同事务，32 个 barrier 并发更新同一 revision 只允许一个成功。
+- 启动核验实际 schema catalog 指纹（完整迁移链），删索引或篡改唯一性/partial predicate 的现有数据库拒绝打开。
+- 尚未接通真实 MCP 传输及全部生命周期，不能部署为完整 SDLC 服务。
 
 ## Version 0.1.1 — 2026-12-23
 - 加入 SQLx 原生 SQLite 版本迁移、WAL/FULL/外键/完整性启动检查和隔离文件重启测试；尚未接通业务 MCP。
