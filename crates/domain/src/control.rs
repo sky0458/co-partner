@@ -197,7 +197,7 @@ impl ControlDomain {
             project: project_dto(&row)?,
             policy: policy_dto(&policy)?,
         };
-        let event=context.event(&row.id,"PROJECT",&row.id,"PROJECT_POLICY_UPDATED",json!({"policy_version":row.policy_version.to_string(),"revision":row.revision.to_string()}));
+        let event=context.event(&row.id,"PROJECT",&row.id,"PROJECT_POLICY_UPDATED",json!({"policy_version":row.policy_version.to_string(),"revision":row.revision.to_string(),"reason":audit_reason(&input.reason)}));
         let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
         Ok(response)
@@ -241,7 +241,7 @@ impl ControlDomain {
             "PROJECT",
             &row.id,
             "PROJECT_ENABLED_CHANGED",
-            json!({"enabled":row.enabled,"revision":row.revision.to_string()}),
+            json!({"enabled":row.enabled,"revision":row.revision.to_string(),"reason":audit_reason(&input.reason)}),
         );
         let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
@@ -511,6 +511,27 @@ fn key(value: &str) -> ControlResult<()> {
     } else {
         Err(invalid("idempotency_key"))
     }
+}
+// Arbitrary free-form text can contain credentials without a recognizable prefix.
+// Emit only a known operational category and summary, never arbitrary input substrings.
+// The normalized digest binds the exact explanation for subsequent operator comparison.
+fn audit_reason(reason: &str) -> Value {
+    let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = normalized.to_ascii_lowercase();
+    let (category, summary) = match lower.as_str() {
+        "reduce concurrency" => ("CAPACITY", "reduce concurrency"),
+        "increase concurrency" => ("CAPACITY", "increase concurrency"),
+        "maintenance" => ("MAINTENANCE", "maintenance"),
+        "maintenance complete" => ("MAINTENANCE", "maintenance complete"),
+        "security incident" => ("SECURITY", "security incident"),
+        "维护" | "例行维护" => ("MAINTENANCE", "维护"),
+        "维护完成" => ("MAINTENANCE", "维护完成"),
+        "降低并发" => ("CAPACITY", "降低并发"),
+        "增加并发" => ("CAPACITY", "增加并发"),
+        "安全事件" => ("SECURITY", "安全事件"),
+        _ => ("OWNER_PROVIDED", "redacted"),
+    };
+    json!({"category":category,"summary":summary,"reason_sha256":digest(normalized.as_bytes())})
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))

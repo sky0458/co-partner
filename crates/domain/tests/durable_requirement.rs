@@ -365,7 +365,7 @@ async fn unchanged_criterion_id_cannot_change() {
 
 #[tokio::test]
 async fn project_policy_and_enabled_cas_are_durable() {
-    let (_dir, _store, domain) = fixture().await;
+    let (dir, _store, domain) = fixture().await;
     let command = project_command(20);
     let mut policy = command.policy.clone();
     let project = domain
@@ -389,6 +389,20 @@ async fn project_policy_and_enabled_cas_are_durable() {
             .unwrap_err()
             .code,
         ErrorCode::NotFound
+    );
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO project_members(project_id,principal_id,role,created_at_ms) VALUES (?,?,'EDITOR',0)").bind(&project.id).bind(STRANGER).execute(&pool).await.unwrap();
+    assert_eq!(
+        domain
+            .project_policy_update(&auth(STRANGER, false), update.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
     );
     let changed = domain
         .project_policy_update(&auth(OWNER, false), update.clone())
@@ -442,4 +456,55 @@ async fn project_policy_and_enabled_cas_are_durable() {
         .unwrap();
     assert!(!read.project.enabled);
     assert_eq!(read.policy.version, "2");
+    let previous: String = sqlx::query_scalar(
+        "SELECT policy_json FROM project_policies WHERE project_id=? AND version=1",
+    )
+    .bind(&project.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let previous: Policy = serde_json::from_str(&previous).unwrap();
+    assert_eq!(previous.max_parallel_executions, 3);
+    let audit: Vec<String> =
+        sqlx::query_scalar("SELECT payload_json FROM audit_events WHERE project_id=? ORDER BY seq")
+            .bind(&project.id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit.len(), 3);
+    assert!(audit[1].contains("reduce concurrency"));
+    assert!(audit[2].contains("maintenance"));
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM idempotency_receipts WHERE scope_key=?")
+            .bind(&project.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(receipts, 2);
+    let sensitive = "https://username:secret-password@example.test/?token=secret-token";
+    let enable = ProjectSetEnabled {
+        project_id: project.id.clone(),
+        idempotency_key: key(23),
+        expected_revision: "3".into(),
+        enabled: true,
+        reason: sensitive.into(),
+    };
+    domain
+        .project_set_enabled(&auth(OWNER, false), enable)
+        .await
+        .unwrap();
+    let last: String = sqlx::query_scalar(
+        "SELECT payload_json FROM audit_events WHERE project_id=? ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&project.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !last.contains("secret-password")
+            && !last.contains("secret-token")
+            && !last.contains("username")
+    );
+    assert!(last.contains("reason_sha256") && last.contains("redacted"));
+    pool.close().await;
 }

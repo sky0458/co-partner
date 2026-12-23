@@ -172,3 +172,43 @@ async fn database_requires_private_directory_and_file() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(SqliteRepository::open(&path).await.is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unsafe_ancestor_hardlink_and_sidecars_rejected() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let dir = private_test_dir();
+    let parent = dir.path().join("unsafe-ancestor");
+    let nested = parent.join("private");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::create_dir(&nested).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(SqliteRepository::open(&nested.join("test.db"))
+        .await
+        .is_err());
+    let path = dir.path().join("safe.db");
+    let store = SqliteRepository::open(&path).await.unwrap();
+    store.close().await;
+    let link = dir.path().join("hardlink");
+    fs::hard_link(&path, &link).unwrap();
+    assert!(SqliteRepository::open(&path).await.is_err());
+    fs::remove_file(&link).unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = dir.path().join(format!("safe.db{suffix}"));
+        symlink(&path, &sidecar).unwrap();
+        assert!(SqliteRepository::open(&path).await.is_err());
+        fs::remove_file(&sidecar).unwrap();
+    }
+    let safe = dir.path().join("private");
+    fs::create_dir(&safe).unwrap();
+    fs::set_permissions(&safe, fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&safe, &alias).unwrap();
+    assert!(SqliteRepository::open(&alias.join("test.db"))
+        .await
+        .is_err());
+}

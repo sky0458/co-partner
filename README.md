@@ -6,7 +6,7 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 ## 0.1.3 后续开发切片 — 2026-12-24
 - 项目策略追加、项目启停新增两项真实 MCP 工具。
-- 本地 SQLite 强制 Unix 专用私有目录与当前账户私有文件，拒绝不安全模式及链接；其他平台 ACL 尚未实现，拒绝启动。
+- 本地 SQLite 强制 Linux 专用私有目录与当前账户私有文件，拒绝不安全模式及链接；其他平台 ACL 尚未实现，拒绝启动。
 - 独立 JSON Schema 2020-12 验证真实响应，补充字段限制；字节限制仍由 Domain 精确执行。
 
 ## Version 0.1.3 — 2026-12-24
@@ -63,7 +63,7 @@ python3 scripts/data_dictionary.py --check
 
 ## Local development MCP stdio
 
-Use an absolute database path in a dedicated Unix OS-account directory (owner-only 0700). New database files are 0600; unsafe existing permissions or links are rejected. Other platforms require a future equivalent ACL implementation. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Production remote authentication remains unimplemented.
+Use an absolute database path in a dedicated Linux OS-account directory (owner-only 0700). New database files are 0600; unsafe existing permissions or links are rejected. Parent directories must be canonical, root/current-account owned, and not writable by another account except trusted sticky ancestors; linked aliases are rejected. Other platforms require a future equivalent ACL implementation. Audit reasons use known operational categories and summaries, otherwise redacted, together with the normalized reason digest; never provide credentials in reason text. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Production remote authentication remains unimplemented.
 
 ```sh
 cargo build --locked -p co-partner-bootstrap

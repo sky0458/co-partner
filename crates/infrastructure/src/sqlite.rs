@@ -62,7 +62,7 @@ pub struct SqliteRepository {
 
 // Trust boundary for the local process profile; an administrator must create a private
 // directory. SQLite can create WAL/SHM sidecars only inside that owned directory.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn private_database_path(path: &Path) -> Result<std::path::PathBuf, SqliteOpenError> {
     use std::{
         fs::{self, OpenOptions},
@@ -73,17 +73,39 @@ fn private_database_path(path: &Path) -> Result<std::path::PathBuf, SqliteOpenEr
     if !path.is_absolute() {
         return Err(SqliteOpenError::UnsafeStorage);
     }
-    let parent = path
-        .parent()
-        .ok_or(SqliteOpenError::UnsafeStorage)?
-        .canonicalize()
-        .map_err(reject)?;
+    let supplied_parent = path.parent().ok_or(SqliteOpenError::UnsafeStorage)?;
+    let parent = supplied_parent.canonicalize().map_err(reject)?;
+    // Refuse link aliases and relative traversal. Open only the canonical path we inspected.
+    if parent != supplied_parent
+        || supplied_parent.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(SqliteOpenError::UnsafeStorage);
+    }
     let name = path.file_name().ok_or(SqliteOpenError::UnsafeStorage)?;
     let path = parent.join(name);
     let uid = rustix::process::geteuid().as_raw();
-    let directory = fs::metadata(&parent).map_err(reject)?;
-    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o077 != 0 {
-        return Err(SqliteOpenError::UnsafeStorage);
+    // Every directory has a trusted owner and must not be replaceable by another UID.
+    // A sticky ancestor such as /tmp is allowed when its owner and every contained
+    // path component have trusted owners; the private leaf itself cannot be shared.
+    // Linux POSIX ACL effective group mask is reflected in the group mode bits.
+    for ancestor in parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(reject)?;
+        if !metadata.is_dir() || !matches!(metadata.uid(), 0) && metadata.uid() != uid {
+            return Err(SqliteOpenError::UnsafeStorage);
+        }
+        let mode = metadata.mode();
+        if ancestor == parent {
+            if metadata.uid() != uid || mode & 0o077 != 0 {
+                return Err(SqliteOpenError::UnsafeStorage);
+            }
+        } else if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(SqliteOpenError::UnsafeStorage);
+        }
     }
     let check = |file: &Path, required: bool| -> Result<(), SqliteOpenError> {
         match fs::symlink_metadata(file) {
@@ -119,7 +141,7 @@ fn private_database_path(path: &Path) -> Result<std::path::PathBuf, SqliteOpenEr
     Ok(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn private_database_path(_: &Path) -> Result<std::path::PathBuf, SqliteOpenError> {
     // Until this platform has an equivalent owner/ACL check, do not silently run insecurely.
     Err(SqliteOpenError::UnsafeStorage)
