@@ -98,6 +98,59 @@ pub trait ControlTransaction: Send {
         requirement: &str,
         id: &str,
     ) -> ControlResult<Option<RunRow>>;
+    async fn claim_candidates(
+        &mut self,
+        project: &str,
+        item: Option<&str>,
+        phase: Option<&str>,
+        now: i64,
+    ) -> ControlResult<Vec<WorkRow>>;
+    async fn work_row(&mut self, project: &str, item: &str) -> ControlResult<Option<WorkRow>>;
+    async fn run_by_id(&mut self, project: &str, run: &str) -> ControlResult<Option<RunRow>>;
+    async fn dependency_outputs(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+    ) -> ControlResult<Vec<(String, Option<String>, String)>>;
+    async fn attempt_facts(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Vec<(String, String, i64)>>;
+    async fn live_count(&mut self, project: &str) -> ControlResult<i64>;
+    async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool>;
+    async fn renew_execution(
+        &mut self,
+        row: &ExecutionRow,
+        previous_seq: i64,
+    ) -> ControlResult<bool>;
+    async fn mark_execution_expired(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn active_resources(
+        &mut self,
+        project: &str,
+        execution: &str,
+    ) -> ControlResult<Vec<String>>;
+    async fn insert_execution(&mut self, row: &ExecutionRow) -> ControlResult<()>;
+    async fn execution_row(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Option<ExecutionRow>>;
+    async fn claim_work(&mut self, row: &WorkRow, expected: i64, now: i64) -> ControlResult<bool>;
+    async fn reserve_resource(
+        &mut self,
+        id: &str,
+        project: &str,
+        execution: &str,
+        key: &str,
+        now: i64,
+    ) -> ControlResult<()>;
     async fn record_run_base_proof(
         &mut self,
         project: &str,
@@ -377,6 +430,63 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
         policy_digest
     )
 }
+fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
+    record!(
+        row,
+        WorkRow,
+        id,
+        project_id,
+        run_id,
+        plan_key,
+        role,
+        title,
+        instructions,
+        criterion_ids_json,
+        allowed_paths_json,
+        required_capabilities_json,
+        resource_keys_json,
+        priority,
+        phase,
+        state,
+        block_reason,
+        paused_from,
+        candidate_epoch,
+        candidate_sha,
+        fence_seq,
+        revision,
+        available_at_ms
+    )
+}
+fn execution_record(row: SqliteRow) -> ControlResult<ExecutionRow> {
+    record!(
+        row,
+        ExecutionRow,
+        id,
+        project_id,
+        work_item_id,
+        phase,
+        attempt_no,
+        fence,
+        principal_id,
+        engine,
+        model_label,
+        state,
+        lease_duration_ms,
+        leased_at_ms,
+        lease_expires_at_ms,
+        hard_deadline_ms,
+        heartbeat_seq,
+        last_heartbeat_at_ms,
+        candidate_epoch,
+        candidate_sha,
+        work_ref,
+        external_ref,
+        outcome_code,
+        summary,
+        ended_at_ms,
+        reconciliation_state
+    )
+}
 fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
     record!(
         row,
@@ -595,6 +705,118 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)?
             .map(run_row)
             .transpose()
+    }
+    async fn claim_candidates(
+        &mut self,
+        project: &str,
+        item: Option<&str>,
+        phase: Option<&str>,
+        now: i64,
+    ) -> ControlResult<Vec<WorkRow>> {
+        sqlx::query("SELECT w.* FROM work_items w JOIN requirement_runs r ON r.project_id=w.project_id AND r.id=w.run_id WHERE w.project_id=? AND (? IS NULL OR w.id=?) AND (? IS NULL OR w.phase=?) AND w.state IN ('QUEUED','RETRY_WAIT') AND w.available_at_ms<=? AND r.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_item_dependencies d JOIN work_items p ON p.project_id=d.project_id AND p.run_id=d.run_id AND p.id=d.depends_on_id WHERE d.project_id=w.project_id AND d.run_id=w.run_id AND d.work_item_id=w.id AND p.state<>'DONE') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.project_id=w.project_id AND e.work_item_id=w.id AND (e.state IN ('LEASED','RUNNING') OR e.reconciliation_state='PENDING')) ORDER BY w.priority DESC,w.available_at_ms,w.created_at_ms,w.id LIMIT 100")
+            .bind(project).bind(item).bind(item).bind(phase).bind(phase).bind(now).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(work_record).collect()
+    }
+    async fn work_row(&mut self, project: &str, item: &str) -> ControlResult<Option<WorkRow>> {
+        sqlx::query("SELECT * FROM work_items WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(item)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(work_record)
+            .transpose()
+    }
+    async fn run_by_id(&mut self, project: &str, run: &str) -> ControlResult<Option<RunRow>> {
+        sqlx::query(&format!("{RUN_SELECT} WHERE r.project_id=? AND r.id=?"))
+            .bind(project)
+            .bind(run)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(run_row)
+            .transpose()
+    }
+    async fn dependency_outputs(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+    ) -> ControlResult<Vec<(String, Option<String>, String)>> {
+        sqlx::query_as("SELECT p.id,p.candidate_sha,p.state FROM work_item_dependencies d JOIN work_items p ON p.project_id=d.project_id AND p.run_id=d.run_id AND p.id=d.depends_on_id WHERE d.project_id=? AND d.run_id=? AND d.work_item_id=? ORDER BY p.id").bind(project).bind(run).bind(item).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn attempt_facts(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Vec<(String, String, i64)>> {
+        sqlx::query_as("SELECT phase,state,COUNT(*) FROM executions WHERE project_id=? AND work_item_id=? GROUP BY phase,state").bind(project).bind(item).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn live_count(&mut self, project: &str) -> ControlResult<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM executions WHERE project_id=? AND state IN ('LEASED','RUNNING')",
+        )
+        .bind(project)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)
+    }
+    async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_key=? AND released_at_ms IS NULL)").bind(key).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn renew_execution(
+        &mut self,
+        r: &ExecutionRow,
+        previous_seq: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executions SET state=?,heartbeat_seq=?,last_heartbeat_at_ms=?,lease_expires_at_ms=? WHERE project_id=? AND id=? AND fence=? AND heartbeat_seq=? AND state IN ('LEASED','RUNNING')").bind(&r.state).bind(r.heartbeat_seq).bind(r.last_heartbeat_at_ms).bind(r.lease_expires_at_ms).bind(&r.project_id).bind(&r.id).bind(r.fence).bind(previous_seq).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn mark_execution_expired(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executions SET state='EXPIRED',ended_at_ms=?,reconciliation_state='PENDING',outcome_code='LEASE_EXPIRED' WHERE project_id=? AND id=? AND state IN ('LEASED','RUNNING')").bind(now).bind(project).bind(execution).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn active_resources(
+        &mut self,
+        project: &str,
+        execution: &str,
+    ) -> ControlResult<Vec<String>> {
+        sqlx::query_scalar("SELECT resource_key FROM resource_reservations WHERE project_id=? AND execution_id=? AND released_at_ms IS NULL ORDER BY resource_key").bind(project).bind(execution).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn insert_execution(&mut self, r: &ExecutionRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO executions(id,project_id,work_item_id,phase,attempt_no,fence,principal_id,engine,model_label,state,lease_duration_ms,leased_at_ms,lease_expires_at_ms,hard_deadline_ms,heartbeat_seq,last_heartbeat_at_ms,candidate_epoch,candidate_sha,work_ref,external_ref,outcome_code,summary,ended_at_ms,reconciliation_state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.phase).bind(r.attempt_no).bind(r.fence).bind(&r.principal_id).bind(&r.engine).bind(&r.model_label).bind(&r.state).bind(r.lease_duration_ms).bind(r.leased_at_ms).bind(r.lease_expires_at_ms).bind(r.hard_deadline_ms).bind(r.heartbeat_seq).bind(r.last_heartbeat_at_ms).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.work_ref).bind(&r.external_ref).bind(&r.outcome_code).bind(&r.summary).bind(r.ended_at_ms).bind(&r.reconciliation_state).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn execution_row(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Option<ExecutionRow>> {
+        sqlx::query("SELECT * FROM executions WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(execution_record)
+            .transpose()
+    }
+    async fn claim_work(&mut self, r: &WorkRow, expected: i64, now: i64) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE work_items SET state=?,fence_seq=?,revision=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state IN ('QUEUED','RETRY_WAIT')").bind(&r.state).bind(r.fence_seq).bind(r.revision).bind(now).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn reserve_resource(
+        &mut self,
+        id: &str,
+        project: &str,
+        execution: &str,
+        key: &str,
+        now: i64,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO resource_reservations(id,project_id,execution_id,resource_key,reserved_at_ms) VALUES (?,?,?,?,?)").bind(id).bind(project).bind(execution).bind(key).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
     }
     async fn record_run_base_proof(
         &mut self,

@@ -627,6 +627,111 @@ pub struct ActivationResult {
     pub run: Run,
     pub work_items: Vec<WorkItem>,
 }
+/// 申请一个符合当前身份、冻结与现行策略的工作项租约。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItemClaim {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub work_item_id: Option<String>,
+    pub phase: Option<WorkPhase>,
+    pub capabilities: Option<Vec<String>>,
+    #[schemars(range(min = 60, max = 900))]
+    pub lease_seconds: Option<u32>,
+}
+/// 严格递增心跳序号；fence 及身份绑定当前租约。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionHeartbeat {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub execution_id: String,
+    pub fence: String,
+    pub heartbeat_seq: String,
+    pub progress_summary: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExecutionState {
+    Leased,
+    Running,
+    Succeeded,
+    Failed,
+    Blocked,
+    NeedsInput,
+    Aborted,
+    Expired,
+    Revoked,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Execution {
+    pub id: String,
+    pub project_id: String,
+    pub work_item_id: String,
+    pub phase: WorkPhase,
+    pub attempt_no: String,
+    pub fence: String,
+    pub actor_id: String,
+    pub engine: Option<String>,
+    pub model_label: Option<String>,
+    pub state: ExecutionState,
+    pub leased_at: String,
+    pub lease_expires_at: String,
+    pub heartbeat_seq: String,
+    pub last_heartbeat_at: Option<String>,
+    pub candidate_epoch: Option<String>,
+    pub candidate_sha: Option<String>,
+    pub external_ref: Option<String>,
+    pub outcome_code: Option<String>,
+    pub summary: Option<String>,
+    pub ended_at: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyOutput {
+    pub work_item_id: String,
+    pub sha: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSpec {
+    pub repository_url: String,
+    pub target_ref: String,
+    pub base_sha: String,
+    pub work_ref: String,
+    pub allowed_paths: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub project: Project,
+    pub policy: PolicyVersion,
+    pub requirement_version: RequirementVersion,
+    pub run: Run,
+    pub work_item: WorkItem,
+    pub dependency_outputs: Vec<DependencyOutput>,
+    pub unresolved_findings: Vec<Value>,
+    pub resolved_decisions: Vec<Value>,
+    pub execution: Execution,
+    pub workspace_spec: WorkspaceSpec,
+    pub lease_expires_at: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ClaimResult {
+    Claimed {
+        #[schemars(schema_with = "true_schema")]
+        claimed: bool,
+        assignment: Box<Assignment>,
+    },
+    NotClaimed {
+        #[schemars(schema_with = "false_schema")]
+        claimed: bool,
+        reason: String,
+        retry_after_ms: u64,
+    },
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;
@@ -718,6 +823,57 @@ pub mod records {
         pub has_execution: bool,
         pub base_verified: bool,
         pub policy_digest: String,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WorkRow {
+        pub id: String,
+        pub project_id: String,
+        pub run_id: String,
+        pub plan_key: String,
+        pub role: String,
+        pub title: String,
+        pub instructions: String,
+        pub criterion_ids_json: String,
+        pub allowed_paths_json: String,
+        pub required_capabilities_json: String,
+        pub resource_keys_json: String,
+        pub priority: i64,
+        pub phase: String,
+        pub state: String,
+        pub block_reason: Option<String>,
+        pub paused_from: Option<String>,
+        pub candidate_epoch: i64,
+        pub candidate_sha: Option<String>,
+        pub fence_seq: i64,
+        pub revision: i64,
+        pub available_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ExecutionRow {
+        pub id: String,
+        pub project_id: String,
+        pub work_item_id: String,
+        pub phase: String,
+        pub attempt_no: i64,
+        pub fence: i64,
+        pub principal_id: String,
+        pub engine: Option<String>,
+        pub model_label: Option<String>,
+        pub state: String,
+        pub lease_duration_ms: i64,
+        pub leased_at_ms: i64,
+        pub lease_expires_at_ms: i64,
+        pub hard_deadline_ms: i64,
+        pub heartbeat_seq: i64,
+        pub last_heartbeat_at_ms: Option<i64>,
+        pub candidate_epoch: i64,
+        pub candidate_sha: Option<String>,
+        pub work_ref: String,
+        pub external_ref: Option<String>,
+        pub outcome_code: Option<String>,
+        pub summary: Option<String>,
+        pub ended_at_ms: Option<i64>,
+        pub reconciliation_state: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ReceiptRow {

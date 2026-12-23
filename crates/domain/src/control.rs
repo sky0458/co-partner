@@ -682,10 +682,11 @@ impl ControlDomain {
                 return Err(error(ErrorCode::ProjectDisabled, "Project is disabled."));
             }
             pre.commit().await?;
-            Some(
-                git.verify_base(&p.repository_url, &p.target_ref, &input.base_sha)
-                    .await?,
-            )
+            let verified = git
+                .verify_base(&p.repository_url, &p.target_ref, &input.base_sha)
+                .await?;
+            validate_base_proof(&input.base_sha, &verified)?;
+            Some(verified)
         } else {
             None
         };
@@ -892,6 +893,533 @@ impl ControlDomain {
             work_items: items,
         };
         let event=context.event(&project.id,"RUN",&run.id,"REQUIREMENT_ACTIVATED",json!({"requirement_id":requirement.id,"version":version.to_string(),"policy_version":project.policy_version.to_string(),"base_sha_verification":if run.base_verified{"VERIFIED"}else{"UNVERIFIED"},"observed_target_sha":proof.as_ref().map(|p|&p.target_sha),"work_item_count":result.work_items.len()}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Real atomic claim for the currently implemented DEVELOP phase.
+    /// No execution authorization is emitted without a fresh trusted Git observation.
+    pub async fn work_item_claim(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemClaim,
+    ) -> ControlResult<ApiSuccess<ClaimResult>> {
+        let project_id = &input.project_id;
+        let mut pre = self.store.begin_read().await?;
+        let profile = claim_profile(&mut *pre, actor, project_id).await?;
+        key(&input.idempotency_key)?;
+        let pre_context = WriteContext::new(
+            actor,
+            Some(project_id),
+            "co_partner_work_item_claim",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = pre_context.replay(&mut *pre).await? {
+            verify_claim_replay(&mut *pre, actor, project_id, &result).await?;
+            pre.commit().await?;
+            return Ok(result);
+        }
+        let project = pre.project(project_id).await?.ok_or_else(not_found)?;
+        if !project.enabled {
+            return Err(error(ErrorCode::ProjectDisabled, "Project is disabled."));
+        }
+        validate_claim_input(&input, &profile)?;
+        if let Some(id) = &input.work_item_id {
+            if pre.work_row(project_id, id).await?.is_none() {
+                return Err(not_found());
+            }
+        }
+        let roles = pre.roles(project_id, &actor.principal_id).await?;
+        let mut observed = None;
+        if roles.iter().any(|r| r == "DEVELOPER")
+            && input.phase.is_none_or(|p| p == WorkPhase::Develop)
+        {
+            let candidates = pre
+                .claim_candidates(
+                    project_id,
+                    input.work_item_id.as_deref(),
+                    Some("DEVELOP"),
+                    pre_context.now,
+                )
+                .await?;
+            let current = pre
+                .policy(project_id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?;
+            let current_policy = policy_dto(&current)?.policy;
+            for candidate in candidates {
+                let run = pre
+                    .run_by_id(project_id, &candidate.run_id)
+                    .await?
+                    .ok_or_else(internal)?;
+                let frozen = pre
+                    .policy(project_id, run.policy_version)
+                    .await?
+                    .ok_or_else(internal)?;
+                if claim_security(
+                    &candidate,
+                    &profile,
+                    &policy_dto(&frozen)?.policy,
+                    &current_policy,
+                    &input,
+                )?
+                .is_none()
+                {
+                    continue;
+                }
+                // First release supports only initial non-candidate DEVELOP. Other work
+                // requires authoritative candidate/contribution/decision reconciliation first.
+                if candidate.candidate_epoch != 0 || candidate.candidate_sha.is_some() {
+                    continue;
+                }
+                observed = Some((candidate.id.clone(), run));
+                break;
+            }
+        }
+        pre.commit().await?;
+        let proof = if let (Some(git), Some((_, run))) = (&self.git, &observed) {
+            // Failed proof is an explicit error, not a queued/claimed result.
+            let proof = git
+                .verify_base(&project.repository_url, &project.target_ref, &run.base_sha)
+                .await?;
+            validate_base_proof(&run.base_sha, &proof)?;
+            Some(proof)
+        } else {
+            None
+        };
+        let mut tx = self.store.begin_write().await?;
+        let profile = claim_profile(&mut *tx, actor, project_id).await?;
+        let context = WriteContext::new(
+            actor,
+            Some(project_id),
+            "co_partner_work_item_claim",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            verify_claim_replay(&mut *tx, actor, project_id, &result).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
+        let current_project = tx.project(project_id).await?.ok_or_else(not_found)?;
+        if !current_project.enabled {
+            return Err(error(ErrorCode::ProjectDisabled, "Project is disabled."));
+        }
+        validate_claim_input(&input, &profile)?;
+        let roles = tx.roles(project_id, &actor.principal_id).await?;
+        if !roles.iter().any(|r| r == "DEVELOPER")
+            || input.phase.is_some_and(|p| p != WorkPhase::Develop)
+        {
+            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        }
+        let (Some((selected_id, observed_run)), Some(proof)) = (observed, proof) else {
+            return finish_no_work(
+                tx,
+                &context,
+                project_id,
+                if self.git.is_none() {
+                    "BASE_UNVERIFIED"
+                } else {
+                    "NO_ELIGIBLE_WORK"
+                },
+            )
+            .await;
+        };
+        if current_project.repository_url != project.repository_url
+            || current_project.target_ref != project.target_ref
+        {
+            return Err(error(
+                ErrorCode::EvidenceUnverified,
+                "Repository changed during verification.",
+            ));
+        }
+        let mut candidates = tx
+            .claim_candidates(project_id, Some(&selected_id), Some("DEVELOP"), context.now)
+            .await?;
+        let Some(mut item) = candidates.pop() else {
+            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        };
+        let mut run = tx
+            .run_by_id(project_id, &item.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        if run.id != observed_run.id
+            || run.base_sha != observed_run.base_sha
+            || run.state != "ACTIVE"
+            || item.candidate_epoch != 0
+            || item.candidate_sha.is_some()
+        {
+            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        }
+        let frozen = tx
+            .policy(project_id, run.policy_version)
+            .await?
+            .ok_or_else(internal)?;
+        let current = tx
+            .policy(project_id, current_project.policy_version)
+            .await?
+            .ok_or_else(internal)?;
+        let frozen_policy = policy_dto(&frozen)?;
+        let current_policy = policy_dto(&current)?.policy;
+        let Some(resources) = claim_security(
+            &item,
+            &profile,
+            &frozen_policy.policy,
+            &current_policy,
+            &input,
+        )?
+        else {
+            return finish_no_work(tx, &context, project_id, "SECURITY_POLICY").await;
+        };
+        let max_parallel = frozen_policy
+            .policy
+            .max_parallel_executions
+            .min(current_policy.max_parallel_executions);
+        if tx.live_count(project_id).await? >= i64::from(max_parallel) {
+            return finish_no_work(tx, &context, project_id, "PARALLEL_LIMIT").await;
+        }
+        for resource in &resources {
+            if tx.resource_occupied(resource).await? {
+                return finish_no_work(tx, &context, project_id, "RESOURCE_BUSY").await;
+            }
+        }
+        let facts = tx.attempt_facts(project_id, &item.id).await?;
+        let mut counts = BTreeMap::from([
+            ("DEVELOP".into(), 0_u64),
+            ("VALIDATE".into(), 0),
+            ("REVIEW".into(), 0),
+        ]);
+        let mut failures = 0_i64;
+        for (phase, state, count) in facts {
+            *counts.entry(phase).or_default() += u64::try_from(count).map_err(|_| internal())?;
+            if matches!(state.as_str(), "FAILED" | "ABORTED" | "EXPIRED" | "REVOKED") {
+                failures += count;
+            }
+        }
+        let previous = i64::try_from(counts["DEVELOP"]).map_err(|_| internal())?;
+        if previous
+            >= i64::from(
+                frozen_policy
+                    .policy
+                    .max_attempts_per_phase
+                    .min(current_policy.max_attempts_per_phase),
+            )
+            || failures
+                >= i64::from(
+                    frozen_policy
+                        .policy
+                        .max_failed_attempts_per_item
+                        .min(current_policy.max_failed_attempts_per_item),
+                )
+            || previous > 0
+        {
+            // Subsequent attempts require the execution/reconciliation workflow.
+            return finish_no_work(tx, &context, project_id, "RETRY_REQUIRES_RECONCILIATION").await;
+        }
+        let dependency_rows = tx.dependency_outputs(project_id, &run.id, &item.id).await?;
+        let mut dependencies = Vec::new();
+        for (id, sha, state) in dependency_rows {
+            let Some(sha) = sha else {
+                return finish_no_work(tx, &context, project_id, "DEPENDENCY_UNMET").await;
+            };
+            if state != "DONE" {
+                return finish_no_work(tx, &context, project_id, "DEPENDENCY_UNMET").await;
+            }
+            dependencies.push(DependencyOutput {
+                work_item_id: id,
+                sha,
+            });
+        }
+        let minimum = frozen_policy
+            .policy
+            .lease
+            .min_seconds
+            .max(current_policy.lease.min_seconds);
+        let maximum = frozen_policy
+            .policy
+            .lease
+            .max_seconds
+            .min(current_policy.lease.max_seconds);
+        let seconds = input.lease_seconds.unwrap_or(
+            frozen_policy
+                .policy
+                .lease
+                .default_seconds
+                .min(maximum)
+                .max(minimum),
+        );
+        if minimum > maximum || seconds < minimum || seconds > maximum {
+            return Err(invalid("lease_seconds"));
+        }
+        let hard = frozen_policy
+            .policy
+            .lease
+            .hard_deadline_seconds
+            .min(current_policy.lease.hard_deadline_seconds);
+        if hard < seconds {
+            return Err(invalid("lease_seconds"));
+        }
+        let lease_ms = i64::from(seconds) * 1000;
+        let deadline = context
+            .now
+            .checked_add(i64::from(hard) * 1000)
+            .ok_or_else(internal)?;
+        let expected = item.revision;
+        item.fence_seq = item.fence_seq.checked_add(1).ok_or_else(internal)?;
+        item.revision = item.revision.checked_add(1).ok_or_else(internal)?;
+        item.state = "RUNNING".into();
+        let execution_id = new_id();
+        let execution = ExecutionRow {
+            id: execution_id.clone(),
+            project_id: project_id.clone(),
+            work_item_id: item.id.clone(),
+            phase: "DEVELOP".into(),
+            attempt_no: previous + 1,
+            fence: item.fence_seq,
+            principal_id: actor.principal_id.clone(),
+            engine: Some(profile.engine),
+            model_label: profile.model_label,
+            state: "LEASED".into(),
+            lease_duration_ms: lease_ms,
+            leased_at_ms: context.now,
+            lease_expires_at_ms: context.now.checked_add(lease_ms).ok_or_else(internal)?,
+            hard_deadline_ms: deadline,
+            heartbeat_seq: 0,
+            last_heartbeat_at_ms: None,
+            candidate_epoch: 0,
+            candidate_sha: None,
+            work_ref: format!(
+                "refs/heads/co-partner/{}/{}/{}",
+                run.id, item.id, execution_id
+            ),
+            external_ref: None,
+            outcome_code: None,
+            summary: None,
+            ended_at_ms: None,
+            reconciliation_state: "NOT_REQUIRED".into(),
+        };
+        // Re-read and bind the exact current Run/Item/Policy inside the serialized write.
+        tx.record_run_base_proof(
+            project_id,
+            &run.id,
+            &proof.base_sha,
+            &proof.target_sha,
+            context.now,
+        )
+        .await?;
+        run.base_verified = true;
+        run.has_execution = true;
+        if !tx.claim_work(&item, expected, context.now).await? {
+            return Err(conflict(expected));
+        }
+        tx.insert_execution(&execution).await?;
+        for resource in &resources {
+            tx.reserve_resource(&new_id(), project_id, &execution.id, resource, context.now)
+                .await?;
+        }
+        *counts.entry("DEVELOP".into()).or_default() += 1;
+        let requirement = tx
+            .requirement(project_id, &run.requirement_id)
+            .await?
+            .ok_or_else(internal)?;
+        let version = tx
+            .version(project_id, &run.requirement_id, run.requirement_version)
+            .await?
+            .ok_or_else(internal)?;
+        let requirement_version =
+            requirement_result(&requirement, &version, &version, Some(&run), Some(&run))?.version;
+        let work = work_dto(
+            &item,
+            dependencies
+                .iter()
+                .map(|d| d.work_item_id.clone())
+                .collect(),
+            counts,
+            Some(execution.id.clone()),
+        )?;
+        let lease_expires_at = dt(execution.lease_expires_at_ms)?;
+        let assignment = Assignment {
+            project: project_dto(&current_project)?,
+            policy: frozen_policy,
+            requirement_version,
+            run: run_dto(&run)?,
+            work_item: work.clone(),
+            dependency_outputs: dependencies,
+            unresolved_findings: vec![],
+            resolved_decisions: vec![],
+            execution: execution_dto(&execution)?,
+            workspace_spec: WorkspaceSpec {
+                repository_url: current_project.repository_url,
+                target_ref: current_project.target_ref,
+                base_sha: run.base_sha,
+                work_ref: execution.work_ref.clone(),
+                allowed_paths: work.allowed_paths,
+            },
+            lease_expires_at,
+        };
+        let result = ClaimResult::Claimed {
+            claimed: true,
+            assignment: Box::new(assignment),
+        };
+        let event=context.event(project_id,"EXECUTION",&execution.id,"ITEM_CLAIMED",json!({"work_item_id":item.id,"fence":execution.fence.to_string(),"observed_target_sha":proof.target_sha,"resource_count":resources.len()}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Renew an existing exact-owner lease; expired/revoked leases never resurrect.
+    pub async fn execution_heartbeat(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionHeartbeat,
+    ) -> ControlResult<ApiSuccess<Execution>> {
+        let mut tx = self.store.begin_write().await?;
+        let profile = claim_profile(&mut *tx, actor, &input.project_id).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_execution_heartbeat",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let mut execution = tx
+            .execution_row(&input.project_id, &input.execution_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if execution.principal_id != actor.principal_id {
+            return Err(not_found());
+        }
+        if !matches!(execution.state.as_str(), "LEASED" | "RUNNING")
+            || execution.reconciliation_state == "PENDING"
+        {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "The execution lease is no longer valid.",
+            ));
+        }
+        if execution.lease_expires_at_ms <= context.now || execution.hard_deadline_ms <= context.now
+        {
+            expire_live_execution(&mut *tx, &context, &execution).await?;
+            tx.commit().await?;
+            return Err(error(
+                ErrorCode::LeaseExpired,
+                "The execution lease expired; reconciliation is required.",
+            ));
+        }
+        let fence = positive_integer(&input.fence, "fence")?;
+        let item = tx
+            .work_row(&input.project_id, &execution.work_item_id)
+            .await?
+            .ok_or_else(internal)?;
+        if fence != execution.fence || fence != item.fence_seq {
+            return Err(error(
+                ErrorCode::StaleFence,
+                "Fence no longer matches the active execution.",
+            ));
+        }
+        if item.state != "RUNNING" {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "Work item is not running.",
+            ));
+        }
+        let roles = tx.roles(&input.project_id, &actor.principal_id).await?;
+        let role = match execution.phase.as_str() {
+            "DEVELOP" => "DEVELOPER",
+            "VALIDATE" => "VALIDATOR",
+            "REVIEW" => "REVIEWER",
+            _ => return Err(internal()),
+        };
+        let run = tx
+            .run_by_id(&input.project_id, &item.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let frozen = policy_dto(
+            &tx.policy(&project.id, run.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let current = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let check_input = WorkItemClaim {
+            project_id: project.id.clone(),
+            idempotency_key: input.idempotency_key.clone(),
+            work_item_id: Some(item.id.clone()),
+            phase: None,
+            capabilities: None,
+            lease_seconds: None,
+        };
+        let required = claim_security(&item, &profile, &frozen, &current, &check_input)?;
+        let reservations = tx.active_resources(&project.id, &execution.id).await?;
+        let security_ok = roles.iter().any(|r| r == role)
+            && matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
+            && required
+                .as_ref()
+                .is_some_and(|keys| keys.iter().all(|k| reservations.contains(k)))
+            && execution.engine.as_ref() == Some(&profile.engine);
+        if !security_ok {
+            revoke_executions(
+                &mut *tx,
+                &context,
+                vec![LiveExecutionRow {
+                    id: execution.id.clone(),
+                    project_id: execution.project_id.clone(),
+                    work_item_id: execution.work_item_id.clone(),
+                    phase: execution.phase.clone(),
+                }],
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "Current security authorization changed; reconciliation is required.",
+            ));
+        }
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        let seq = positive_integer(&input.heartbeat_seq, "heartbeat_seq")?;
+        if seq <= execution.heartbeat_seq {
+            return Err(error(
+                ErrorCode::HeartbeatSequenceConflict,
+                "Heartbeat sequence must increase strictly.",
+            ));
+        }
+        if let Some(summary) = &input.progress_summary {
+            bounded_nonempty(summary, 4096, "progress_summary")?;
+        }
+        let previous = execution.heartbeat_seq;
+        let duration = execution
+            .lease_duration_ms
+            .min(i64::from(current.lease.max_seconds) * 1000);
+        execution.heartbeat_seq = seq;
+        execution.last_heartbeat_at_ms = Some(context.now);
+        execution.state = "RUNNING".into();
+        execution.lease_expires_at_ms = execution.lease_expires_at_ms.max(
+            context
+                .now
+                .checked_add(duration)
+                .ok_or_else(internal)?
+                .min(execution.hard_deadline_ms),
+        );
+        if !tx.renew_execution(&execution, previous).await? {
+            return Err(error(
+                ErrorCode::StaleFence,
+                "Execution changed before heartbeat.",
+            ));
+        }
+        let result = execution_dto(&execution)?;
+        let event=context.event(&project.id,"EXECUTION",&execution.id,"LEASE_RENEWED",json!({"fence":input.fence,"heartbeat_seq":input.heartbeat_seq,"lease_expires_at":result.lease_expires_at}));
         let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
         Ok(response)
@@ -1371,6 +1899,263 @@ fn validate_policy(p: &Policy) -> ControlResult<()> {
 // Policy-owned labels are canonicalized into mandatory resource identities, never
 // added from client-supplied names. The future trusted manager must prove that any
 // global label identifies the real common resource before a claim is granted.
+fn validate_base_proof(
+    expected: &str,
+    proof: &co_partner_infrastructure::BaseProof,
+) -> ControlResult<()> {
+    if expected != proof.base_sha
+        || !matches!(expected.len(), 40 | 64)
+        || proof.target_sha.len() != expected.len()
+        || !proof
+            .target_sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || !expected
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(error(
+            ErrorCode::EvidenceUnverified,
+            "Trusted Git proof does not match the requested object and algorithm.",
+        ));
+    }
+    Ok(())
+}
+async fn expire_live_execution(
+    tx: &mut dyn ControlTransaction,
+    context: &WriteContext<'_>,
+    execution: &ExecutionRow,
+) -> ControlResult<()> {
+    if !tx
+        .mark_execution_expired(&execution.project_id, &execution.id, context.now)
+        .await?
+        || !tx
+            .mark_item_reconciliation_blocked(
+                &execution.project_id,
+                &execution.work_item_id,
+                context.now,
+            )
+            .await?
+    {
+        return Err(internal());
+    }
+    tx.insert_event(&context.event(
+        &execution.project_id,
+        "EXECUTION",
+        &execution.id,
+        "LEASE_EXPIRED",
+        json!({"work_item_id":execution.work_item_id,"reconciliation":"PENDING"}),
+    ))
+    .await
+}
+async fn claim_profile(
+    tx: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    project: &str,
+) -> ControlResult<ExecutorProfileRow> {
+    authorize(tx, actor, project, &["DEVELOPER", "VALIDATOR", "REVIEWER"]).await?;
+    let principal = tx
+        .principal(&actor.principal_id)
+        .await?
+        .filter(|p| p.enabled && p.kind == "EXECUTOR")
+        .ok_or_else(|| error(ErrorCode::Forbidden, "A registered executor is required."))?;
+    tx.executor_profile(&principal.id)
+        .await?
+        .filter(|p| p.enabled)
+        .ok_or_else(|| {
+            error(
+                ErrorCode::Forbidden,
+                "An enabled executor profile is required.",
+            )
+        })
+}
+fn validate_claim_input(input: &WorkItemClaim, profile: &ExecutorProfileRow) -> ControlResult<()> {
+    if input
+        .work_item_id
+        .as_ref()
+        .is_some_and(|id| !canonical_uuid(id))
+    {
+        return Err(not_found());
+    }
+    if input.phase == Some(WorkPhase::Deliver) {
+        return Err(invalid("phase"));
+    }
+    if let Some(requested) = &input.capabilities {
+        let registered: Vec<String> =
+            serde_json::from_str(&profile.capabilities_json).map_err(|_| internal())?;
+        if requested.len() > 100
+            || has_duplicates(requested)
+            || requested.iter().any(|c| !registered.contains(c))
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Capability restriction cannot add privileges.",
+            ));
+        }
+    }
+    Ok(())
+}
+fn claim_security(
+    item: &WorkRow,
+    profile: &ExecutorProfileRow,
+    frozen: &Policy,
+    current: &Policy,
+    input: &WorkItemClaim,
+) -> ControlResult<Option<Vec<String>>> {
+    if !frozen.allowed_engines.contains(&profile.engine)
+        || !current.allowed_engines.contains(&profile.engine)
+    {
+        return Ok(None);
+    }
+    let registered: Vec<String> =
+        serde_json::from_str(&profile.capabilities_json).map_err(|_| internal())?;
+    let required: Vec<String> =
+        serde_json::from_str(&item.required_capabilities_json).map_err(|_| internal())?;
+    let paths: Vec<String> =
+        serde_json::from_str(&item.allowed_paths_json).map_err(|_| internal())?;
+    if required.iter().any(|c| {
+        !registered.contains(c)
+            || !frozen.allowed_capabilities.contains(c)
+            || !current.allowed_capabilities.contains(c)
+            || input.capabilities.as_ref().is_some_and(|r| !r.contains(c))
+    }) || paths.iter().any(|p| {
+        !frozen.allowed_paths.iter().any(|a| path_within(p, a))
+            || !current.allowed_paths.iter().any(|a| path_within(p, a))
+    }) {
+        return Ok(None);
+    }
+    let mut resources = BTreeSet::new();
+    for key in frozen
+        .resource_policy
+        .exclusive_keys
+        .iter()
+        .chain(&current.resource_policy.exclusive_keys)
+    {
+        // The current local manager proves project-private identifiers only.
+        // A global physical target needs a separately trusted canonical resource manager.
+        if key.starts_with("global:") {
+            return Ok(None);
+        }
+        resources.insert(canonical_resource(&item.project_id, key)?);
+    }
+    Ok(Some(resources.into_iter().collect()))
+}
+async fn verify_claim_replay(
+    tx: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    project: &str,
+    response: &ApiSuccess<ClaimResult>,
+) -> ControlResult<()> {
+    if let ClaimResult::Claimed { assignment, .. } = &response.result {
+        let live = tx
+            .execution_row(project, &assignment.execution.id)
+            .await?
+            .ok_or_else(not_found)?;
+        if live.principal_id != actor.principal_id
+            || !matches!(live.state.as_str(), "LEASED" | "RUNNING")
+            || live.reconciliation_state == "PENDING"
+        {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "The original execution lease is no longer valid.",
+            ));
+        }
+        if live.lease_expires_at_ms <= Utc::now().timestamp_millis() {
+            return Err(error(
+                ErrorCode::LeaseExpired,
+                "The original execution lease expired.",
+            ));
+        }
+    }
+    Ok(())
+}
+async fn finish_no_work(
+    mut tx: Box<dyn ControlTransaction>,
+    context: &WriteContext<'_>,
+    project: &str,
+    reason: &str,
+) -> ControlResult<ApiSuccess<ClaimResult>> {
+    let result = ClaimResult::NotClaimed {
+        claimed: false,
+        reason: reason.into(),
+        retry_after_ms: 3000,
+    };
+    let event = context.event(
+        project,
+        "PROJECT",
+        project,
+        "CLAIM_NO_WORK",
+        json!({"reason":reason}),
+    );
+    let result = context.finish(&mut *tx, result, event).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+fn work_dto(
+    r: &WorkRow,
+    deps: Vec<String>,
+    counts: BTreeMap<String, u64>,
+    active: Option<String>,
+) -> ControlResult<WorkItem> {
+    Ok(WorkItem {
+        id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        run_id: r.run_id.clone(),
+        plan_key: r.plan_key.clone(),
+        title: r.title.clone(),
+        instructions: r.instructions.clone(),
+        criterion_ids: serde_json::from_str(&r.criterion_ids_json).map_err(|_| internal())?,
+        dependency_ids: deps,
+        allowed_paths: serde_json::from_str(&r.allowed_paths_json).map_err(|_| internal())?,
+        required_capabilities: serde_json::from_str(&r.required_capabilities_json)
+            .map_err(|_| internal())?,
+        resource_keys: serde_json::from_str(&r.resource_keys_json).map_err(|_| internal())?,
+        role: serde_json::from_value(Value::String(r.role.clone())).map_err(|_| internal())?,
+        phase: serde_json::from_value(Value::String(r.phase.clone())).map_err(|_| internal())?,
+        state: serde_json::from_value(Value::String(r.state.clone())).map_err(|_| internal())?,
+        blocked_reason: r.block_reason.clone(),
+        paused_from: r
+            .paused_from
+            .as_ref()
+            .map(|s| serde_json::from_value(Value::String(s.clone())).map_err(|_| internal()))
+            .transpose()?,
+        priority: u8::try_from(r.priority).map_err(|_| internal())?,
+        attempt_counts: counts,
+        candidate_sha: r.candidate_sha.clone(),
+        candidate_epoch: r.candidate_epoch.to_string(),
+        revision: r.revision.to_string(),
+        available_at: dt(r.available_at_ms)?,
+        active_execution_id: active,
+    })
+}
+fn execution_dto(r: &ExecutionRow) -> ControlResult<Execution> {
+    Ok(Execution {
+        id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        work_item_id: r.work_item_id.clone(),
+        phase: serde_json::from_value(Value::String(r.phase.clone())).map_err(|_| internal())?,
+        attempt_no: r.attempt_no.to_string(),
+        fence: r.fence.to_string(),
+        actor_id: r.principal_id.clone(),
+        engine: r.engine.clone(),
+        model_label: r.model_label.clone(),
+        state: serde_json::from_value(Value::String(r.state.clone())).map_err(|_| internal())?,
+        leased_at: dt(r.leased_at_ms)?,
+        lease_expires_at: dt(r.lease_expires_at_ms)?,
+        heartbeat_seq: r.heartbeat_seq.to_string(),
+        last_heartbeat_at: r.last_heartbeat_at_ms.map(dt).transpose()?,
+        candidate_epoch: if r.candidate_epoch == 0 {
+            None
+        } else {
+            Some(r.candidate_epoch.to_string())
+        },
+        candidate_sha: r.candidate_sha.clone(),
+        external_ref: r.external_ref.clone(),
+        outcome_code: r.outcome_code.clone(),
+        summary: r.summary.clone(),
+        ended_at: r.ended_at_ms.map(dt).transpose()?,
+    })
+}
 fn valid_resource_label(key: &str) -> bool {
     let Some((scope, id)) = key.split_once(':') else {
         return false;

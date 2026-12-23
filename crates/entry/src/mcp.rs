@@ -101,6 +101,8 @@ fn tools() -> Vec<Tool> {
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
         tool::<RequirementActivate,ActivationResult>("co_partner_requirement_activate","原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",false,false),
+        tool::<WorkItemClaim,ClaimResult>("co_partner_work_item_claim","真实领取首轮DEVELOP，当前可信Git及冻结+当前权限必须验证；其他阶段尚未启用。",false,false),
+        tool::<ExecutionHeartbeat,Execution>("co_partner_execution_heartbeat","严格身份、fence、序号及当前安全策略核验后续租；过期或撤权不可复活。",false,false),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -237,6 +239,17 @@ impl ServerHandler for McpHandler {
                 Ok(input) => committed(
                     &actor,
                     self.service.requirement_activate(&actor, input).await,
+                ),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_claim" => match decode::<WorkItemClaim>(args) {
+                Ok(input) => committed(&actor, self.service.work_item_claim(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_execution_heartbeat" => match decode::<ExecutionHeartbeat>(args) {
+                Ok(input) => committed(
+                    &actor,
+                    self.service.execution_heartbeat(&actor, input).await,
                 ),
                 Err(e) => failure(&actor, e),
             },

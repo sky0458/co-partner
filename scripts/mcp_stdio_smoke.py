@@ -15,7 +15,7 @@ EXECUTOR = "00000000-0000-4000-8000-000000000005"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat"}
 
 class Client:
     validators = {}
@@ -228,7 +228,7 @@ def main():
             assert denied["error"]["code"]=="NOT_FOUND"
         # Actual local Git proof from trusted launch configuration, not a tool argument.
         repo=Path(temp)/"git-proof"
-        repo.mkdir()
+        repo.mkdir(mode=0o700)
         def git(*args):
             return subprocess.run(["git","-C",str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
         git("init","--initial-branch=main")
@@ -250,7 +250,37 @@ def main():
             assert owner.tool("co_partner_requirement_activate",proof_command)==verified
             observed=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req2})
             assert observed["result"]["run"]["base_verification"]=="VERIFIED"
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 10 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        claim={"project_id":project,"idempotency_key":key(14),
+               "work_item_id":verified["result"]["work_items"][0]["id"],"phase":"DEVELOP","lease_seconds":300}
+        with Client(binary,db,EXECUTOR) as worker:
+            denied=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(15)})
+            assert denied["ok"] and not denied["result"]["claimed"],denied
+        with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            assigned=worker.tool("co_partner_work_item_claim",claim)
+            assert assigned["ok"] and assigned["result"]["claimed"],assigned
+            assignment=assigned["result"]["assignment"]
+            assert assignment["execution"]["fence"]=="1"
+            assert assignment["run"]["base_verification"]=="VERIFIED"
+            assert assignment["workspace_spec"]["base_sha"]==base
+            assert worker.tool("co_partner_work_item_claim",claim)==assigned
+        with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            assert worker.tool("co_partner_work_item_claim",claim)==assigned
+            heartbeat={"project_id":project,"idempotency_key":key(18),"execution_id":assignment["execution"]["id"],
+                       "fence":"1","heartbeat_seq":"1"}
+            renewed=worker.tool("co_partner_execution_heartbeat",heartbeat)
+            assert renewed["ok"] and renewed["result"]["state"]=="RUNNING"
+            assert worker.tool("co_partner_execution_heartbeat",heartbeat)==renewed
+            stale=worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(19),"fence":"999","heartbeat_seq":"2"})
+            assert stale["error"]["code"]=="STALE_FENCE"
+            busy=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(16)})
+            assert busy["ok"] and not busy["result"]["claimed"]
+        with Client(binary,db,OWNER) as owner:
+            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"5","roles":[],"enabled":False,"reason":"security incident"})
+            assert revoked["ok"],revoked
+        with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
+            assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 12 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

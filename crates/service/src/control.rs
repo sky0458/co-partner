@@ -83,6 +83,20 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<ActivationResult>> {
         self.domain.requirement_activate(actor, input).await
     }
+    pub async fn work_item_claim(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemClaim,
+    ) -> ControlResult<ApiSuccess<ClaimResult>> {
+        self.domain.work_item_claim(actor, input).await
+    }
+    pub async fn execution_heartbeat(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionHeartbeat,
+    ) -> ControlResult<ApiSuccess<Execution>> {
+        self.domain.execution_heartbeat(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

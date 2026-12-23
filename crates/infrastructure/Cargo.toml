@@ -9,7 +9,7 @@ layer = "infrastructure"
 [dependencies]
 co-partner-contracts = { path = "../contracts" }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "time", "io-util"] }
 async-trait = "0.1"
 sha2 = "0.10"
 hex = "0.4"

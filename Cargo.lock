@@ -142,6 +142,7 @@ dependencies = [
 name = "co-partner-domain"
 version = "0.1.3"
 dependencies = [
+ "async-trait",
  "chrono",
  "co-partner-contracts",
  "co-partner-infrastructure",

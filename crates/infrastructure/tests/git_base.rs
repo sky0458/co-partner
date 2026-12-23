@@ -119,3 +119,57 @@ async fn verifies_actual_commit_and_ref_and_rejects_wrong_repo() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn rejects_grafts_ambiguous_origin_wrong_exact_ref_and_unsafe_gitdir() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let path = dir.path();
+    git(path, &["init", "--initial-branch=main"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(path, &["rev-parse", "HEAD"]);
+    let url = "https://example.invalid/project.git";
+    git(path, &["remote", "add", "origin", url]);
+    let manager = LocalGitManager::new(url.into(), path.into()).unwrap();
+    fs::write(path.join(".git/info/grafts"), format!("{base}\n")).unwrap();
+    assert!(manager
+        .verify_base(url, "refs/heads/main", &base)
+        .await
+        .is_err());
+    fs::remove_file(path.join(".git/info/grafts")).unwrap();
+    git(path, &["config", "--add", "remote.origin.url", url]);
+    assert!(manager
+        .verify_base(url, "refs/heads/main", &base)
+        .await
+        .is_err());
+    git(path, &["config", "--unset-all", "remote.origin.url"]);
+    git(path, &["config", "--add", "remote.origin.url", url]);
+    fs::set_permissions(path.join(".git/objects"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(manager
+        .verify_base(url, "refs/heads/main", &base)
+        .await
+        .is_err());
+    fs::set_permissions(path.join(".git/objects"), fs::Permissions::from_mode(0o700)).unwrap();
+    git(path, &["checkout", "--detach"]);
+    git(path, &["tag", "refs/heads/main", &base]);
+    git(path, &["branch", "-D", "main"]);
+    assert!(manager
+        .verify_base(url, "refs/heads/main", &base)
+        .await
+        .is_err());
+}

@@ -1,6 +1,332 @@
 [
   {
     "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "严格身份、fence、序号及当前安全策略核验后续租；过期或撤权不可复活。",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "execution_id": {
+          "type": "string"
+        },
+        "fence": {
+          "type": "string"
+        },
+        "heartbeat_seq": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "progress_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key",
+        "execution_id",
+        "fence",
+        "heartbeat_seq"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_execution_heartbeat",
+    "outputSchema": {
+      "$defs": {
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/Execution"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "Execution": {
+          "additionalProperties": false,
+          "properties": {
+            "actor_id": {
+              "type": "string"
+            },
+            "attempt_no": {
+              "type": "string"
+            },
+            "candidate_epoch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "candidate_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "engine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "external_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fence": {
+              "type": "string"
+            },
+            "heartbeat_seq": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "last_heartbeat_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lease_expires_at": {
+              "type": "string"
+            },
+            "leased_at": {
+              "type": "string"
+            },
+            "model_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "outcome_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phase": {
+              "$ref": "#/$defs/WorkPhase"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/ExecutionState"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "work_item_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "work_item_id",
+            "phase",
+            "attempt_no",
+            "fence",
+            "actor_id",
+            "engine",
+            "model_label",
+            "state",
+            "leased_at",
+            "lease_expires_at",
+            "heartbeat_seq",
+            "last_heartbeat_at",
+            "candidate_epoch",
+            "candidate_sha",
+            "external_ref",
+            "outcome_code",
+            "summary",
+            "ended_at"
+          ],
+          "type": "object"
+        },
+        "ExecutionState": {
+          "enum": [
+            "LEASED",
+            "RUNNING",
+            "SUCCEEDED",
+            "FAILED",
+            "BLOCKED",
+            "NEEDS_INPUT",
+            "ABORTED",
+            "EXPIRED",
+            "REVOKED"
+          ],
+          "type": "string"
+        },
+        "WorkPhase": {
+          "enum": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": true,
       "openWorldHint": false,
@@ -5225,6 +5551,1190 @@
             "DONE"
           ],
           "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "真实领取首轮DEVELOP，当前可信Git及冻结+当前权限必须验证；其他阶段尚未启用。",
+    "inputSchema": {
+      "$defs": {
+        "WorkPhase": {
+          "enum": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "lease_seconds": {
+          "format": "uint32",
+          "maximum": 900,
+          "minimum": 60,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkPhase"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "work_item_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_work_item_claim",
+    "outputSchema": {
+      "$defs": {
+        "AcceptanceCriterion": {
+          "additionalProperties": false,
+          "description": "Stable criterion ID within an immutable requirement version.",
+          "properties": {
+            "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/ClaimResult"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "Assignment": {
+          "additionalProperties": false,
+          "properties": {
+            "dependency_outputs": {
+              "items": {
+                "$ref": "#/$defs/DependencyOutput"
+              },
+              "type": "array"
+            },
+            "execution": {
+              "$ref": "#/$defs/Execution"
+            },
+            "lease_expires_at": {
+              "type": "string"
+            },
+            "policy": {
+              "$ref": "#/$defs/PolicyVersion"
+            },
+            "project": {
+              "$ref": "#/$defs/Project"
+            },
+            "requirement_version": {
+              "$ref": "#/$defs/RequirementVersion"
+            },
+            "resolved_decisions": {
+              "items": true,
+              "type": "array"
+            },
+            "run": {
+              "$ref": "#/$defs/Run"
+            },
+            "unresolved_findings": {
+              "items": true,
+              "type": "array"
+            },
+            "work_item": {
+              "$ref": "#/$defs/WorkItem"
+            },
+            "workspace_spec": {
+              "$ref": "#/$defs/WorkspaceSpec"
+            }
+          },
+          "required": [
+            "project",
+            "policy",
+            "requirement_version",
+            "run",
+            "work_item",
+            "dependency_outputs",
+            "unresolved_findings",
+            "resolved_decisions",
+            "execution",
+            "workspace_spec",
+            "lease_expires_at"
+          ],
+          "type": "object"
+        },
+        "BaseVerification": {
+          "enum": [
+            "UNVERIFIED",
+            "VERIFIED"
+          ],
+          "type": "string"
+        },
+        "ClaimResult": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "assignment": {
+                  "$ref": "#/$defs/Assignment"
+                },
+                "claimed": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "claimed",
+                "assignment"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "claimed": {
+                  "const": false,
+                  "type": "boolean"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "retry_after_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "claimed",
+                "reason",
+                "retry_after_ms"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "DeliveryMode": {
+          "enum": [
+            "MANUAL_ACCEPT",
+            "VERIFIED_MERGE",
+            "VERIFIED_RELEASE"
+          ],
+          "type": "string"
+        },
+        "DeliveryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_modes": {
+              "items": {
+                "$ref": "#/$defs/DeliveryMode"
+              },
+              "type": "array"
+            },
+            "require_owner_authorization": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "allowed_modes",
+            "require_owner_authorization"
+          ],
+          "type": "object"
+        },
+        "DependencyOutput": {
+          "additionalProperties": false,
+          "properties": {
+            "sha": {
+              "type": "string"
+            },
+            "work_item_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "work_item_id",
+            "sha"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        },
+        "Execution": {
+          "additionalProperties": false,
+          "properties": {
+            "actor_id": {
+              "type": "string"
+            },
+            "attempt_no": {
+              "type": "string"
+            },
+            "candidate_epoch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "candidate_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "engine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "external_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fence": {
+              "type": "string"
+            },
+            "heartbeat_seq": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "last_heartbeat_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lease_expires_at": {
+              "type": "string"
+            },
+            "leased_at": {
+              "type": "string"
+            },
+            "model_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "outcome_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phase": {
+              "$ref": "#/$defs/WorkPhase"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/ExecutionState"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "work_item_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "work_item_id",
+            "phase",
+            "attempt_no",
+            "fence",
+            "actor_id",
+            "engine",
+            "model_label",
+            "state",
+            "leased_at",
+            "lease_expires_at",
+            "heartbeat_seq",
+            "last_heartbeat_at",
+            "candidate_epoch",
+            "candidate_sha",
+            "external_ref",
+            "outcome_code",
+            "summary",
+            "ended_at"
+          ],
+          "type": "object"
+        },
+        "ExecutionState": {
+          "enum": [
+            "LEASED",
+            "RUNNING",
+            "SUCCEEDED",
+            "FAILED",
+            "BLOCKED",
+            "NEEDS_INPUT",
+            "ABORTED",
+            "EXPIRED",
+            "REVOKED"
+          ],
+          "type": "string"
+        },
+        "LeasePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "default_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hard_deadline_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "default_seconds",
+            "min_seconds",
+            "max_seconds",
+            "hard_deadline_seconds"
+          ],
+          "type": "object"
+        },
+        "Policy": {
+          "additionalProperties": false,
+          "description": "Closed, typed project policy; all numerical limits and gate semantics validated by Domain.",
+          "properties": {
+            "allowed_capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_engines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "delivery": {
+              "$ref": "#/$defs/DeliveryPolicy"
+            },
+            "lease": {
+              "$ref": "#/$defs/LeasePolicy"
+            },
+            "max_attempts_per_phase": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_failed_attempts_per_item": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_parallel_executions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_policy": {
+              "$ref": "#/$defs/ResourcePolicy"
+            },
+            "retry": {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewPolicy"
+            },
+            "validation": {
+              "$ref": "#/$defs/ValidationPolicy"
+            }
+          },
+          "required": [
+            "allowed_engines",
+            "allowed_capabilities",
+            "allowed_paths",
+            "max_parallel_executions",
+            "max_attempts_per_phase",
+            "max_failed_attempts_per_item",
+            "lease",
+            "retry",
+            "validation",
+            "review",
+            "delivery",
+            "resource_policy"
+          ],
+          "type": "object"
+        },
+        "PolicyVersion": {
+          "additionalProperties": false,
+          "properties": {
+            "digest": {
+              "type": "string"
+            },
+            "policy": {
+              "$ref": "#/$defs/Policy"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "digest",
+            "policy"
+          ],
+          "type": "object"
+        },
+        "Project": {
+          "additionalProperties": false,
+          "description": "Project snapshot in MCP v1 (integers represented as canonical strings).",
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "slug": {
+              "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-z0-9-]+$",
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "slug",
+            "name",
+            "repository_url",
+            "target_ref",
+            "enabled",
+            "policy_version",
+            "revision",
+            "created_at",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "RequiredCheck": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_sources": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "check_key": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EvidenceKind"
+            }
+          },
+          "required": [
+            "check_key",
+            "kind",
+            "allowed_sources"
+          ],
+          "type": "object"
+        },
+        "RequirementReference": {
+          "additionalProperties": false,
+          "description": "A reference, not an instruction to fetch an arbitrary resource.",
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label",
+            "uri",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        "RequirementVersion": {
+          "additionalProperties": false,
+          "properties": {
+            "acceptance_criteria": {
+              "items": {
+                "$ref": "#/$defs/AcceptanceCriterion"
+              },
+              "type": "array"
+            },
+            "body_markdown": {
+              "type": "string"
+            },
+            "content_sha256": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "references": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project_id",
+            "requirement_id",
+            "version",
+            "title",
+            "body_markdown",
+            "acceptance_criteria",
+            "references",
+            "content_sha256",
+            "created_by",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "ResourcePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "exclusive_keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "require_isolated_worktree": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "require_isolated_worktree",
+            "exclusive_keys"
+          ],
+          "type": "object"
+        },
+        "RetryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "base_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_reconciliation_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "base_seconds",
+            "max_seconds",
+            "max_reconciliation_seconds"
+          ],
+          "type": "object"
+        },
+        "ReviewPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "blocking_severities": {
+              "items": {
+                "$ref": "#/$defs/Severity"
+              },
+              "type": "array"
+            },
+            "independent": {
+              "type": "boolean"
+            },
+            "min_distinct_approvals": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "min_distinct_approvals",
+            "blocking_severities",
+            "independent"
+          ],
+          "type": "object"
+        },
+        "Run": {
+          "additionalProperties": false,
+          "properties": {
+            "base_sha": {
+              "type": "string"
+            },
+            "base_verification": {
+              "$ref": "#/$defs/BaseVerification",
+              "description": "基准 OID 仅通过格式校验、尚未由可信 Git manager 核验时为 UNVERIFIED。"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "delivery_item_id": {
+              "type": "string"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "policy_digest": {
+              "type": "string"
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "run_no": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/RunState"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "run_no",
+            "policy_version",
+            "policy_digest",
+            "base_sha",
+            "base_verification",
+            "state",
+            "revision",
+            "delivery_item_id",
+            "created_at",
+            "ended_at"
+          ],
+          "type": "object"
+        },
+        "RunState": {
+          "enum": [
+            "ACTIVE",
+            "PAUSED",
+            "CANCELLING",
+            "CANCELLED",
+            "DONE"
+          ],
+          "type": "string"
+        },
+        "Severity": {
+          "enum": [
+            "BLOCKER",
+            "HIGH",
+            "MEDIUM",
+            "LOW",
+            "INFO"
+          ],
+          "type": "string"
+        },
+        "ValidationPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "items": {
+                "$ref": "#/$defs/RequiredCheck"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "required"
+          ],
+          "type": "object"
+        },
+        "WorkItem": {
+          "additionalProperties": false,
+          "properties": {
+            "active_execution_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "allowed_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "attempt_counts": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "available_at": {
+              "type": "string"
+            },
+            "blocked_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "candidate_epoch": {
+              "type": "string"
+            },
+            "candidate_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "criterion_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "dependency_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "instructions": {
+              "type": "string"
+            },
+            "paused_from": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "phase": {
+              "$ref": "#/$defs/WorkPhase"
+            },
+            "plan_key": {
+              "type": "string"
+            },
+            "priority": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "required_capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resource_keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/WorkRole"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/WorkState"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "run_id",
+            "plan_key",
+            "title",
+            "instructions",
+            "criterion_ids",
+            "dependency_ids",
+            "allowed_paths",
+            "required_capabilities",
+            "resource_keys",
+            "role",
+            "phase",
+            "state",
+            "blocked_reason",
+            "paused_from",
+            "priority",
+            "attempt_counts",
+            "candidate_sha",
+            "candidate_epoch",
+            "revision",
+            "available_at",
+            "active_execution_id"
+          ],
+          "type": "object"
+        },
+        "WorkPhase": {
+          "enum": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "string"
+        },
+        "WorkRole": {
+          "enum": [
+            "CHANGE",
+            "ANCHOR"
+          ],
+          "type": "string"
+        },
+        "WorkState": {
+          "enum": [
+            "QUEUED",
+            "RUNNING",
+            "RETRY_WAIT",
+            "PAUSED",
+            "BLOCKED",
+            "NEEDS_INPUT",
+            "APPROVED",
+            "CANCELLED",
+            "DONE"
+          ],
+          "type": "string"
+        },
+        "WorkspaceSpec": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "base_sha": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "work_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "target_ref",
+            "base_sha",
+            "work_ref",
+            "allowed_paths"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
