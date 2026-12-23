@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use co_partner_contracts::{CreateRequirement, Requirement, RequirementError, RequirementStatus};
 use co_partner_domain::RequirementDomain;
@@ -19,12 +22,23 @@ impl RequirementRepository for TestRepository {
     }
 
     fn get(&self, id: &str) -> Result<Requirement, RequirementError> {
-        self.0.lock().unwrap().get(id).cloned().ok_or(RequirementError::NotFound)
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(RequirementError::NotFound)
     }
 
-    fn replace_if_revision(&self, expected_revision: u64, requirement: Requirement) -> Result<Requirement, RequirementError> {
+    fn replace_if_revision(
+        &self,
+        expected_revision: u64,
+        requirement: Requirement,
+    ) -> Result<Requirement, RequirementError> {
         let mut records = self.0.lock().unwrap();
-        let current = records.get(&requirement.id).ok_or(RequirementError::NotFound)?;
+        let current = records
+            .get(&requirement.id)
+            .ok_or(RequirementError::NotFound)?;
         if current.revision != expected_revision {
             return Err(RequirementError::Conflict);
         }
@@ -58,7 +72,10 @@ fn create_starts_as_draft() {
 fn create_rejects_blank_title() {
     let mut command = input();
     command.title = " ".into();
-    assert!(matches!(domain().create(command), Err(RequirementError::InvalidInput(_))));
+    assert!(matches!(
+        domain().create(command),
+        Err(RequirementError::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -84,7 +101,10 @@ fn activate_rejects_missing_criteria() {
     let mut command = input();
     command.acceptance_criteria.clear();
     let draft = domain.create(command).unwrap();
-    assert!(matches!(domain.activate(&draft.id), Err(RequirementError::InvalidInput(_))));
+    assert!(matches!(
+        domain.activate(&draft.id),
+        Err(RequirementError::InvalidInput(_))
+    ));
 }
 
 #[test]
@@ -98,4 +118,38 @@ fn activate_is_idempotent() {
 #[test]
 fn activate_reports_missing_requirement() {
     assert_eq!(domain().activate("missing"), Err(RequirementError::NotFound));
+}
+
+#[test]
+fn create_rejects_blank_id() {
+    let mut command = input();
+    command.id = " ".into();
+    assert!(matches!(
+        domain().create(command),
+        Err(RequirementError::InvalidInput("id"))
+    ));
+}
+
+#[test]
+fn activate_rejects_blank_description() {
+    let domain = domain();
+    let mut command = input();
+    command.description = " ".into();
+    let draft = domain.create(command).unwrap();
+    assert!(matches!(
+        domain.activate(&draft.id),
+        Err(RequirementError::InvalidInput("description"))
+    ));
+}
+
+#[test]
+fn activate_rejects_blank_criterion() {
+    let domain = domain();
+    let mut command = input();
+    command.acceptance_criteria.push(" ".into());
+    let draft = domain.create(command).unwrap();
+    assert!(matches!(
+        domain.activate(&draft.id),
+        Err(RequirementError::InvalidInput("acceptance_criteria"))
+    ));
 }

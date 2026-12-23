@@ -6,8 +6,8 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 ## Version 0.1.0 — 2026-12-23
 - Establish root engineering constraints and strict four-layer dependency design.
-- Define the initial requirement creation and activation behavior with tests.
-- Establish the architecture and CI gates before infrastructure integration.
+- Implement the initial requirement creation and idempotent activation domain slice with test-only storage.
+- Establish the architecture and CI gates before infrastructure integration. No production storage or MCP transport yet.
 
 ## Architecture
 
