@@ -15,9 +15,9 @@
 | T11 | 部分 | Git真实新候选epoch2、依赖回退/越权路径负例；同SHA新epoch和多节点完整anchor流程待实测 |
 | T12 | 本地通过 | NEEDS_INPUT原子决策/合法回应后恢复原阶段、暂停与取消对账 |
 | T13 | 部分 | MANUAL_ACCEPT精确候选、撤授权、目标变化、无Git副作用；真实可信merge/release未接 |
-| T14 | 部分 | 受信本地OS launcher/私有SQLite/角色边界；真实HTTP远程身份待实现 |
+| T14 | 部分 | 受信本地OS launcher/私有SQLite/角色边界；实际回环HTTP RSA签名、issuer/sub独立认证；真实外部IdP/TLS部署待验 |
 | T15 | 本地通过 | 真实SQLite WAL/FK/busy、reopen/rollback、实际唯一约束及完整schema指纹 |
-| T16 | 部分 | native stdio真实41工具+82 schema、HMAC游标；HTTP多客户端/限额待实现 |
+| T16 | 部分 | native stdio真实41工具+82 schema、HMAC游标；实际HTTP多客户端隔离、限额及Origin/Host/body否决；真实远程部署待验 |
 | T17 | 未通过生产 | 真实外部执行、真实CI提供方与实际交付未集成；fixture不可替代 |
 | T18 | 部分 | 本地事务rollback/实际进程崩溃及真实DB重开；外部durable intent恢复待实测 |
 

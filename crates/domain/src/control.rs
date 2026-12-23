@@ -25,6 +25,7 @@ pub struct ControlDomain {
     git: Option<Arc<dyn TrustedGit>>,
     evidence_manager: Option<Arc<dyn TrustedEvidence>>,
     scan_positions: Arc<Mutex<BTreeMap<String, ClaimPosition>>>,
+    reaper_position: Arc<Mutex<Option<PagePosition>>>,
 }
 impl ControlDomain {
     /// Construct the domain independently of the concrete database implementation.
@@ -34,6 +35,7 @@ impl ControlDomain {
             git: None,
             evidence_manager: None,
             scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
+            reaper_position: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -302,40 +304,102 @@ impl ControlDomain {
 
     /// Trusted internal schedule: bounded lease expiry sweep. No external resource is released.
     /// Competing processes serialize and re-read expired rows under the write transaction.
-    pub async fn reap_expired(&self) -> ControlResult<usize> {
+    pub async fn reap_expired(&self) -> ControlResult<(usize, usize)> {
         let now = Utc::now().timestamp_millis();
+        let after = self
+            .reaper_position
+            .lock()
+            .map_err(|_| internal())?
+            .clone()
+            .unwrap_or(PagePosition {
+                time: i64::MIN,
+                id: String::new(),
+            });
         let mut read = self.store.begin_read().await?;
-        let pending = read.expired_executions(now, 1).await?;
+        let pending = read.expired_executions(now, &after, 128).await?;
         read.commit().await?;
-        if pending.is_empty() {
-            return Ok(0);
+        *self.reaper_position.lock().map_err(|_| internal())? = if pending.len() == 128 {
+            pending.last().map(|r| PagePosition {
+                time: r.lease_expires_at_ms,
+                id: r.id.clone(),
+            })
+        } else {
+            None
+        };
+        let mut expired = 0;
+        let mut deferred = 0;
+        for observed in pending {
+            // Per-row transaction isolates malformed facts; later rows and pages keep being checked.
+            // Any inconsistency rolls back and retains its resources, never grants a replacement.
+            let result: ControlResult<bool> = async {
+                let actor = AuthContext {
+                    principal_id: LEASE_REAPER_PRINCIPAL.into(),
+                    global_admin: false,
+                    request_id: new_id(),
+                };
+                let mut tx = self.store.begin_write().await?;
+                if !tx
+                    .principal(LEASE_REAPER_PRINCIPAL)
+                    .await?
+                    .is_some_and(|p| p.enabled && p.kind == "SYSTEM")
+                {
+                    return Err(internal());
+                }
+                let context = WriteContext::new(
+                    &actor,
+                    None,
+                    "internal_lease_reaper",
+                    "internal-reaper",
+                    &json!({}),
+                )?;
+                let Some(ex) = tx.execution_row(&observed.project_id, &observed.id).await? else {
+                    return Err(internal());
+                };
+                if matches!(ex.state.as_str(), "LEASED" | "RUNNING")
+                    && ex.lease_expires_at_ms <= context.now
+                {
+                    expire_live_execution(&mut *tx, &context, &ex).await?;
+                    tx.commit().await?;
+                    Ok(true)
+                } else {
+                    tx.commit().await?;
+                    Ok(false)
+                }
+            }
+            .await;
+            match result {
+                Ok(true) => expired += 1,
+                Ok(false) => {}
+                Err(_) => deferred += 1,
+            }
         }
+        Ok((expired, deferred))
+    }
+    /// Resolve only a preprovisioned authenticated issuer/subject; no token or caller-supplied UUID is stored.
+    pub async fn authenticate_remote_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        admin_scope: bool,
+    ) -> ControlResult<AuthContext> {
+        let mut tx = self.store.begin_read().await?;
+        let p = tx
+            .principal_by_subject(issuer, subject)
+            .await?
+            .filter(|p| p.enabled && matches!(p.kind.as_str(), "HUMAN" | "EXECUTOR"))
+            .ok_or_else(|| {
+                error(
+                    ErrorCode::AuthenticationRequired,
+                    "Unknown or disabled OAuth subject.",
+                )
+            })?;
         let actor = AuthContext {
-            principal_id: LEASE_REAPER_PRINCIPAL.into(),
-            global_admin: false,
+            principal_id: p.id,
+            global_admin: admin_scope && p.kind == "HUMAN",
             request_id: new_id(),
         };
-        let mut tx = self.store.begin_write().await?;
-        if !tx
-            .principal(LEASE_REAPER_PRINCIPAL)
-            .await?
-            .is_some_and(|p| p.enabled && p.kind == "SYSTEM")
-        {
-            return Err(internal());
-        }
-        let context = WriteContext::new(
-            &actor,
-            None,
-            "internal_lease_reaper",
-            "internal-reaper",
-            &json!({}),
-        )?;
-        let rows = tx.expired_executions(context.now, 128).await?;
-        for ex in &rows {
-            expire_live_execution(&mut *tx, &context, ex).await?;
-        }
         tx.commit().await?;
-        Ok(rows.len())
+        Ok(actor)
     }
     /// Verify a locally supplied, already-provisioned principal before accepting protocol traffic.
     pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {

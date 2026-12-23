@@ -37,18 +37,30 @@ def main():
         git_config=(url,str(repo))
         p=policy()
         p["lease"]["default_seconds"]=60
+        p["resource_policy"]["exclusive_keys"]=["project:fixture-workspace"]
+        projects=[]
         with Client(binary,db,ADMIN,admin=True) as admin:
-            project=admin.tool("co_partner_project_register",{"idempotency_key":key(1),"slug":"concurrent","name":"concurrent fixture","repository_url":url,"target_ref":"refs/heads/main","owner_principal_id":OWNER,"policy":p})["result"]["project"]["id"]
-            assert admin.tool("co_partner_executor_register",{"idempotency_key":key(2),"principal_id":EXECUTOR,"engine":"test-engine","capabilities":["develop"],"enabled":True,"reason":"maintenance"})["ok"]
+            for i in range(3):
+                projects.append(admin.tool("co_partner_project_register",{"idempotency_key":key(1+i),"slug":f"concurrent-{i}","name":"concurrent fixture","repository_url":url,"target_ref":"refs/heads/main","owner_principal_id":OWNER,"policy":p})["result"]["project"]["id"])
+            assert admin.tool("co_partner_executor_register",{"idempotency_key":key(3),"principal_id":EXECUTOR,"engine":"test-engine","capabilities":["develop"],"enabled":True,"reason":"maintenance"})["ok"]
+        project=projects[0]
         with Client(binary,db,OWNER,git_config=git_config) as owner:
-            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(3),"expected_revision":"1","roles":["DEVELOPER"],"enabled":True,"reason":"maintenance"})["ok"]
             items=[]
-            for i in range(2):
-                draft=owner.tool("co_partner_requirement_create",{"project_id":project,"idempotency_key":key(4+i*2),"title":f"fixture {i}","body_markdown":"# fixture","acceptance_criteria":[{"id":"c1","text":"finish"}]})
+            for i,pid in enumerate(projects):
+                assert owner.tool("co_partner_project_member_set",{"project_id":pid,"principal_id":EXECUTOR,"idempotency_key":key(4+i*3),"expected_revision":"1","roles":["DEVELOPER"],"enabled":True,"reason":"maintenance"})["ok"]
+                draft=owner.tool("co_partner_requirement_create",{"project_id":pid,"idempotency_key":key(5+i*3),"title":f"fixture {i}","body_markdown":"# fixture","acceptance_criteria":[{"id":"c1","text":"finish"}]})
                 assert draft["ok"],draft
-                run=owner.tool("co_partner_requirement_activate",{"project_id":project,"idempotency_key":key(5+i*2),"requirement_id":draft["result"]["requirement"]["id"],"expected_revision":"1","version":"1","base_sha":base})
+                run=owner.tool("co_partner_requirement_activate",{"project_id":pid,"idempotency_key":key(6+i*3),"requirement_id":draft["result"]["requirement"]["id"],"expected_revision":"1","version":"1","base_sha":base})
                 assert run["ok"],run
                 items.append(run["result"]["work_items"][0]["id"])
+        # Fault-injection fixture: independently claimed third project/item with an
+        # inconsistent persisted work state. It expires first by real clock, and
+        # must not prevent later valid rows expiring; no timestamp is changed.
+        with Client(binary,db,EXECUTOR,git_config=git_config) as worker:
+            bad=worker.tool("co_partner_work_item_claim",{"project_id":projects[2],"idempotency_key":key(199),"work_item_id":items[2],"phase":"DEVELOP","lease_seconds":60})["result"]["assignment"]
+        import sqlite3
+        with sqlite3.connect(db) as fixture:
+            fixture.execute("UPDATE work_items SET state='QUEUED' WHERE id=?",(items[2],))
         ready=threading.Barrier(32,timeout=60)
         def contender(i):
             c=Client(binary,db,EXECUTOR,git_config=git_config)
@@ -75,9 +87,13 @@ def main():
         assert len(winners)==1,len(winners)
         first=winners[0]
         with Client(binary,db,EXECUTOR,git_config=git_config) as worker:
-            second=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(200),"work_item_id":items[1],"phase":"DEVELOP","lease_seconds":60})["result"]["assignment"]
+            second=worker.tool("co_partner_work_item_claim",{"project_id":projects[1],"idempotency_key":key(200),"work_item_id":items[1],"phase":"DEVELOP","lease_seconds":60})["result"]["assignment"]
             assert second["workspace_spec"]["work_ref"]!=first["workspace_spec"]["work_ref"]
             assert second["execution"]["id"]!=first["execution"]["id"]
+        assert first["effective_resource_keys"] and second["effective_resource_keys"] and first["effective_resource_keys"]!=second["effective_resource_keys"]
+        import sqlite3
+        with sqlite3.connect(db) as fixture:
+            assert fixture.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==3
         # Use two actual independent Git worktrees as an executor would. Neither writes the other.
         one=Path(temp)/"worktree-a"
         two=Path(temp)/"worktree-b"
@@ -94,26 +110,38 @@ def main():
         time.sleep(wait+.1)
         with Client(binary,db,OWNER) as watcher:
             for attempt in range(8):
-                snapshots=[watcher.tool("co_partner_execution_get",{"project_id":project,"execution_id":a["execution"]["id"]}) for a in (first,second)]
+                snapshots=[watcher.tool("co_partner_execution_get",{"project_id":a["project"]["id"],"execution_id":a["execution"]["id"]}) for a in (first,second)]
                 if all(s["ok"] and s["result"]["execution"]["state"]=="EXPIRED" and s["result"]["reconciliation_state"]=="PENDING" for s in snapshots):
                     break
                 time.sleep(.5)
             else:
                 raise AssertionError(snapshots)
             for a in (first,second):
-                work=watcher.tool("co_partner_work_item_get",{"project_id":project,"work_item_id":a["work_item"]["id"]})
+                work=watcher.tool("co_partner_work_item_get",{"project_id":a["project"]["id"],"work_item_id":a["work_item"]["id"]})
                 assert work["result"]["work_item"]["state"]=="BLOCKED"
                 assert work["result"]["work_item"]["blocked_reason"]=="RECONCILIATION_REQUIRED"
-                events=watcher.tool("co_partner_audit_list",{"project_id":project,"aggregate_type":"EXECUTION","aggregate_id":a["execution"]["id"]})
+                events=watcher.tool("co_partner_audit_list",{"project_id":a["project"]["id"],"aggregate_type":"EXECUTION","aggregate_id":a["execution"]["id"]})
                 expired=[e for e in events["result"]["items"] if e["event_type"]=="LEASE_EXPIRED"]
                 assert len(expired)==1 and expired[0]["actor_id"]=="00000000-0000-4000-8000-0000000000ff",expired
+            anomaly=watcher.tool("co_partner_execution_get",{"project_id":projects[2],"execution_id":bad["execution"]["id"]})
+            assert anomaly["result"]["execution"]["state"]=="LEASED",anomaly
+            with sqlite3.connect(db) as fixture:
+                assert fixture.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==3
+                fixture.execute("UPDATE work_items SET state='RUNNING' WHERE id=?",(items[2],))
+            for _ in range(8):
+                repaired=watcher.tool("co_partner_execution_get",{"project_id":projects[2],"execution_id":bad["execution"]["id"]})
+                if repaired["result"]["execution"]["state"]=="EXPIRED":break
+                time.sleep(.5)
+            else: raise AssertionError(repaired)
             with Client(binary,db,EXECUTOR,git_config=git_config) as worker:
                 for a in (first,second):
-                    old={"project_id":project,"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"]}
+                    old={"project_id":a["project"]["id"],"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"]}
                     assert not worker.tool("co_partner_execution_heartbeat",{**old,"idempotency_key":key(301+items.index(a["work_item"]["id"])),"heartbeat_seq":"1"})["ok"]
                     assert not worker.tool("co_partner_execution_report",{**old,"idempotency_key":key(311+items.index(a["work_item"]["id"])),"outcome":"FAILED","summary":"late report","failure_code":"TRANSIENT"})["ok"]
                     assert not worker.tool("co_partner_evidence_add",{**old,"idempotency_key":key(321+items.index(a["work_item"]["id"])),"kind":"LOG","source":"local-log","conclusion":"INFO"})["ok"]
-        print("32 simultaneous independent MCP processes: 1 real lease, 31 no-work; two actual isolated Git worktrees and work_refs distinct; one worker forcibly killed; real 60s expiry after all servers exit; restart scheduler expired both exactly once, held PENDING and rejected old heartbeat/report/evidence")
+        with sqlite3.connect(db) as fixture:
+            assert fixture.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==3
+        print("32 simultaneous independent MCP processes: 1 real lease, 31 no-work; two actual isolated Git worktrees and work_refs distinct; one worker forcibly killed; real 60s expiry after all servers exit; restart scheduler expired both exactly once, held actual project-private resource reservations PENDING; malformed earlier row isolated until corrected; rejected old heartbeat/report/evidence")
 
 
 if __name__=="__main__":

@@ -1,5 +1,5 @@
 //! Explicit trusted-operating-system local process profile. No remote authentication claims.
-use crate::mcp::{serve_stdio, LocalIdentity};
+use crate::mcp::{serve_http, serve_stdio, HttpConfig, LocalIdentity};
 use co_partner_contracts::v1::{LocalExecutor, LocalHuman};
 use co_partner_service::ControlService;
 use std::{env, path::PathBuf};
@@ -8,6 +8,7 @@ enum Action {
     Provision(LocalHuman),
     ProvisionExecutor(LocalExecutor),
     Serve(LocalIdentity),
+    ServeHttp(Box<HttpConfig>),
 }
 /// Local entry invocation; composition root only reads the database path to wire dependencies.
 pub struct LocalInvocation {
@@ -34,7 +35,10 @@ pub fn parse_local_invocation() -> Result<LocalInvocation, String> {
             let global_admin=match env::var("CO_PARTNER_LOCAL_ADMIN").as_deref(){Ok("1")=>true,Ok("0")|Err(_)=>false,_=>return Err("Invalid local admin setting.".into())};
             LocalInvocation{database_path:db.into(),trusted_git:None,trusted_evidence_root:None,action:Action::Serve(LocalIdentity{principal_id,global_admin})}
         }
-        _=>return Err("Usage: co-partner provision-human/provision-executor <db-file> <uuid> <issuer> <subject> <display> | serve-stdio <db-file>".into()),
+        [command,db] if command=="serve-http"=>{
+            LocalInvocation{database_path:db.into(),trusted_git:None,trusted_evidence_root:None,action:Action::ServeHttp(Box::new(HttpConfig::from_env()?))}
+        }
+        _=>return Err("Usage: co-partner provision-human/provision-executor <db-file> <uuid> <issuer> <subject> <display> | serve-stdio/serve-http <db-file>".into()),
     };
     if !invocation.database_path.is_absolute() {
         return Err("Use an explicit absolute local SQLite database path.".into());
@@ -72,5 +76,6 @@ pub async fn run_local(invocation: LocalInvocation, service: ControlService) -> 
             .await
             .map_err(|_| "Trusted executor provisioning was rejected.".into()),
         Action::Serve(identity) => serve_stdio(service, identity).await,
+        Action::ServeHttp(config) => serve_http(service, *config).await,
     }
 }
