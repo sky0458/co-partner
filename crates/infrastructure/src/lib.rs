@@ -37,5 +37,5 @@ pub use evidence_manager::{
 mod github_manager;
 pub use github_manager::{
     ExternalDeliveryProof, GitHubDeliveryManager, GitHubEvidenceManager, GitHubWorkflowBinding,
-    TrustedDelivery,
+    ReleaseExpectation, TrustedDelivery,
 };

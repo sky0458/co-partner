@@ -1410,6 +1410,8 @@ CREATE TABLE external_operations (
   `CREATE INDEX ix_external_reconcile ON external_operations(project_id,state,updated_at_ms,id) WHERE state IN ('INTENDED','SENT','UNKNOWN')`
 - `sqlite_autoindex_external_operations_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_external_operations_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_external_delivery_provider_ref`：全局唯一外部交付事实引用，禁止同一提供方实际操作跨交付意图重复认领。
+  `CREATE UNIQUE INDEX uq_external_delivery_provider_ref ON external_operations(provider_ref) WHERE delivery_id IS NOT NULL AND provider_ref IS NOT NULL`
 
 ## `idempotency_receipts`
 

@@ -902,7 +902,8 @@ mod tests {
             .is_err());
         let tag = json!({"ref":"refs/tags/v1","object":{"type":"commit","sha":candidate}});
         let digest = "f".repeat(64);
-        let release = json!({"id":123,"draft":false,"published_at":"2026-12-24T00:00:30Z","tag_name":"v1","assets":[{"state":"uploaded","digest":format!("sha256:{digest}")}]});
+        let release = json!({"id":123,"draft":false,"prerelease":false,"published_at":"2026-12-24T00:00:30Z","tag_name":"v1"});
+        let assets = json!([{"id":1,"name":"app.bin","size":10,"state":"uploaded","digest":format!("sha256:{digest}")}]);
         let api = Arc::new(Fixture {
             responses: Mutex::new(VecDeque::from([
                 identity.clone(),
@@ -912,8 +913,11 @@ mod tests {
                 ancestry,
                 target.clone(),
                 identity,
-                release,
+                release.clone(),
+                assets.clone(),
                 tag.clone(),
+                release,
+                assets,
                 target,
                 tag,
             ])),
@@ -926,12 +930,42 @@ mod tests {
                 "refs/heads/main",
                 &base,
                 &candidate,
-                "123",
+                &ReleaseExpectation {
+                    release_id: "123".into(),
+                    authorized_at_ms: fresh().created_at_ms,
+                    artifact_sha256: vec![digest.clone()],
+                },
             )
             .await
             .unwrap();
         assert_eq!(proof.artifact_digests, vec![digest]);
         assert_eq!(proof.provider_ref, "github-release:123");
+    }
+    #[test]
+    fn release_snapshot_requires_fresh_exact_approved_assets() {
+        let want = ReleaseExpectation {
+            release_id: "123".into(),
+            authorized_at_ms: fresh().created_at_ms,
+            artifact_sha256: vec!["f".repeat(64)],
+        };
+        let release = json!({"id":123,"draft":false,"prerelease":false,"published_at":"2026-12-24T00:00:30Z","tag_name":"v1"});
+        let asset = json!({"id":1,"name":"app.bin","size":10,"state":"uploaded","digest":format!("sha256:{}","f".repeat(64))});
+        assert!(release_snapshot(&release, &json!([asset.clone()]), &want).is_ok());
+        let mut old = release.clone();
+        old["published_at"] = json!("2026-12-23T23:59:59Z");
+        assert!(release_snapshot(&old, &json!([asset.clone()]), &want).is_err());
+        let mut wrong = asset.clone();
+        wrong["digest"] = json!(format!("sha256:{}", "e".repeat(64)));
+        wrong["id"] = json!(2);
+        assert!(release_snapshot(&release, &json!([wrong.clone()]), &want).is_err());
+        assert!(release_snapshot(&release, &json!([asset.clone(), wrong]), &want).is_err());
+        assert!(release_snapshot(&release, &json!([]), &want).is_err());
+        let mut changed = asset.clone();
+        changed["name"] = json!("different.bin");
+        assert_ne!(
+            release_snapshot(&release, &json!([asset]), &want).unwrap(),
+            release_snapshot(&release, &json!([changed]), &want).unwrap()
+        );
     }
     #[tokio::test]
     async fn reject_mutated_workflow_and_recreated_repository() {
@@ -989,6 +1023,12 @@ pub struct ExternalDeliveryProof {
     pub provider_ref: String,
     pub artifact_digests: Vec<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseExpectation {
+    pub release_id: String,
+    pub authorized_at_ms: i64,
+    pub artifact_sha256: Vec<String>,
+}
 #[async_trait]
 pub trait TrustedDelivery: Send + Sync {
     async fn verify_target(
@@ -1011,7 +1051,7 @@ pub trait TrustedDelivery: Send + Sync {
         target_ref: &str,
         expected: &str,
         candidate: &str,
-        release_id: &str,
+        release_expected: &ReleaseExpectation,
     ) -> ControlResult<ExternalDeliveryProof>;
 }
 
@@ -1171,7 +1211,7 @@ impl GitHubDeliveryManager {
             target_ref: target.into(),
             expected_target_sha: expected.into(),
             candidate_sha: candidate.into(),
-            provider_ref: format!("github-merge:{observed}"),
+            provider_ref: format!("github-merge:{}:{observed}", self.repositories[url]),
             observed_sha: observed,
             artifact_digests: vec![],
         })
@@ -1240,66 +1280,136 @@ impl TrustedDelivery for GitHubDeliveryManager {
         target: &str,
         expected: &str,
         candidate: &str,
-        release_id: &str,
+        release_expected: &ReleaseExpectation,
     ) -> ControlResult<ExternalDeliveryProof> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
+            let release_id = release_expected.release_id.as_str();
             let n = release_id.parse::<i64>().map_err(|_| unavailable())?;
             if n <= 0 || n.to_string() != release_id {
                 return Err(unavailable());
             }
             let mut proof = self.merge(url, target, expected, candidate).await?;
             let repo = self.identity(url).await?;
-            let release = self
-                .api
-                .get(
-                    &["repos", &repo.owner, &repo.name, "releases", release_id],
-                    &[],
-                )
-                .await?;
-            if release["id"].as_i64() != Some(n)
-                || release["draft"].as_bool() != Some(false)
-                || release["published_at"].as_str().is_none()
-            {
-                return Err(unavailable());
-            }
-            let tag = release["tag_name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(unavailable)?;
+            let read_release = || async {
+                self.api
+                    .get(
+                        &["repos", &repo.owner, &repo.name, "releases", release_id],
+                        &[],
+                    )
+                    .await
+            };
+            let read_assets = || async {
+                self.api
+                    .get(
+                        &[
+                            "repos",
+                            &repo.owner,
+                            &repo.name,
+                            "releases",
+                            release_id,
+                            "assets",
+                        ],
+                        &[("per_page", "100".into())],
+                    )
+                    .await
+            };
+            let release = read_release().await?;
+            let assets = read_assets().await?;
+            let snapshot = release_snapshot(&release, &assets, release_expected)?;
+            let tag = snapshot.0.as_str();
             if self.reference(&repo, &format!("refs/tags/{tag}")).await? != candidate {
                 return Err(unavailable());
             }
-            let assets = release["assets"].as_array().ok_or_else(unavailable)?;
-            if assets.is_empty() || assets.len() > 100 {
-                return Err(unavailable());
-            }
-            let mut digests = BTreeSet::new();
-            for asset in assets {
-                let d = asset["digest"]
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("sha256:"))
-                    .ok_or_else(unavailable)?;
-                if asset["state"].as_str() != Some("uploaded")
-                    || d.len() != 64
-                    || !d
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    || !digests.insert(d.to_string())
-                {
-                    return Err(unavailable());
-                }
-            }
-            if self.reference(&repo, target).await? != proof.observed_sha
+            let second = release_snapshot(
+                &read_release().await?,
+                &read_assets().await?,
+                release_expected,
+            )?;
+            if snapshot != second
+                || self.reference(&repo, target).await? != proof.observed_sha
                 || self.reference(&repo, &format!("refs/tags/{tag}")).await? != candidate
             {
                 return Err(unavailable());
             }
             proof.provider_ref = format!("github-release:{n}");
-            proof.artifact_digests = digests.into_iter().collect();
+            proof.artifact_digests = snapshot.2;
             Ok(proof)
         })
         .await
         .map_err(|_| temporary())?
     }
+}
+
+type ReleaseSnapshot = (String, i64, Vec<String>, Vec<(i64, String, String, u64)>);
+fn release_snapshot(
+    release: &Value,
+    assets: &Value,
+    expected: &ReleaseExpectation,
+) -> ControlResult<ReleaseSnapshot> {
+    let id = expected
+        .release_id
+        .parse::<i64>()
+        .map_err(|_| unavailable())?;
+    let published = release["published_at"].as_str().ok_or_else(unavailable)?;
+    let published = chrono::DateTime::parse_from_rfc3339(published)
+        .map_err(|_| unavailable())?
+        .timestamp_millis();
+    let tag = release["tag_name"]
+        .as_str()
+        .filter(|p| !p.is_empty() && p.len() <= 1024)
+        .ok_or_else(unavailable)?;
+    if release["id"].as_i64() != Some(id)
+        || release["draft"].as_bool() != Some(false)
+        || release["prerelease"].as_bool() != Some(false)
+        || published <= expected.authorized_at_ms
+        || expected.authorized_at_ms <= 0
+    {
+        return Err(unavailable());
+    }
+    let assets = assets.as_array().ok_or_else(unavailable)?;
+    if assets.is_empty() || assets.len() >= 100 {
+        return Err(unavailable());
+    }
+    let mut digests = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut rows = Vec::new();
+    for a in assets {
+        let d = a["digest"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .ok_or_else(unavailable)?;
+        let id = a["id"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(unavailable)?;
+        let name = a["name"]
+            .as_str()
+            .filter(|n| !n.is_empty() && n.len() <= 1024)
+            .ok_or_else(unavailable)?;
+        let size = a["size"]
+            .as_u64()
+            .filter(|s| *s > 0)
+            .ok_or_else(unavailable)?;
+        if a["state"].as_str() != Some("uploaded")
+            || d.len() != 64
+            || !d
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !digests.insert(d.to_string())
+            || !ids.insert(id)
+        {
+            return Err(unavailable());
+        }
+        rows.push((id, name.to_owned(), d.to_owned(), size));
+    }
+    let actual: Vec<_> = digests.into_iter().collect();
+    let wanted: BTreeSet<_> = expected.artifact_sha256.iter().cloned().collect();
+    if expected.artifact_sha256.len() != wanted.len()
+        || actual != wanted.into_iter().collect::<Vec<_>>()
+    {
+        return Err(unavailable());
+    }
+    rows.sort();
+    Ok((tag.to_owned(), published, actual, rows))
 }

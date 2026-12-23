@@ -852,3 +852,7 @@ CREATE INDEX ix_finding_page ON findings(project_id,created_at_ms,id);
 CREATE INDEX ix_decision_page ON decisions(project_id,created_at_ms,id);
 -- 字典：交付按项目、运行、创建时间与标识分页
 CREATE INDEX ix_delivery_page ON deliveries(project_id,run_id,created_at_ms,id);
+
+-- 外部提供方事实全局唯一绑定交付意图；历史事实不允许被另一个项目或授权重复认领。
+-- 字典：全局唯一外部交付事实引用，禁止同一提供方实际操作跨交付意图重复认领
+CREATE UNIQUE INDEX uq_external_delivery_provider_ref ON external_operations(provider_ref) WHERE delivery_id IS NOT NULL AND provider_ref IS NOT NULL;

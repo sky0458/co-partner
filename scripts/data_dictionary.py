@@ -247,6 +247,7 @@ INDEX = {
     "ix_decision_run":"按运行和决策状态分页",
     "uq_open_delivery":"同一运行最多一个未穷尽交付意图",
     "uq_accepted_delivery":"同一运行最多一次确认验收交付",
+    "uq_external_delivery_provider_ref":"全局唯一外部交付事实引用，禁止同一提供方实际操作跨交付意图重复认领",
     "ix_external_reconcile":"扫描待发送/已发送/结果未知的远端操作",
     "ix_receipt_purge":"枚举可到期幂等回执",
     "ix_audit_project_seq":"按项目全局序号增量审计",

@@ -23,6 +23,7 @@ TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_re
 
 class Client:
     validators = {}
+    enable_local_merge = False
     def __init__(self, binary, db, identity, admin=False, git_config=None, evidence_root=None):
         env = os.environ.copy()
         env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
@@ -31,6 +32,8 @@ class Client:
         else:
             env.pop("CO_PARTNER_TRUSTED_GIT_URL",None)
             env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
+        if self.enable_local_merge and git_config: env["CO_PARTNER_LOCAL_VERIFIED_MERGE"]="1"
+        else: env.pop("CO_PARTNER_LOCAL_VERIFIED_MERGE",None)
         if evidence_root: env["CO_PARTNER_TRUSTED_EVIDENCE_ROOT"]=str(evidence_root)
         else: env.pop("CO_PARTNER_TRUSTED_EVIDENCE_ROOT",None)
         self.process = subprocess.Popen([binary, "serve-stdio", db], env=env,
@@ -91,13 +94,13 @@ def key(n): return "wire-test-"+str(n).zfill(20)
 def policy():
     return {
         "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
-        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":8,
+        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":12 if Client.enable_local_merge else 8,
         "max_failed_attempts_per_item":10,
         "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
         "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
         "validation":{"required":[{"check_key":"test","kind":"TEST","allowed_sources":["trusted-validator","trusted-secondary"]}]},
         "review":{"min_distinct_approvals":2,"blocking_severities":["BLOCKER","HIGH"],"independent":True},
-        "delivery":{"allowed_modes":["MANUAL_ACCEPT"],"require_owner_authorization":True},
+        "delivery":{"allowed_modes":["MANUAL_ACCEPT","VERIFIED_MERGE"] if Client.enable_local_merge else ["MANUAL_ACCEPT"],"require_owner_authorization":True},
         "resource_policy":{"require_isolated_worktree":True,"exclusive_keys":[]}
     }
 
@@ -106,7 +109,10 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--write-snapshot",action="store_true")
     parser.add_argument("--validate-schema",action="store_true")
+    parser.add_argument("--verified-local-merge",action="store_true")
+    parser.add_argument("--external-gate-failure",action="store_true")
     args=parser.parse_args()
+    Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure
     binary=str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
         db=str(Path(temp)/"mcp-test.db")
@@ -566,10 +572,63 @@ def main():
             old_confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(96)}
             assert not owner.tool("co_partner_delivery_confirm",old_confirm)["ok"] # cites revoked evidence
             confirm={**old_confirm,"evidence_ids":[primary["result"]["id"],secondary_ok["result"]["id"]]}
-            accepted=owner.tool("co_partner_delivery_confirm",confirm)
-            assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
-            assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
-            assert git("rev-parse","refs/heads/main")==target_before
+            if Client.enable_local_merge:
+                closed=owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(900),"outcome":"FAILED","observed_sha":None,"evidence_ids":[]})
+                assert closed["ok"],closed
+                external=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(901),"mode":"VERIFIED_MERGE"})
+                assert external["ok"] and external["result"]["state"]=="AUTHORIZED",external
+                assert git("rev-parse","refs/heads/main")==base
+                confirm={**confirm,"delivery_id":external["result"]["id"],"idempotency_key":key(902)}
+                assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"] # no external effect yet
+                # Independently apply exact target ref change in this temporary test repository.
+                git("update-ref","refs/heads/main",fixed_candidate,base)
+                if args.external_gate_failure:
+                    import sqlite3
+                    # Faithful newer authoritative provider record: independent CI failure.
+                    latest=json.loads((trusted_records/"latest-pass.json").read_text())
+                    latest["provider_revision"]+=100
+                    latest["conclusion"]="FAIL"
+                    path=trusted_records/"external-failure.json"
+                    path.write_text(json.dumps(latest));path.chmod(0o600)
+                    result=owner.tool("co_partner_delivery_confirm",confirm)
+                    assert result["ok"] and result["result"]["delivery"]["state"]=="UNKNOWN" and result["result"]["run"]["state"]!="DONE",result
+                    assert result["result"]["delivery"]["observed_sha"]==fixed_candidate,result
+                    with sqlite3.connect(db) as conn:
+                        assert conn.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()[0]=="SUCCEEDED"
+                    print("Real isolated Git merge was observed and persisted despite newer CI FAIL; run not DONE.")
+                    # New explicit review must precede reauthorization of the same recorded fact.
+                    denied=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(903),"mode":"VERIFIED_MERGE"})
+                    assert not denied["ok"],denied
+                    latest["provider_revision"]+=1;latest["conclusion"]="PASS"
+                    path=trusted_records/"external-recovery.json";path.write_text(json.dumps(latest));path.chmod(0o600)
+                    with Client(binary,db,STRANGER,evidence_root=trusted_records) as backup:
+                        recovered=backup.tool("co_partner_evidence_attest",{**primary_attest,"idempotency_key":key(904),"source_check_ref":"external-recovery"})
+                        assert recovered["ok"],recovered
+                    for n,ident in enumerate((VALIDATOR,REVIEWER2)):
+                        with Client(binary,db,ident,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer:
+                            refreshed=reviewer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(905+n*2),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+                            assert refreshed["ok"] and refreshed["result"]["claimed"],refreshed
+                            ex=refreshed["result"]["assignment"]["execution"]
+                            proof={**second_approve,"idempotency_key":key(906+n*2),"execution_id":ex["id"],"fence":ex["fence"],"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[recovered["result"]["id"]]}]}
+                            settled=reviewer.tool("co_partner_review_submit",proof)
+                            assert settled["ok"],settled
+                    reauth=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(909),"mode":"VERIFIED_MERGE"})
+                    assert reauth["ok"] and reauth["result"]["id"]==confirm["delivery_id"] and reauth["result"]["state"]=="AUTHORIZED",reauth
+                    final=owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(910),"expected_revision":reauth["result"]["revision"],"evidence_ids":[recovered["result"]["id"],secondary_ok["result"]["id"]]})
+                    assert final["ok"] and final["result"]["run"]["state"]=="DONE",final
+                    assert git("rev-parse","refs/heads/main")==fixed_candidate
+                    print("Fresh CI + renewed two independent reviews + explicit OWNER reauthorization accepted the same observed effect, without second external action.")
+                    return
+                accepted=owner.tool("co_partner_delivery_confirm",confirm)
+                assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
+                assert accepted["result"]["delivery"]["observed_sha"]==fixed_candidate
+                assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
+                assert git("rev-parse","refs/heads/main")==fixed_candidate
+            else:
+                accepted=owner.tool("co_partner_delivery_confirm",confirm)
+                assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
+                assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
+                assert git("rev-parse","refs/heads/main")==target_before
         with Client(binary,db,OWNER) as owner:
             filters={"project_id":project,"run_id":run_id,"limit":1}
             first=owner.tool("co_partner_delivery_get",filters)

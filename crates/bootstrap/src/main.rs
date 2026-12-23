@@ -20,10 +20,14 @@ async fn start() -> Result<(), String> {
         .map_err(|_| "SQLite startup/migration/health failed.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
     if let Some((url, checkout)) = invocation.trusted_git.as_ref() {
-        domain = domain.with_trusted_git(Arc::new(
+        let git = Arc::new(
             LocalGitManager::new(url.clone(), checkout.clone())
                 .map_err(|_| "Trusted Git setup rejected.")?,
-        ));
+        );
+        domain = domain.with_trusted_git(git.clone());
+        if invocation.local_verified_merge {
+            domain = domain.with_trusted_delivery(git);
+        }
     }
     if let Some(root) = invocation.trusted_evidence_root.as_ref() {
         domain = domain.with_trusted_evidence(Arc::new(
@@ -38,6 +42,15 @@ async fn start() -> Result<(), String> {
         domain = domain.with_trusted_evidence(Arc::new(
             co_partner_infrastructure::GitHubEvidenceManager::new(bindings, token.as_deref())
                 .map_err(|_| "Trusted GitHub provider setup rejected.")?,
+        ));
+    }
+    if let Some(path) = invocation.github_delivery_bindings.as_ref() {
+        let bindings = co_partner_infrastructure::GitHubEvidenceManager::load_bindings(path)
+            .map_err(|_| "Trusted GitHub delivery bindings rejected.")?;
+        let token = std::env::var("CO_PARTNER_GITHUB_READ_TOKEN").ok();
+        domain = domain.with_trusted_delivery(Arc::new(
+            co_partner_infrastructure::GitHubDeliveryManager::new(&bindings, token.as_deref())
+                .map_err(|_| "Trusted GitHub delivery provider setup rejected.")?,
         ));
     }
     let service = ControlService::new(domain);
