@@ -69,6 +69,12 @@ pub struct EvidenceProof {
     pub provider_revision: i64,
     pub source_check_ref: String,
 }
+/// Authoritative immutable candidate metadata from the repository, never from the MCP caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateFreshness {
+    pub created_at_ms: i64,
+    pub work_ref: String,
+}
 #[async_trait]
 pub trait TrustedEvidence: Send + Sync {
     async fn verify(
@@ -76,6 +82,21 @@ pub trait TrustedEvidence: Send + Sync {
         reference: &str,
         expected: &EvidenceExpectation,
     ) -> ControlResult<EvidenceProof>;
+    async fn verify_fresh(
+        &self,
+        reference: &str,
+        expected: &EvidenceExpectation,
+        _fresh: &CandidateFreshness,
+    ) -> ControlResult<EvidenceProof> {
+        self.verify(reference, expected).await
+    }
+    async fn latest_fresh(
+        &self,
+        scopes: &[EvidenceScope],
+        _fresh: &CandidateFreshness,
+    ) -> ControlResult<Vec<EvidenceProof>> {
+        self.latest(scopes).await
+    }
     /// Query current authoritative results by scope, not by any caller-selected record.
     async fn latest(&self, _scopes: &[EvidenceScope]) -> ControlResult<Vec<EvidenceProof>> {
         Err(unverified())

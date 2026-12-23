@@ -1,6 +1,8 @@
 //! Read-only, explicitly configured GitHub Actions authority.
 //! No provider mutation, arbitrary URL, credential discovery or redirects.
-use crate::evidence_manager::{EvidenceExpectation, EvidenceProof, EvidenceScope, TrustedEvidence};
+use crate::evidence_manager::{
+    CandidateFreshness, EvidenceExpectation, EvidenceProof, EvidenceScope, TrustedEvidence,
+};
 use async_trait::async_trait;
 use co_partner_contracts::v1::{ControlError, ControlResult, ErrorCode};
 use serde::Deserialize;
@@ -182,6 +184,8 @@ struct WorkflowRun {
     run_number: i64,
     run_attempt: i64,
     head_sha: String,
+    head_branch: String,
+    created_at: String,
     path: String,
     event: String,
     status: String,
@@ -307,6 +311,26 @@ impl GitHubEvidenceManager {
                 && b.check_key == scope.check_key
         })
     }
+    fn fresh(run: &WorkflowRun, fresh: &CandidateFreshness) -> ControlResult<bool> {
+        let branch = fresh
+            .work_ref
+            .strip_prefix("refs/heads/")
+            .ok_or_else(unavailable)?;
+        if fresh.created_at_ms <= 0
+            || branch.is_empty()
+            || run.head_branch != branch
+            || run
+                .path
+                .split_once('@')
+                .is_some_and(|(_, r)| r != branch && r != fresh.work_ref)
+        {
+            return Err(unavailable());
+        }
+        let created = chrono::DateTime::parse_from_rfc3339(&run.created_at)
+            .map_err(|_| unavailable())?
+            .timestamp_millis();
+        Ok(created > fresh.created_at_ms)
+    }
     fn proof(
         &self,
         b: &GitHubWorkflowBinding,
@@ -395,6 +419,7 @@ impl GitHubEvidenceManager {
         &self,
         scope: &EvidenceScope,
         b: &GitHubWorkflowBinding,
+        fresh: &CandidateFreshness,
     ) -> ControlResult<Option<EvidenceProof>> {
         let repo = RepoName::parse(&b.repository_url)?;
         let workflow = b.workflow_id.to_string();
@@ -419,6 +444,14 @@ impl GitHubEvidenceManager {
                         ],
                         &[
                             ("head_sha", scope.candidate_sha.clone()),
+                            (
+                                "branch",
+                                fresh
+                                    .work_ref
+                                    .strip_prefix("refs/heads/")
+                                    .ok_or_else(unavailable)?
+                                    .into(),
+                            ),
                             ("event", event.clone()),
                             ("per_page", "100".into()),
                             ("page", page.to_string()),
@@ -426,7 +459,7 @@ impl GitHubEvidenceManager {
                     )
                     .await?;
                 let rows: WorkflowRuns = serde_json::from_value(data).map_err(|_| unavailable())?;
-                if rows.total_count > 1000
+                if rows.total_count >= 1000
                     || total.is_some_and(|t| t != rows.total_count)
                     || rows.workflow_runs.len() > 100
                 {
@@ -443,6 +476,9 @@ impl GitHubEvidenceManager {
                 for run in rows.workflow_runs {
                     if &run.event != event || !seen.insert(run.id) {
                         return Err(unavailable());
+                    }
+                    if !Self::fresh(&run, fresh)? {
+                        continue;
                     }
                     let proof = self.proof(b, scope, run)?;
                     if let Some(prev) = newest.as_ref() {
@@ -476,66 +512,85 @@ impl GitHubEvidenceManager {
 impl TrustedEvidence for GitHubEvidenceManager {
     async fn verify(
         &self,
+        _reference: &str,
+        _expected: &EvidenceExpectation,
+    ) -> ControlResult<EvidenceProof> {
+        Err(unavailable())
+    }
+    async fn verify_fresh(
+        &self,
         reference: &str,
         expected: &EvidenceExpectation,
+        fresh: &CandidateFreshness,
     ) -> ControlResult<EvidenceProof> {
-        if expected.sha256.is_some() {
-            return Err(unavailable());
-        }
-        let scope = EvidenceScope::from(expected);
-        let binding = self.binding(&scope).ok_or_else(unavailable)?;
-        let mut parts = reference.split(':');
-        if parts.next() != Some("github-run") {
-            return Err(unavailable());
-        }
-        let (Some(id), Some(attempt)) = (parts.next(), parts.next()) else {
-            return Err(unavailable());
-        };
-        if parts.next().is_some()
-            || id
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(|n| n.to_string())
-                .as_deref()
-                != Some(id)
-            || attempt
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(|n| n.to_string())
-                .as_deref()
-                != Some(attempt)
-        {
-            return Err(unavailable());
-        }
-        let repo = RepoName::parse(&binding.repository_url)?;
-        let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
-        self.verify_workflow(&scope, binding).await?;
-        let data = self
-            .api
-            .get(
-                &[
-                    "repos",
-                    &repo.owner,
-                    &repo.name,
-                    "actions",
-                    "runs",
-                    id,
-                    "attempts",
-                    attempt,
-                ],
-                &[],
-            )
-            .await?;
-        let run: WorkflowRun = serde_json::from_value(data).map_err(|_| unavailable())?;
-        let proof = self.proof(binding, &scope, run)?;
-        if proof.expectation != *expected || proof.source_check_ref != reference {
-            return Err(unavailable());
-        }
-        Ok(proof)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            if expected.sha256.is_some() {
+                return Err(unavailable());
+            }
+            let scope = EvidenceScope::from(expected);
+            let binding = self.binding(&scope).ok_or_else(unavailable)?;
+            let mut parts = reference.split(':');
+            if parts.next() != Some("github-run") {
+                return Err(unavailable());
+            }
+            let (Some(id), Some(attempt)) = (parts.next(), parts.next()) else {
+                return Err(unavailable());
+            };
+            if parts.next().is_some()
+                || id
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| n.to_string())
+                    .as_deref()
+                    != Some(id)
+                || attempt
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| n.to_string())
+                    .as_deref()
+                    != Some(attempt)
+            {
+                return Err(unavailable());
+            }
+            let repo = RepoName::parse(&binding.repository_url)?;
+            let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
+            self.verify_workflow(&scope, binding).await?;
+            let data = self
+                .api
+                .get(
+                    &[
+                        "repos",
+                        &repo.owner,
+                        &repo.name,
+                        "actions",
+                        "runs",
+                        id,
+                        "attempts",
+                        attempt,
+                    ],
+                    &[],
+                )
+                .await?;
+            let run: WorkflowRun = serde_json::from_value(data).map_err(|_| unavailable())?;
+            if !Self::fresh(&run, fresh)? {
+                return Err(unavailable());
+            }
+            let proof = self.proof(binding, &scope, run)?;
+            if proof.expectation != *expected || proof.source_check_ref != reference {
+                return Err(unavailable());
+            }
+            Ok(proof)
+        })
+        .await
+        .map_err(|_| temporary())?
     }
-    async fn latest(&self, scopes: &[EvidenceScope]) -> ControlResult<Vec<EvidenceProof>> {
+    async fn latest_fresh(
+        &self,
+        scopes: &[EvidenceScope],
+        fresh: &CandidateFreshness,
+    ) -> ControlResult<Vec<EvidenceProof>> {
         if scopes.len() > 1000 {
             return Err(unavailable());
         }
@@ -544,8 +599,20 @@ impl TrustedEvidence for GitHubEvidenceManager {
             let mut results = Vec::new();
             for scope in scopes {
                 if let Some(binding) = self.binding(scope) {
-                    if let Some(proof) = self.latest_one(scope, binding).await? {
-                        results.push(proof)
+                    let first = self.latest_one(scope, binding, fresh).await?;
+                    let second = self.latest_one(scope, binding, fresh).await?;
+                    if first != second {
+                        let mut latest = first
+                            .into_iter()
+                            .chain(second)
+                            .max_by_key(|p| p.provider_revision)
+                            .ok_or_else(unavailable)?;
+                        latest.expectation.conclusion = "CONFLICT".into();
+                        latest.expectation.sha256 = None;
+                        latest.source_check_ref = "trusted-source-conflict".into();
+                        results.push(latest);
+                    } else if let Some(proof) = second {
+                        results.push(proof);
                     }
                 }
             }
@@ -567,7 +634,20 @@ mod tests {
     }
     #[async_trait]
     impl GitHubJson for Fixture {
-        async fn get(&self, segments: &[&str], _: &[(&str, String)]) -> ControlResult<Value> {
+        async fn get(&self, segments: &[&str], query: &[(&str, String)]) -> ControlResult<Value> {
+            if segments.ends_with(&["workflows", "42", "runs"]) {
+                assert_eq!(query.len(), 5);
+                assert_eq!(query[0], ("head_sha", "a".repeat(40)));
+                assert_eq!(query[1].0, "branch");
+                assert!(!query[1].1.is_empty());
+                assert_eq!(query[2].0, "event");
+                assert!(matches!(query[2].1.as_str(), "push" | "workflow_dispatch"));
+                assert_eq!(query[3], ("per_page", "100".into()));
+                assert!(query[4]
+                    .1
+                    .parse::<u8>()
+                    .is_ok_and(|v| (1..=10).contains(&v)));
+            }
             self.calls
                 .lock()
                 .unwrap()
@@ -604,7 +684,15 @@ mod tests {
         }
     }
     fn run(id: i64, number: i64, attempt: i64, status: &str, conclusion: Option<&str>) -> Value {
-        json!({"id":id,"workflow_id":42,"run_number":number,"run_attempt":attempt,"head_sha":"a".repeat(40),"path":".github/workflows/ci.yml@main","event":"push","status":status,"conclusion":conclusion,"repository":{"id":100,"full_name":"example/repo"},"head_repository":{"id":100,"full_name":"example/repo"}})
+        json!({"id":id,"workflow_id":42,"run_number":number,"run_attempt":attempt,"head_sha":"a".repeat(40),"head_branch":"work-test","created_at":"2026-12-24T00:00:10Z","path":".github/workflows/ci.yml@work-test","event":"push","status":status,"conclusion":conclusion,"repository":{"id":100,"full_name":"example/repo"},"head_repository":{"id":100,"full_name":"example/repo"}})
+    }
+    fn fresh() -> CandidateFreshness {
+        CandidateFreshness {
+            created_at_ms: chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+                .unwrap()
+                .timestamp_millis(),
+            work_ref: "refs/heads/work-test".into(),
+        }
     }
     fn workflow() -> Value {
         json!({"type":"file","path":".github/workflows/ci.yml","sha":"b".repeat(40)})
@@ -617,7 +705,11 @@ mod tests {
         let api = Arc::new(Fixture {
             responses: Mutex::new(VecDeque::from([
                 workflow(),
+                json!({"total_count":2,"workflow_runs":[old.clone(),pending.clone()]}),
+                workflow(),
                 json!({"total_count":2,"workflow_runs":[old.clone(),pending]}),
+                workflow(),
+                json!({"total_count":2,"workflow_runs":[failed.clone(),old.clone()]}),
                 workflow(),
                 json!({"total_count":2,"workflow_runs":[failed.clone(),old]}),
                 workflow(),
@@ -628,14 +720,14 @@ mod tests {
         let m = GitHubEvidenceManager::with_api(vec![binding()], api.clone()).unwrap();
         let s = scope();
         let first = m
-            .latest(std::slice::from_ref(&s))
+            .latest_fresh(std::slice::from_ref(&s), &fresh())
             .await
             .unwrap()
             .pop()
             .unwrap();
         assert_eq!(first.expectation.conclusion, "UNKNOWN");
         let second = m
-            .latest(std::slice::from_ref(&s))
+            .latest_fresh(std::slice::from_ref(&s), &fresh())
             .await
             .unwrap()
             .pop()
@@ -644,15 +736,202 @@ mod tests {
         assert!(second.provider_revision > first.provider_revision);
         assert_eq!(second.provider_subject, first.provider_subject);
         assert_eq!(
-            m.verify("github-run:77:2", &second.expectation)
+            m.verify_fresh("github-run:77:2", &second.expectation, &fresh())
                 .await
                 .unwrap(),
             second
         );
         assert_eq!(
-            api.calls.lock().unwrap()[5],
+            api.calls.lock().unwrap()[9],
             vec!["repos", "example", "repo", "actions", "runs", "77", "attempts", "2"]
         );
+    }
+    #[tokio::test]
+    async fn same_sha_new_epoch_rejects_old_run_and_accepts_fresh_unique_branch() {
+        let old = run(77, 2, 1, "completed", Some("success"));
+        let mut new = run(78, 3, 1, "completed", Some("success"));
+        new["created_at"] = json!("2026-12-24T00:00:30Z");
+        new["head_branch"] = json!("work-new");
+        new["path"] = json!(".github/workflows/ci.yml@work-new");
+        let mut s = scope();
+        s.candidate_epoch = 2;
+        let fresh = CandidateFreshness {
+            created_at_ms: chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:20Z")
+                .unwrap()
+                .timestamp_millis(),
+            work_ref: "refs/heads/work-new".into(),
+        };
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                workflow(),
+                old,
+                workflow(),
+                json!({"total_count":1,"workflow_runs":[new.clone()]}),
+                workflow(),
+                json!({"total_count":1,"workflow_runs":[new]}),
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubEvidenceManager::with_api(vec![binding()], api).unwrap();
+        let expected = EvidenceExpectation {
+            repository_url: s.repository_url.clone(),
+            project_id: s.project_id.clone(),
+            work_item_id: s.work_item_id.clone(),
+            candidate_sha: s.candidate_sha.clone(),
+            candidate_epoch: s.candidate_epoch,
+            kind: s.kind.clone(),
+            source: s.source.clone(),
+            check_key: s.check_key.clone(),
+            conclusion: "PASS".into(),
+            sha256: None,
+        };
+        assert!(m
+            .verify_fresh("github-run:77:1", &expected, &fresh)
+            .await
+            .is_err());
+        assert_eq!(
+            m.latest_fresh(&[s], &fresh).await.unwrap()[0].expectation,
+            expected
+        );
+    }
+    #[tokio::test]
+    async fn stable_complete_pagination_and_multi_event_change_fail_closed() {
+        let page1: Vec<_> = (1..=100)
+            .map(|i| run(i, i, 1, "completed", Some("success")))
+            .collect();
+        let last = run(101, 101, 1, "completed", Some("failure"));
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                workflow(),
+                json!({"total_count":101,"workflow_runs":page1.clone()}),
+                json!({"total_count":101,"workflow_runs":[last.clone()]}),
+                workflow(),
+                json!({"total_count":101,"workflow_runs":page1}),
+                json!({"total_count":101,"workflow_runs":[last]}),
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubEvidenceManager::with_api(vec![binding()], api).unwrap();
+        assert_eq!(
+            m.latest_fresh(&[scope()], &fresh()).await.unwrap()[0]
+                .expectation
+                .conclusion,
+            "FAIL"
+        );
+        let a = run(2, 2, 1, "completed", Some("success"));
+        let mut b = run(3, 3, 1, "completed", Some("failure"));
+        b["event"] = json!("workflow_dispatch");
+        let mut binding = binding();
+        binding.allowed_events.push("workflow_dispatch".into());
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                workflow(),
+                json!({"total_count":1,"workflow_runs":[a.clone()]}),
+                json!({"total_count":0,"workflow_runs":[]}),
+                workflow(),
+                json!({"total_count":1,"workflow_runs":[a]}),
+                json!({"total_count":1,"workflow_runs":[b]}),
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubEvidenceManager::with_api(vec![binding], api).unwrap();
+        assert_eq!(
+            m.latest_fresh(&[scope()], &fresh()).await.unwrap()[0]
+                .expectation
+                .conclusion,
+            "CONFLICT"
+        );
+    }
+    #[tokio::test]
+    async fn exact_external_merge_tree_and_release_digest_observation() {
+        let base = "a".repeat(40);
+        let candidate = "b".repeat(40);
+        let merge = "c".repeat(40);
+        let tree = "d".repeat(40);
+        let identity = json!({"id":100,"full_name":"example/repo"});
+        let target = json!({"ref":"refs/heads/main","object":{"type":"commit","sha":merge}});
+        let candidate_commit =
+            json!({"sha":candidate,"tree":{"sha":tree},"parents":[{"sha":base}]});
+        let merged =
+            json!({"sha":merge,"tree":{"sha":tree},"parents":[{"sha":base},{"sha":candidate}]});
+        let ancestry = json!({"status":"ahead","merge_base_commit":{"sha":base}});
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                identity.clone(),
+                target.clone(),
+                candidate_commit.clone(),
+                merged.clone(),
+                ancestry.clone(),
+                target.clone(),
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubDeliveryManager::with_api(&[binding()], api).unwrap();
+        assert_eq!(
+            m.observe_merge(
+                &scope().repository_url,
+                "refs/heads/main",
+                &base,
+                &candidate
+            )
+            .await
+            .unwrap()
+            .observed_sha,
+            merge
+        );
+        let mut conflict = merged.clone();
+        conflict["tree"]["sha"] = json!("e".repeat(40));
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                identity.clone(),
+                target.clone(),
+                candidate_commit.clone(),
+                conflict,
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubDeliveryManager::with_api(&[binding()], api).unwrap();
+        assert!(m
+            .observe_merge(
+                &scope().repository_url,
+                "refs/heads/main",
+                &base,
+                &candidate
+            )
+            .await
+            .is_err());
+        let tag = json!({"ref":"refs/tags/v1","object":{"type":"commit","sha":candidate}});
+        let digest = "f".repeat(64);
+        let release = json!({"id":123,"draft":false,"published_at":"2026-12-24T00:00:30Z","tag_name":"v1","assets":[{"state":"uploaded","digest":format!("sha256:{digest}")}]});
+        let api = Arc::new(Fixture {
+            responses: Mutex::new(VecDeque::from([
+                identity.clone(),
+                target.clone(),
+                candidate_commit,
+                merged,
+                ancestry,
+                target.clone(),
+                identity,
+                release,
+                tag.clone(),
+                target,
+                tag,
+            ])),
+            calls: Mutex::new(vec![]),
+        });
+        let m = GitHubDeliveryManager::with_api(&[binding()], api).unwrap();
+        let proof = m
+            .observe_release(
+                &scope().repository_url,
+                "refs/heads/main",
+                &base,
+                &candidate,
+                "123",
+            )
+            .await
+            .unwrap();
+        assert_eq!(proof.artifact_digests, vec![digest]);
+        assert_eq!(proof.provider_ref, "github-release:123");
     }
     #[tokio::test]
     async fn reject_mutated_workflow_and_recreated_repository() {
@@ -669,8 +948,8 @@ mod tests {
             calls: Mutex::new(vec![]),
         });
         let manager = GitHubEvidenceManager::with_api(vec![binding()], api).unwrap();
-        assert!(manager.latest(&[scope()]).await.is_err());
-        assert!(manager.latest(&[scope()]).await.is_err());
+        assert!(manager.latest_fresh(&[scope()], &fresh()).await.is_err());
+        assert!(manager.latest_fresh(&[scope()], &fresh()).await.is_err());
     }
     #[tokio::test]
     async fn reject_foreign_repo_wrong_path_missing_page_and_caller_selected_scope() {
@@ -686,11 +965,341 @@ mod tests {
             calls: Mutex::new(vec![]),
         });
         let manager = GitHubEvidenceManager::with_api(vec![binding()], api).unwrap();
-        assert!(manager.latest(&[scope()]).await.is_err());
-        assert!(manager.latest(&[scope()]).await.is_err());
+        assert!(manager.latest_fresh(&[scope()], &fresh()).await.is_err());
+        assert!(manager.latest_fresh(&[scope()], &fresh()).await.is_err());
         let mut out = scope();
         out.repository_url = "https://evil.invalid/user/repo".into();
-        assert!(manager.latest(&[out]).await.unwrap().is_empty());
+        assert!(manager
+            .latest_fresh(&[out], &fresh())
+            .await
+            .unwrap()
+            .is_empty());
         assert!(RepoName::parse("https://github.com/example/../repo").is_err());
+    }
+}
+
+/// Immutable external delivery observation, never an instruction to merge or publish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDeliveryProof {
+    pub repository_url: String,
+    pub target_ref: String,
+    pub expected_target_sha: String,
+    pub candidate_sha: String,
+    pub observed_sha: String,
+    pub provider_ref: String,
+    pub artifact_digests: Vec<String>,
+}
+#[async_trait]
+pub trait TrustedDelivery: Send + Sync {
+    async fn verify_target(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<()>;
+    async fn observe_merge(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<ExternalDeliveryProof>;
+    async fn observe_release(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        expected: &str,
+        candidate: &str,
+        release_id: &str,
+    ) -> ControlResult<ExternalDeliveryProof>;
+}
+
+#[derive(Clone)]
+pub struct GitHubDeliveryManager {
+    api: Arc<dyn GitHubJson>,
+    repositories: BTreeMap<String, i64>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+#[derive(Deserialize)]
+struct GitObject {
+    sha: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+#[derive(Deserialize)]
+struct GitRef {
+    #[serde(rename = "ref")]
+    name: String,
+    object: GitObject,
+}
+#[derive(Deserialize)]
+struct CommitObject {
+    sha: String,
+    tree: ObjectOid,
+    parents: Vec<ObjectOid>,
+}
+#[derive(Deserialize)]
+struct ObjectOid {
+    sha: String,
+}
+impl GitHubDeliveryManager {
+    pub fn new(
+        bindings: &[GitHubWorkflowBinding],
+        read_token: Option<&str>,
+    ) -> ControlResult<Self> {
+        Self::with_api(bindings, Arc::new(OfficialGitHub::new(read_token)?))
+    }
+    fn with_api(
+        bindings: &[GitHubWorkflowBinding],
+        api: Arc<dyn GitHubJson>,
+    ) -> ControlResult<Self> {
+        let mut repositories = BTreeMap::new();
+        for b in bindings {
+            RepoName::parse(&b.repository_url)?;
+            if b.repository_id <= 0
+                || repositories
+                    .insert(b.repository_url.clone(), b.repository_id)
+                    .is_some_and(|old| old != b.repository_id)
+            {
+                return Err(unavailable());
+            }
+        }
+        if repositories.is_empty() {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            api,
+            repositories,
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        })
+    }
+    async fn identity(&self, url: &str) -> ControlResult<RepoName> {
+        let id = *self.repositories.get(url).ok_or_else(unavailable)?;
+        let repo = RepoName::parse(url)?;
+        let actual: RepositoryIdentity = serde_json::from_value(
+            self.api
+                .get(&["repos", &repo.owner, &repo.name], &[])
+                .await?,
+        )
+        .map_err(|_| unavailable())?;
+        if actual.id != id || !actual.full_name.eq_ignore_ascii_case(&repo.full()) {
+            return Err(unavailable());
+        }
+        Ok(repo)
+    }
+    async fn reference(&self, repo: &RepoName, name: &str) -> ControlResult<String> {
+        if name.len() > 1024 || !name.starts_with("refs/") || name.contains(['\r', '\n', '\0']) {
+            return Err(unavailable());
+        }
+        let mut path = vec!["repos", &repo.owner, &repo.name, "git", "ref"];
+        path.extend(name[5..].split('/'));
+        let actual: GitRef =
+            serde_json::from_value(self.api.get(&path, &[]).await?).map_err(|_| unavailable())?;
+        if actual.name != name || actual.object.kind != "commit" || !oid(&actual.object.sha) {
+            return Err(unavailable());
+        }
+        Ok(actual.object.sha)
+    }
+    async fn commit(&self, repo: &RepoName, sha: &str) -> ControlResult<CommitObject> {
+        if !oid(sha) {
+            return Err(unavailable());
+        }
+        let actual: CommitObject = serde_json::from_value(
+            self.api
+                .get(
+                    &["repos", &repo.owner, &repo.name, "git", "commits", sha],
+                    &[],
+                )
+                .await?,
+        )
+        .map_err(|_| unavailable())?;
+        if actual.sha != sha
+            || !oid(&actual.tree.sha)
+            || actual.parents.iter().any(|p| !oid(&p.sha))
+        {
+            return Err(unavailable());
+        }
+        Ok(actual)
+    }
+    async fn merge(
+        &self,
+        url: &str,
+        target: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<ExternalDeliveryProof> {
+        if !target.starts_with("refs/heads/")
+            || !oid(expected)
+            || !oid(candidate)
+            || expected == candidate
+        {
+            return Err(unavailable());
+        }
+        let repo = self.identity(url).await?;
+        let observed = self.reference(&repo, target).await?;
+        let c = self.commit(&repo, candidate).await?;
+        if observed != candidate {
+            let m = self.commit(&repo, &observed).await?;
+            if m.parents.len() != 2
+                || m.parents[0].sha != expected
+                || m.parents[1].sha != candidate
+                || m.tree.sha != c.tree.sha
+            {
+                return Err(unavailable());
+            }
+        }
+        // Exact base ancestry, never infer equivalence from a squash/rebase.
+        let compare = format!("{expected}...{candidate}");
+        let ancestry = self
+            .api
+            .get(
+                &["repos", &repo.owner, &repo.name, "compare", &compare],
+                &[("per_page", "1".into())],
+            )
+            .await?;
+        if ancestry["merge_base_commit"]["sha"].as_str() != Some(expected)
+            || ancestry["status"].as_str() != Some("ahead")
+        {
+            return Err(unavailable());
+        }
+        if self.reference(&repo, target).await? != observed {
+            return Err(unavailable());
+        }
+        Ok(ExternalDeliveryProof {
+            repository_url: url.into(),
+            target_ref: target.into(),
+            expected_target_sha: expected.into(),
+            candidate_sha: candidate.into(),
+            provider_ref: format!("github-merge:{observed}"),
+            observed_sha: observed,
+            artifact_digests: vec![],
+        })
+    }
+}
+#[async_trait]
+impl TrustedDelivery for GitHubDeliveryManager {
+    async fn verify_target(
+        &self,
+        url: &str,
+        target: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
+            if !target.starts_with("refs/heads/")
+                || !oid(expected)
+                || !oid(candidate)
+                || expected == candidate
+            {
+                return Err(unavailable());
+            }
+            let repo = self.identity(url).await?;
+            if self.reference(&repo, target).await? != expected {
+                return Err(unavailable());
+            }
+            let compare = format!("{expected}...{candidate}");
+            let ancestry = self
+                .api
+                .get(
+                    &["repos", &repo.owner, &repo.name, "compare", &compare],
+                    &[("per_page", "1".into())],
+                )
+                .await?;
+            if ancestry["merge_base_commit"]["sha"].as_str() != Some(expected)
+                || ancestry["status"].as_str() != Some("ahead")
+            {
+                return Err(unavailable());
+            }
+            if self.reference(&repo, target).await? != expected {
+                return Err(unavailable());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| temporary())?
+    }
+    async fn observe_merge(
+        &self,
+        url: &str,
+        target: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<ExternalDeliveryProof> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
+            self.merge(url, target, expected, candidate).await
+        })
+        .await
+        .map_err(|_| temporary())?
+    }
+    async fn observe_release(
+        &self,
+        url: &str,
+        target: &str,
+        expected: &str,
+        candidate: &str,
+        release_id: &str,
+    ) -> ControlResult<ExternalDeliveryProof> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let _slot = self.slots.acquire().await.map_err(|_| temporary())?;
+            let n = release_id.parse::<i64>().map_err(|_| unavailable())?;
+            if n <= 0 || n.to_string() != release_id {
+                return Err(unavailable());
+            }
+            let mut proof = self.merge(url, target, expected, candidate).await?;
+            let repo = self.identity(url).await?;
+            let release = self
+                .api
+                .get(
+                    &["repos", &repo.owner, &repo.name, "releases", release_id],
+                    &[],
+                )
+                .await?;
+            if release["id"].as_i64() != Some(n)
+                || release["draft"].as_bool() != Some(false)
+                || release["published_at"].as_str().is_none()
+            {
+                return Err(unavailable());
+            }
+            let tag = release["tag_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(unavailable)?;
+            if self.reference(&repo, &format!("refs/tags/{tag}")).await? != candidate {
+                return Err(unavailable());
+            }
+            let assets = release["assets"].as_array().ok_or_else(unavailable)?;
+            if assets.is_empty() || assets.len() > 100 {
+                return Err(unavailable());
+            }
+            let mut digests = BTreeSet::new();
+            for asset in assets {
+                let d = asset["digest"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("sha256:"))
+                    .ok_or_else(unavailable)?;
+                if asset["state"].as_str() != Some("uploaded")
+                    || d.len() != 64
+                    || !d
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || !digests.insert(d.to_string())
+                {
+                    return Err(unavailable());
+                }
+            }
+            if self.reference(&repo, target).await? != proof.observed_sha
+                || self.reference(&repo, &format!("refs/tags/{tag}")).await? != candidate
+            {
+                return Err(unavailable());
+            }
+            proof.provider_ref = format!("github-release:{n}");
+            proof.artifact_digests = digests.into_iter().collect();
+            Ok(proof)
+        })
+        .await
+        .map_err(|_| temporary())?
     }
 }

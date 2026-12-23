@@ -1549,6 +1549,7 @@ pub mod records {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct CandidateSource {
+        pub created_at_ms: i64,
         pub sha: String,
         pub epoch: i64,
         pub development_execution_id: String,

@@ -1717,7 +1717,23 @@ impl ControlDomain {
         if scopes.len() > 1000 {
             return Err(limit("validation.required"));
         }
-        let observations = manager.latest(&scopes).await?;
+        let mut read = self.store.begin_read().await?;
+        let source = read
+            .candidate_source(&project.id, &item.id, item.candidate_epoch)
+            .await?
+            .ok_or_else(internal)?;
+        read.commit().await?;
+        if source.sha != *sha {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Candidate source changed.",
+            ));
+        }
+        let fresh = co_partner_infrastructure::CandidateFreshness {
+            created_at_ms: source.created_at_ms,
+            work_ref: source.work_ref,
+        };
+        let observations = manager.latest_fresh(&scopes, &fresh).await?;
         let mut seen = BTreeSet::new();
         for proof in &observations {
             let scope = co_partner_infrastructure::EvidenceScope::from(&proof.expectation);
@@ -2812,6 +2828,15 @@ impl ControlDomain {
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let source = if input.verification == EvidenceVerification::Verified {
+            Some(
+                pre.candidate_source(&project.id, &row.work_item_id, row.candidate_epoch)
+                    .await?
+                    .ok_or_else(internal)?,
+            )
+        } else {
+            None
+        };
         pre.commit().await?;
         bounded_nonempty(&input.reason, 4096, "reason")?;
         bounded_nonempty(&input.source_check_ref, 512, "source_check_ref")?;
@@ -2838,7 +2863,14 @@ impl ControlDomain {
                         "Independent trusted evidence manager required.",
                     )
                 })?;
-                let proof = manager.verify(&input.source_check_ref, &expected).await?;
+                let source = source.as_ref().ok_or_else(internal)?;
+                let fresh = co_partner_infrastructure::CandidateFreshness {
+                    created_at_ms: source.created_at_ms,
+                    work_ref: source.work_ref.clone(),
+                };
+                let proof = manager
+                    .verify_fresh(&input.source_check_ref, &expected, &fresh)
+                    .await?;
                 if proof.expectation != expected
                     || proof.provider_revision <= 0
                     || proof.provider_subject.is_empty()
@@ -3023,6 +3055,15 @@ impl ControlDomain {
                 .ok_or_else(internal)?,
         )?
         .policy;
+        let source = if !manual {
+            Some(
+                tx.candidate_source(&project.id, &item.id, item.candidate_epoch)
+                    .await?
+                    .ok_or_else(internal)?,
+            )
+        } else {
+            None
+        };
         tx.commit().await?;
         if input.sha256.as_ref().is_some_and(|sha| {
             sha.len() != 64
@@ -3103,7 +3144,14 @@ impl ControlDomain {
                     "Trusted evidence manager required.",
                 )
             })?;
-            let proof = manager.verify(&input.source_check_ref, &expected).await?;
+            let source = source.as_ref().ok_or_else(internal)?;
+            let fresh = co_partner_infrastructure::CandidateFreshness {
+                created_at_ms: source.created_at_ms,
+                work_ref: source.work_ref.clone(),
+            };
+            let proof = manager
+                .verify_fresh(&input.source_check_ref, &expected, &fresh)
+                .await?;
             if proof.expectation != expected
                 || proof.provider_revision <= 0
                 || proof.provider_subject.is_empty()

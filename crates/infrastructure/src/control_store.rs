@@ -1622,7 +1622,7 @@ impl ControlTransaction for SqliteControlTransaction {
         item: &str,
         epoch: i64,
     ) -> ControlResult<Option<CandidateSource>> {
-        sqlx::query("SELECT c.sha,c.epoch,c.development_execution_id,c.created_by,e.work_ref FROM candidates c JOIN executions e ON e.project_id=c.project_id AND e.id=c.development_execution_id WHERE c.project_id=? AND c.work_item_id=? AND c.epoch=?").bind(project).bind(item).bind(epoch).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(|row|record!(row,CandidateSource,sha,epoch,development_execution_id,created_by,work_ref)).transpose()
+        sqlx::query("SELECT c.sha,c.epoch,c.development_execution_id,c.created_by,c.created_at_ms,e.work_ref FROM candidates c JOIN executions e ON e.project_id=c.project_id AND e.id=c.development_execution_id WHERE c.project_id=? AND c.work_item_id=? AND c.epoch=?").bind(project).bind(item).bind(epoch).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(|row|record!(row,CandidateSource,sha,epoch,development_execution_id,created_by,created_at_ms,work_ref)).transpose()
     }
     async fn contributor_ids(
         &mut self,
