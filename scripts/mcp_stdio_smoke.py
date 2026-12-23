@@ -578,9 +578,17 @@ def main():
                 external=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(901),"mode":"VERIFIED_MERGE"})
                 assert external["ok"] and external["result"]["state"]=="AUTHORIZED",external
                 assert git("rev-parse","refs/heads/main")==base
+                unknown=owner.tool("co_partner_delivery_confirm",{**confirm,"delivery_id":external["result"]["id"],"idempotency_key":key(920),"outcome":"UNKNOWN","observed_sha":None,"evidence_ids":[]})
+                assert unknown["ok"] and unknown["result"]["delivery"]["state"]=="UNKNOWN",unknown
+                failed=owner.tool("co_partner_delivery_confirm",{**confirm,"delivery_id":external["result"]["id"],"idempotency_key":key(921),"expected_revision":unknown["result"]["delivery"]["revision"],"outcome":"FAILED","observed_sha":None,"evidence_ids":[]})
+                assert failed["ok"] and failed["result"]["delivery"]["state"]=="FAILED",failed
+                external=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(922),"mode":"VERIFIED_MERGE"})
+                assert external["ok"] and external["result"]["id"]!=unknown["result"]["delivery"]["id"],external
                 confirm={**confirm,"delivery_id":external["result"]["id"],"idempotency_key":key(902)}
                 assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"] # no external effect yet
-                # Independently apply exact target ref change in this temporary test repository.
+                git("update-ref","refs/heads/main",fixed_candidate,base)
+                git("update-ref","refs/heads/main",base,fixed_candidate)
+                assert not owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(923),"outcome":"FAILED","observed_sha":None,"evidence_ids":[]})["ok"]
                 git("update-ref","refs/heads/main",fixed_candidate,base)
                 if args.external_gate_failure:
                     import sqlite3

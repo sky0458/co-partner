@@ -73,3 +73,63 @@ async fn trusted_record_is_bound_to_exact_candidate_and_provider_version() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(manager.verify("fixture", &expected).await.is_err());
 }
+
+#[tokio::test]
+async fn artifact_pass_requires_actual_private_content_hash_and_exact_scope() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let manager = LocalEvidenceManager::new(dir.path().into()).unwrap();
+    let data = b"independent build artifact fixture";
+    let digest = hex::encode(Sha256::digest(data));
+    let artifact = dir.path().join("release.artifact");
+    fs::write(&artifact, data).unwrap();
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o600)).unwrap();
+    let expected = EvidenceExpectation {
+        repository_url: "https://example.invalid/project".into(),
+        project_id: "project".into(),
+        work_item_id: "item".into(),
+        candidate_sha: "a".repeat(40),
+        candidate_epoch: 1,
+        kind: "ARTIFACT".into(),
+        source: "trusted-build".into(),
+        check_key: "artifact".into(),
+        conclusion: "PASS".into(),
+        sha256: Some(digest.clone()),
+    };
+    let record = json!({"repository_url":expected.repository_url,"project_id":expected.project_id,"work_item_id":expected.work_item_id,"candidate_sha":expected.candidate_sha,"candidate_epoch":1,"kind":"ARTIFACT","source":"trusted-build","check_key":"artifact","conclusion":"PASS","sha256":digest,"provider_revision":1,"artifact_file":"release.artifact"});
+    let path = dir.path().join("artifact.json");
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(manager.verify("artifact", &expected).await.is_ok());
+    assert_eq!(
+        manager
+            .latest(&[co_partner_infrastructure::EvidenceScope::from(&expected)])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    fs::write(&artifact, b"mutated").unwrap();
+    assert!(manager.verify("artifact", &expected).await.is_err());
+    assert_eq!(
+        manager
+            .latest(&[co_partner_infrastructure::EvidenceScope::from(&expected)])
+            .await
+            .unwrap()[0]
+            .expectation
+            .conclusion,
+        "CONFLICT"
+    );
+    let mut missing = record.clone();
+    missing.as_object_mut().unwrap().remove("artifact_file");
+    fs::write(&path, serde_json::to_vec(&missing).unwrap()).unwrap();
+    assert!(manager.verify("artifact", &expected).await.is_err());
+    let mut escape = record;
+    escape["artifact_file"] = json!("../release.artifact");
+    fs::write(&path, serde_json::to_vec(&escape).unwrap()).unwrap();
+    assert!(manager.verify("artifact", &expected).await.is_err());
+}

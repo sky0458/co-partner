@@ -61,6 +61,8 @@ struct TrustedRecord {
     conclusion: String,
     sha256: Option<String>,
     provider_revision: i64,
+    #[serde(default)]
+    artifact_file: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceProof {
@@ -183,9 +185,77 @@ fn read_record(root: &Path, reference: &str) -> ControlResult<Vec<u8>> {
 fn read_record(_: &Path, _: &str) -> ControlResult<Vec<u8>> {
     Err(unverified())
 }
-fn parse_record(bytes: &[u8]) -> ControlResult<EvidenceProof> {
+#[cfg(target_os = "linux")]
+fn artifact_digest(root: &Path, name: &str, budget: &mut u64) -> ControlResult<String> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    trusted_root(root)?;
+    if !name.ends_with(".artifact")
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || name.contains("..")
+    {
+        return Err(unverified());
+    }
+    let path = root.join(name);
+    let info = fs::symlink_metadata(&path).map_err(|_| unverified())?;
+    if !info.is_file()
+        || info.uid() != rustix::process::geteuid().as_raw()
+        || info.mode() & 0o077 != 0
+        || info.nlink() != 1
+        || info.len() == 0
+        || info.len() > 64 * 1024 * 1024
+        || info.len() > *budget
+    {
+        return Err(unverified());
+    }
+    let file = fs::File::open(&path).map_err(|_| unverified())?;
+    let opened = file.metadata().map_err(|_| unverified())?;
+    if opened.dev() != info.dev() || opened.ino() != info.ino() || opened.len() != info.len() {
+        return Err(unverified());
+    }
+    let mut reader = file.take(info.len() + 1);
+    let mut digest = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| unverified())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > info.len() {
+            return Err(unverified());
+        }
+        digest.update(&buf[..n]);
+    }
+    if total != info.len() {
+        return Err(unverified());
+    }
+    *budget -= total;
+    Ok(hex::encode(digest.finalize()))
+}
+#[cfg(not(target_os = "linux"))]
+fn artifact_digest(_: &Path, _: &str, _: &mut u64) -> ControlResult<String> {
+    Err(unverified())
+}
+fn parse_record(root: &Path, bytes: &[u8], budget: &mut u64) -> ControlResult<EvidenceProof> {
     let record: TrustedRecord = serde_json::from_slice(bytes).map_err(|_| unverified())?;
-    let actual = EvidenceExpectation {
+    let artifact_conflict = if record.kind == "ARTIFACT" && record.conclusion == "PASS" {
+        match (record.artifact_file.as_deref(), record.sha256.as_deref()) {
+            (Some(file), Some(wanted)) => {
+                artifact_digest(root, file, budget).ok().as_deref() != Some(wanted)
+            }
+            _ => true,
+        }
+    } else {
+        if record.artifact_file.is_some() {
+            return Err(unverified());
+        }
+        false
+    };
+    let mut actual = EvidenceExpectation {
         repository_url: record.repository_url,
         project_id: record.project_id,
         work_item_id: record.work_item_id,
@@ -204,6 +274,10 @@ fn parse_record(bytes: &[u8]) -> ControlResult<EvidenceProof> {
         )
     {
         return Err(unverified());
+    }
+    if artifact_conflict {
+        actual.conclusion = "CONFLICT".into();
+        actual.sha256 = None;
     }
     let provider_subject = format!(
         "local:{}:{}:{}",
@@ -226,6 +300,7 @@ fn latest_records(root: &Path, scopes: &[EvidenceScope]) -> ControlResult<Vec<Ev
     }
     let wanted: BTreeSet<_> = scopes.iter().cloned().collect();
     let mut latest: BTreeMap<EvidenceScope, EvidenceProof> = BTreeMap::new();
+    let mut budget = 128 * 1024 * 1024;
     for (index, entry) in std::fs::read_dir(root)
         .map_err(|_| unverified())?
         .enumerate()
@@ -241,7 +316,21 @@ fn latest_records(root: &Path, scopes: &[EvidenceScope]) -> ControlResult<Vec<Ev
             .file_stem()
             .and_then(|v| v.to_str())
             .ok_or_else(unverified)?;
-        let proof = parse_record(&read_record(root, name)?)?;
+        let bytes = read_record(root, name)?;
+        let record: TrustedRecord = serde_json::from_slice(&bytes).map_err(|_| unverified())?;
+        if !scopes.iter().any(|s| {
+            s.repository_url == record.repository_url
+                && s.project_id == record.project_id
+                && s.work_item_id == record.work_item_id
+                && s.candidate_sha == record.candidate_sha
+                && s.candidate_epoch == record.candidate_epoch
+                && s.kind == record.kind
+                && s.source == record.source
+                && s.check_key == record.check_key
+        }) {
+            continue;
+        }
+        let proof = parse_record(root, &bytes, &mut budget)?;
         let scope = EvidenceScope::from(&proof.expectation);
         if !wanted.contains(&scope) {
             continue;
@@ -284,14 +373,16 @@ impl TrustedEvidence for LocalEvidenceManager {
     ) -> ControlResult<EvidenceProof> {
         let root = self.root.clone();
         let reference = reference.to_owned();
-        let bytes = tokio::time::timeout(
+        let proof = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || read_record(&root, &reference)),
+            tokio::task::spawn_blocking(move || {
+                let bytes = read_record(&root, &reference)?;
+                parse_record(&root, &bytes, &mut (128 * 1024 * 1024))
+            }),
         )
         .await
         .map_err(|_| unverified())?
         .map_err(|_| unverified())??;
-        let proof = parse_record(&bytes)?;
         if proof.expectation != *expected {
             return Err(unverified());
         }

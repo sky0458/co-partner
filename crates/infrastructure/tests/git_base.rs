@@ -372,3 +372,76 @@ async fn approved_dependency_entries_are_inherited_only_when_exactly_unchanged()
     assert!(proof.changed_paths.contains(&"dependency.txt".to_owned()));
     assert!(!proof.inherited_paths.contains(&"dependency.txt".to_owned()));
 }
+
+#[tokio::test]
+async fn trusted_local_no_effect_proof_rejects_move_then_revert_and_missing_log() {
+    use co_partner_infrastructure::TrustedDelivery;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let url = "https://example.invalid/local";
+    git(dir.path(), &["init", "--initial-branch=main"]);
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(dir.path(), &["rev-parse", "HEAD"]);
+    git(dir.path(), &["checkout", "--detach", &base]);
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "candidate",
+        ],
+    );
+    let candidate = git(dir.path(), &["rev-parse", "HEAD"]);
+    git(dir.path(), &["remote", "add", "origin", url]);
+    let m = LocalGitManager::new(url.into(), dir.path().into()).unwrap();
+    let token = m
+        .capture_no_effect_token(url, "refs/heads/main", &base, &candidate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(m
+        .verify_no_effect(url, "refs/heads/main", &base, &candidate, &token)
+        .await
+        .is_ok());
+    git(
+        dir.path(),
+        &["update-ref", "refs/heads/main", &candidate, &base],
+    );
+    assert!(m
+        .verify_no_effect(url, "refs/heads/main", &base, &candidate, &token)
+        .await
+        .is_err());
+    git(
+        dir.path(),
+        &["update-ref", "refs/heads/main", &base, &candidate],
+    );
+    assert!(m
+        .verify_no_effect(url, "refs/heads/main", &base, &candidate, &token)
+        .await
+        .is_err());
+    std::fs::remove_file(dir.path().join(".git/logs/refs/heads/main")).unwrap();
+    assert!(m
+        .verify_no_effect(url, "refs/heads/main", &base, &candidate, &token)
+        .await
+        .is_err());
+}

@@ -1031,6 +1031,7 @@ pub struct ReleaseExpectation {
 }
 #[async_trait]
 pub trait TrustedDelivery: Send + Sync {
+    fn supports_mode(&self, mode: co_partner_contracts::v1::DeliveryMode) -> bool;
     async fn verify_target(
         &self,
         repository: &str,
@@ -1038,6 +1039,26 @@ pub trait TrustedDelivery: Send + Sync {
         expected: &str,
         candidate: &str,
     ) -> ControlResult<()>;
+    /// Read-only baseline for an authority capable of proving no target effect.
+    async fn capture_no_effect_token(
+        &self,
+        _repository: &str,
+        _target_ref: &str,
+        _expected: &str,
+        _candidate: &str,
+    ) -> ControlResult<Option<String>> {
+        Ok(None)
+    }
+    async fn verify_no_effect(
+        &self,
+        _repository: &str,
+        _target_ref: &str,
+        _expected: &str,
+        _candidate: &str,
+        _token: &str,
+    ) -> ControlResult<()> {
+        Err(unavailable())
+    }
     async fn observe_merge(
         &self,
         repository: &str,
@@ -1219,6 +1240,13 @@ impl GitHubDeliveryManager {
 }
 #[async_trait]
 impl TrustedDelivery for GitHubDeliveryManager {
+    fn supports_mode(&self, mode: co_partner_contracts::v1::DeliveryMode) -> bool {
+        matches!(
+            mode,
+            co_partner_contracts::v1::DeliveryMode::VerifiedMerge
+                | co_partner_contracts::v1::DeliveryMode::VerifiedRelease
+        )
+    }
     async fn verify_target(
         &self,
         url: &str,

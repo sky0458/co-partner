@@ -418,6 +418,9 @@ impl TrustedGit for LocalGitManager {
 // and exact refs in the separately operator-controlled checkout are observed.
 #[async_trait]
 impl crate::github_manager::TrustedDelivery for LocalGitManager {
+    fn supports_mode(&self, mode: co_partner_contracts::v1::DeliveryMode) -> bool {
+        mode == co_partner_contracts::v1::DeliveryMode::VerifiedMerge
+    }
     async fn verify_target(
         &self,
         repository: &str,
@@ -443,6 +446,86 @@ impl crate::github_manager::TrustedDelivery for LocalGitManager {
             .target_sha
             != expected
         {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+    async fn capture_no_effect_token(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        expected: &str,
+        candidate: &str,
+    ) -> ControlResult<Option<String>> {
+        use std::io::Read;
+        if self
+            .verify_target(repository, target_ref, expected, candidate)
+            .await
+            .is_err()
+        {
+            return Err(unverified());
+        }
+        self.git(&["check-ref-format", target_ref]).await?;
+        if self
+            .git(&[
+                "config",
+                "--local",
+                "--no-includes",
+                "--bool",
+                "--get",
+                "core.logAllRefUpdates",
+            ])
+            .await?
+            .as_str()
+            != "true"
+        {
+            return Ok(None);
+        }
+        if self.git(&["reflog", "exists", target_ref]).await.is_err() {
+            return Ok(None);
+        }
+        let path = self.checkout.join(".git/logs").join(target_ref);
+        let token = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(path).map_err(|_| unverified())?;
+            let mut bytes = Vec::new();
+            file.take(1_048_577)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unverified())?;
+            if bytes.is_empty() || bytes.len() > 1_048_576 {
+                return Err(unverified());
+            }
+            Ok(format!(
+                "local-reflog-sha256:{}",
+                hex::encode(sha2::Sha256::digest(bytes))
+            ))
+        })
+        .await
+        .map_err(|_| unverified())??;
+        if self
+            .verify_base(repository, target_ref, expected)
+            .await?
+            .target_sha
+            != expected
+        {
+            return Err(unverified());
+        }
+        Ok(Some(token))
+    }
+    async fn verify_no_effect(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        expected: &str,
+        candidate: &str,
+        token: &str,
+    ) -> ControlResult<()> {
+        let first = self
+            .capture_no_effect_token(repository, target_ref, expected, candidate)
+            .await?;
+        let second = self
+            .capture_no_effect_token(repository, target_ref, expected, candidate)
+            .await?;
+        if first.as_deref() != Some(token) || second.as_deref() != Some(token) {
             return Err(unverified());
         }
         Ok(())
