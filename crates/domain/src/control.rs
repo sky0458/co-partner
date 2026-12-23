@@ -2,13 +2,15 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use co_partner_contracts::v1::{records::*, *};
-use co_partner_infrastructure::{ControlStore, ControlTransaction, SummaryFacts, TrustedGit};
+use co_partner_infrastructure::{
+    ControlStore, ControlTransaction, SummaryFacts, TrustedEvidence, TrustedGit,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -21,11 +23,18 @@ const UPDATE: &str = "co_partner_requirement_update";
 pub struct ControlDomain {
     store: Arc<dyn ControlStore>,
     git: Option<Arc<dyn TrustedGit>>,
+    evidence_manager: Option<Arc<dyn TrustedEvidence>>,
+    scan_positions: Arc<Mutex<BTreeMap<String, ClaimPosition>>>,
 }
 impl ControlDomain {
     /// Construct the domain independently of the concrete database implementation.
     pub fn new(store: Arc<dyn ControlStore>) -> Self {
-        Self { store, git: None }
+        Self {
+            store,
+            git: None,
+            evidence_manager: None,
+            scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
+        }
     }
 
     pub fn with_trusted_git(mut self, git: Arc<dyn TrustedGit>) -> Self {
@@ -33,6 +42,10 @@ impl ControlDomain {
         self
     }
 
+    pub fn with_trusted_evidence(mut self, manager: Arc<dyn TrustedEvidence>) -> Self {
+        self.evidence_manager = Some(manager);
+        self
+    }
     /// Trusted local deployment bootstrap, never registered as an MCP tool.
     pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
         if !canonical_uuid(&human.id) {
@@ -935,116 +948,201 @@ impl ControlDomain {
         pre.commit().await?;
         let mut observed = None;
         let mut proof = None;
+        let mut scan_continues = false;
+        let scan_key=digest(canonical(&json!({"project":project_id,"actor":actor.principal_id,"phase":input.phase,"capabilities":input.capabilities}))?.as_bytes());
         if let Some(git) = &self.git {
-            if roles.iter().any(|r| r == "DEVELOPER")
-                && input.phase.is_none_or(|p| p == WorkPhase::Develop)
-            {
-                let mut after = None;
-                // Scan keyset pages using bounded memory; skip blocked items before expensive
-                // Git checks, and do not retain a database transaction during external I/O.
-                'scan: loop {
-                    let mut page_tx = self.store.begin_read().await?;
-                    let profile = claim_profile(&mut *page_tx, actor, project_id).await?;
-                    let current_project =
-                        page_tx.project(project_id).await?.ok_or_else(not_found)?;
-                    let current = policy_dto(
+            let mut after = if input.work_item_id.is_none() {
+                self.scan_positions
+                    .lock()
+                    .map_err(|_| internal())?
+                    .get(&scan_key)
+                    .cloned()
+            } else {
+                None
+            };
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+            let phase_filter = input.phase.map(phase_name);
+            'scan: loop {
+                if tokio::time::Instant::now() >= deadline {
+                    scan_continues = true;
+                    break;
+                }
+                let mut page_tx = self.store.begin_read().await?;
+                let profile = claim_profile(&mut *page_tx, actor, project_id).await?;
+                let current_project = page_tx.project(project_id).await?.ok_or_else(not_found)?;
+                let current = policy_dto(
+                    &page_tx
+                        .policy(project_id, current_project.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                let candidates = page_tx
+                    .claim_candidates(
+                        project_id,
+                        input.work_item_id.as_deref(),
+                        phase_filter,
+                        Utc::now().timestamp_millis(),
+                        after.as_ref(),
+                    )
+                    .await?;
+                let page_count = candidates.len();
+                let tail = candidates.last().map(claim_position);
+                let mut qualified = Vec::new();
+                for candidate in candidates {
+                    if !roles
+                        .iter()
+                        .any(|r| Some(r.as_str()) == phase_role(&candidate.phase))
+                    {
+                        continue;
+                    }
+                    let run = page_tx
+                        .run_by_id(project_id, &candidate.run_id)
+                        .await?
+                        .ok_or_else(internal)?;
+                    let frozen = policy_dto(
                         &page_tx
-                            .policy(project_id, current_project.policy_version)
+                            .policy(project_id, run.policy_version)
                             .await?
                             .ok_or_else(internal)?,
                     )?
                     .policy;
-                    let candidates = page_tx
-                        .claim_candidates(
-                            project_id,
-                            input.work_item_id.as_deref(),
-                            Some("DEVELOP"),
-                            Utc::now().timestamp_millis(),
-                            after.as_ref(),
-                        )
-                        .await?;
-                    let page_count = candidates.len();
-                    if let Some(last) = candidates.last() {
-                        after = Some(ClaimPosition {
-                            priority: last.priority,
-                            available_at_ms: last.available_at_ms,
-                            created_at_ms: last.created_at_ms,
-                            id: last.id.clone(),
-                        });
+                    let Some(resources) =
+                        claim_security(&candidate, &profile, &frozen, &current, &input)?
+                    else {
+                        continue;
+                    };
+                    let attempts = page_tx.attempt_facts(project_id, &candidate.id).await?;
+                    if candidate.phase == "DEVELOP"
+                        && attempts.iter().any(|(p, _, _)| p == "DEVELOP")
+                    {
+                        continue;
                     }
-                    let mut qualified = Vec::new();
-                    for candidate in candidates {
-                        let run = page_tx
-                            .run_by_id(project_id, &candidate.run_id)
+                    let source = if candidate.phase == "DEVELOP" && candidate.candidate_epoch == 0 {
+                        None
+                    } else if candidate.candidate_epoch > 0 {
+                        let Some(source) = page_tx
+                            .candidate_source(project_id, &candidate.id, candidate.candidate_epoch)
                             .await?
-                            .ok_or_else(internal)?;
-                        let frozen = policy_dto(
-                            &page_tx
-                                .policy(project_id, run.policy_version)
-                                .await?
-                                .ok_or_else(internal)?,
-                        )?
-                        .policy;
-                        let Some(resources) =
-                            claim_security(&candidate, &profile, &frozen, &current, &input)?
                         else {
                             continue;
                         };
-                        if candidate.candidate_epoch != 0
-                            || candidate.candidate_sha.is_some()
-                            || !page_tx
-                                .attempt_facts(project_id, &candidate.id)
-                                .await?
-                                .is_empty()
-                        {
+                        if candidate.candidate_sha.as_ref() != Some(&source.sha) {
                             continue;
                         }
-                        let deps = page_tx
-                            .dependency_outputs(project_id, &run.id, &candidate.id)
-                            .await?;
-                        if deps
-                            .iter()
-                            .any(|(_, sha, state)| state != "DONE" || sha.is_none())
-                        {
-                            continue;
-                        }
-                        let mut busy = false;
-                        for resource in resources {
-                            if page_tx.resource_occupied(&resource).await? {
-                                busy = true;
-                                break;
-                            }
-                        }
-                        if !busy {
-                            qualified.push((candidate.id, run));
+                        Some(source)
+                    } else {
+                        continue;
+                    };
+                    if candidate.phase == "REVIEW"
+                        && (page_tx
+                            .contributor_ids(project_id, &run.id, &candidate.id)
+                            .await?
+                            .contains(&actor.principal_id)
+                            || page_tx
+                                .reviewer_already_approved(
+                                    project_id,
+                                    &candidate.id,
+                                    candidate.candidate_epoch,
+                                    &actor.principal_id,
+                                )
+                                .await?)
+                    {
+                        continue;
+                    }
+                    let deps = page_tx
+                        .dependency_outputs(project_id, &run.id, &candidate.id)
+                        .await?;
+                    if deps
+                        .iter()
+                        .any(|(_, sha, state)| state != "DONE" || sha.is_none())
+                    {
+                        continue;
+                    }
+                    let deps: Vec<String> =
+                        deps.into_iter().filter_map(|(_, sha, _)| sha).collect();
+                    let mut busy = false;
+                    for resource in resources {
+                        if page_tx.resource_occupied(&resource).await? {
+                            busy = true;
+                            break;
                         }
                     }
-                    page_tx.commit().await?;
-                    for (id, run) in qualified {
-                        let check = git
+                    if !busy {
+                        qualified.push((candidate, run, source, deps));
+                    }
+                }
+                page_tx.commit().await?;
+                for (candidate, run, source, deps) in qualified {
+                    let position = claim_position(&candidate);
+                    let check = tokio::time::timeout_at(deadline, async {
+                        let base = git
                             .verify_base(
                                 &project.repository_url,
                                 &project.target_ref,
                                 &run.base_sha,
                             )
-                            .await
-                            .and_then(|p| {
-                                validate_base_proof(&run.base_sha, &p)?;
-                                Ok(p)
-                            });
-                        match check {
-                            Ok(p) => {
-                                observed = Some((id, run));
-                                proof = Some(p);
-                                break 'scan;
+                            .await?;
+                        validate_base_proof(&run.base_sha, &base)?;
+                        if let Some(s) = &source {
+                            let verified = git
+                                .verify_candidate(
+                                    &project.repository_url,
+                                    &project.target_ref,
+                                    &run.base_sha,
+                                    &s.work_ref,
+                                    &s.sha,
+                                    &deps,
+                                )
+                                .await?;
+                            if verified.base_sha != run.base_sha
+                                || verified.candidate_sha != s.sha
+                                || verified.work_ref != s.work_ref
+                                || verified.dependency_shas != deps
+                            {
+                                return Err(error(
+                                    ErrorCode::EvidenceUnverified,
+                                    "Candidate proof mismatch.",
+                                ));
                             }
-                            Err(e) if input.work_item_id.is_some() => return Err(e),
-                            Err(_) => continue,
+                        }
+                        Ok::<_, ControlError>(base)
+                    })
+                    .await;
+                    match check {
+                        Ok(Ok(p)) => {
+                            observed = Some((candidate, run, source, deps));
+                            proof = Some(p);
+                            break 'scan;
+                        }
+                        Ok(Err(e)) if input.work_item_id.is_some() => return Err(e),
+                        Ok(Err(_)) => {
+                            after = Some(position);
+                            continue;
+                        }
+                        Err(_) => {
+                            scan_continues = true;
+                            after = Some(position);
+                            break 'scan;
                         }
                     }
-                    if page_count < 100 {
-                        break;
+                }
+                after = tail;
+                if page_count < 100 {
+                    break;
+                }
+            }
+            if input.work_item_id.is_none() {
+                let mut scans = self.scan_positions.lock().map_err(|_| internal())?;
+                if scan_continues {
+                    if let Some(position) = after {
+                        if scans.len() >= 256 {
+                            scans.clear();
+                        }
+                        scans.insert(scan_key.clone(), position);
                     }
+                } else {
+                    scans.remove(&scan_key);
                 }
             }
         }
@@ -1068,24 +1166,30 @@ impl ControlDomain {
         }
         validate_claim_input(&input, &profile)?;
         let roles = tx.roles(project_id, &actor.principal_id).await?;
-        if !roles.iter().any(|r| r == "DEVELOPER")
-            || input.phase.is_some_and(|p| p != WorkPhase::Develop)
-        {
-            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
-        }
-        let (Some((selected_id, observed_run)), Some(proof)) = (observed, proof) else {
+        let (Some((observed_item, observed_run, observed_source, observed_deps)), Some(proof)) =
+            (observed, proof)
+        else {
             return finish_no_work(
                 tx,
                 &context,
                 project_id,
                 if self.git.is_none() {
                     "BASE_UNVERIFIED"
+                } else if scan_continues {
+                    "SCAN_CONTINUE"
                 } else {
                     "NO_ELIGIBLE_WORK"
                 },
             )
             .await;
         };
+        if !roles
+            .iter()
+            .any(|r| Some(r.as_str()) == phase_role(&observed_item.phase))
+        {
+            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        }
+        let selected_id = observed_item.id.clone();
         if current_project.repository_url != project.repository_url
             || current_project.target_ref != project.target_ref
         {
@@ -1098,7 +1202,7 @@ impl ControlDomain {
             .claim_candidates(
                 project_id,
                 Some(&selected_id),
-                Some("DEVELOP"),
+                Some(&observed_item.phase),
                 context.now,
                 None,
             )
@@ -1113,10 +1217,42 @@ impl ControlDomain {
         if run.id != observed_run.id
             || run.base_sha != observed_run.base_sha
             || run.state != "ACTIVE"
-            || item.candidate_epoch != 0
-            || item.candidate_sha.is_some()
+            || item.candidate_epoch != observed_item.candidate_epoch
+            || item.candidate_sha != observed_item.candidate_sha
+            || item.phase != observed_item.phase
         {
             return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        }
+        if item.phase == "REVIEW"
+            && (tx
+                .contributor_ids(project_id, &run.id, &item.id)
+                .await?
+                .contains(&actor.principal_id)
+                || tx
+                    .reviewer_already_approved(
+                        project_id,
+                        &item.id,
+                        item.candidate_epoch,
+                        &actor.principal_id,
+                    )
+                    .await?)
+        {
+            return Err(error(
+                ErrorCode::ReviewIndependenceRequired,
+                "Reviewer cannot be a contributor or already approving reviewer.",
+            ));
+        }
+        let current_source = if item.candidate_epoch > 0 {
+            tx.candidate_source(project_id, &item.id, item.candidate_epoch)
+                .await?
+        } else {
+            None
+        };
+        if current_source != observed_source {
+            return Err(error(
+                ErrorCode::EvidenceUnverified,
+                "Candidate changed during verification.",
+            ));
         }
         let frozen = tx
             .policy(project_id, run.policy_version)
@@ -1163,7 +1299,7 @@ impl ControlDomain {
                 failures += count;
             }
         }
-        let previous = i64::try_from(counts["DEVELOP"]).map_err(|_| internal())?;
+        let previous = i64::try_from(counts[&item.phase]).map_err(|_| internal())?;
         if previous
             >= i64::from(
                 frozen_policy
@@ -1178,7 +1314,7 @@ impl ControlDomain {
                         .max_failed_attempts_per_item
                         .min(current_policy.max_failed_attempts_per_item),
                 )
-            || previous > 0
+            || item.phase == "DEVELOP" && previous > 0
         {
             // Subsequent attempts require the execution/reconciliation workflow.
             return finish_no_work(tx, &context, project_id, "RETRY_REQUIRES_RECONCILIATION").await;
@@ -1196,6 +1332,17 @@ impl ControlDomain {
                 work_item_id: id,
                 sha,
             });
+        }
+        if dependencies
+            .iter()
+            .map(|d| d.sha.clone())
+            .collect::<Vec<_>>()
+            != observed_deps
+        {
+            return Err(error(
+                ErrorCode::DependencyUnmet,
+                "Dependency outputs changed during verification.",
+            ));
         }
         let minimum = frozen_policy
             .policy
@@ -1240,7 +1387,7 @@ impl ControlDomain {
             id: execution_id.clone(),
             project_id: project_id.clone(),
             work_item_id: item.id.clone(),
-            phase: "DEVELOP".into(),
+            phase: item.phase.clone(),
             attempt_no: previous + 1,
             fence: item.fence_seq,
             principal_id: actor.principal_id.clone(),
@@ -1253,8 +1400,8 @@ impl ControlDomain {
             hard_deadline_ms: deadline,
             heartbeat_seq: 0,
             last_heartbeat_at_ms: None,
-            candidate_epoch: 0,
-            candidate_sha: None,
+            candidate_epoch: item.candidate_epoch,
+            candidate_sha: item.candidate_sha.clone(),
             work_ref: format!(
                 "refs/heads/co-partner/{}/{}/{}",
                 run.id, item.id, execution_id
@@ -1284,7 +1431,7 @@ impl ControlDomain {
             tx.reserve_resource(&new_id(), project_id, &execution.id, resource, context.now)
                 .await?;
         }
-        *counts.entry("DEVELOP".into()).or_default() += 1;
+        *counts.entry(item.phase.clone()).or_default() += 1;
         let requirement = tx
             .requirement(project_id, &run.requirement_id)
             .await?
@@ -1318,6 +1465,11 @@ impl ControlDomain {
             workspace_spec: WorkspaceSpec {
                 repository_url: current_project.repository_url,
                 target_ref: current_project.target_ref,
+                checkout_sha: item
+                    .candidate_sha
+                    .clone()
+                    .unwrap_or_else(|| run.base_sha.clone()),
+                candidate_source_ref: current_source.map(|s| s.work_ref),
                 base_sha: run.base_sha,
                 work_ref: execution.work_ref.clone(),
                 allowed_paths: work.allowed_paths,
@@ -1353,6 +1505,34 @@ impl ControlDomain {
                 .verify_base(&spec.repository_url, &spec.target_ref, &spec.base_sha)
                 .await?;
             validate_base_proof(&spec.base_sha, &proof)?;
+            if let Some(source) = &spec.candidate_source_ref {
+                let deps: Vec<_> = assignment
+                    .dependency_outputs
+                    .iter()
+                    .map(|d| d.sha.clone())
+                    .collect();
+                let verified = manager
+                    .verify_candidate(
+                        &spec.repository_url,
+                        &spec.target_ref,
+                        &spec.base_sha,
+                        source,
+                        &spec.checkout_sha,
+                        &deps,
+                    )
+                    .await?;
+                if verified.candidate_sha != spec.checkout_sha
+                    || verified.base_sha != spec.base_sha
+                    || verified.work_ref != *source
+                    || verified.dependency_shas != deps
+                {
+                    return Err(error(
+                        ErrorCode::EvidenceUnverified,
+                        "Candidate proof no longer matches replay.",
+                    ));
+                }
+            }
+
             let mut tx = self.store.begin_read().await?;
             verify_claim_replay(&mut *tx, actor, project, &response).await?;
             tx.commit().await?;
@@ -1579,6 +1759,12 @@ impl ControlDomain {
                 }
             })
             .collect::<ControlResult<_>>()?;
+        let candidate_source = if execution.phase == "VALIDATE" {
+            pre.candidate_source(&project.id, &item.id, item.candidate_epoch)
+                .await?
+        } else {
+            None
+        };
         pre.commit().await?;
         bounded_nonempty(&input.summary, 4096, "summary")?;
         if let Some(reference) = &input.external_ref {
@@ -1591,23 +1777,49 @@ impl ControlDomain {
                 return Err(invalid("external_ref"));
             }
         }
-        if !input.evidence_ids.is_empty() || input.decision_request.is_some() {
+        if (execution.phase != "VALIDATE" && !input.evidence_ids.is_empty())
+            || input.decision_request.is_some()
+        {
             return Err(error(
                 ErrorCode::InvalidTransition,
                 "Evidence/decision reporting requires the corresponding verified workflow.",
             ));
         }
         let proof = if input.outcome == ReportOutcome::Succeeded {
-            if execution.phase != "DEVELOP"
+            if !matches!(execution.phase.as_str(), "DEVELOP" | "VALIDATE")
                 || input.failure_code.is_some()
                 || input.external_ref.is_some()
             {
                 return Err(error(ErrorCode::InvalidTransition,"Success for this phase or an external effect requires another verified workflow."));
             }
-            let candidate = input
-                .candidate_sha
-                .as_deref()
-                .ok_or_else(|| invalid("candidate_sha"))?;
+            let (candidate, source_ref) = if execution.phase == "DEVELOP" {
+                (
+                    input
+                        .candidate_sha
+                        .as_deref()
+                        .ok_or_else(|| invalid("candidate_sha"))?,
+                    execution.work_ref.as_str(),
+                )
+            } else {
+                let source = candidate_source.as_ref().ok_or_else(|| {
+                    error(
+                        ErrorCode::EvidenceUnverified,
+                        "Validation candidate source missing.",
+                    )
+                })?;
+                if input
+                    .candidate_sha
+                    .as_ref()
+                    .is_some_and(|sha| sha != &source.sha)
+                    || execution.candidate_sha.as_ref() != Some(&source.sha)
+                {
+                    return Err(error(
+                        ErrorCode::CandidateMismatch,
+                        "Validation candidate mismatch.",
+                    ));
+                }
+                (source.sha.as_str(), source.work_ref.as_str())
+            };
             let git = self.git.as_ref().ok_or_else(|| {
                 error(
                     ErrorCode::EvidenceUnverified,
@@ -1619,14 +1831,14 @@ impl ControlDomain {
                     &project.repository_url,
                     &project.target_ref,
                     &run.base_sha,
-                    &execution.work_ref,
+                    source_ref,
                     candidate,
                     &dependencies,
                 )
                 .await?;
             if proof.base_sha != run.base_sha
                 || proof.candidate_sha != candidate
-                || proof.work_ref != execution.work_ref
+                || proof.work_ref != source_ref
                 || proof.dependency_shas != dependencies
                 || !matches!(candidate.len(), 40 | 64)
                 || candidate.len() != run.base_sha.len()
@@ -1789,8 +2001,8 @@ impl ControlDomain {
                 })
                 .collect::<ControlResult<_>>()?;
             if actual_dependencies != proof.dependency_shas
-                || execution.work_ref != proof.work_ref
-                || execution.phase != "DEVELOP"
+                || !matches!(execution.phase.as_str(), "DEVELOP" | "VALIDATE")
+                || (execution.phase == "DEVELOP" && execution.work_ref != proof.work_ref)
                 || tx
                     .pending_external_operations(&project.id, &execution.id)
                     .await?
@@ -1801,27 +2013,66 @@ impl ControlDomain {
                     "Candidate or external effect no longer matches verified execution.",
                 ));
             }
-            let epoch = item.candidate_epoch.checked_add(1).ok_or_else(internal)?;
-            tx.insert_candidate(&CandidateRow {
-                project_id: project.id.clone(),
-                work_item_id: item.id.clone(),
-                epoch,
-                sha: proof.candidate_sha.clone(),
-                development_execution_id: execution.id.clone(),
-                created_by: actor.principal_id.clone(),
-                created_at_ms: context.now,
-            })
-            .await?;
-            item.candidate_epoch = epoch;
-            item.candidate_sha = Some(proof.candidate_sha.clone());
-            item.phase = "VALIDATE".into();
-            item.state = "QUEUED".into();
-            item.block_reason = None;
-            item.available_at_ms = context.now;
-            execution.state = "SUCCEEDED".into();
-            execution.candidate_epoch = epoch;
-            execution.candidate_sha = Some(proof.candidate_sha);
-            execution.outcome_code = Some("VERIFIED_CANDIDATE".into());
+            if execution.phase == "DEVELOP" {
+                let epoch = item.candidate_epoch.checked_add(1).ok_or_else(internal)?;
+                tx.insert_candidate(&CandidateRow {
+                    project_id: project.id.clone(),
+                    work_item_id: item.id.clone(),
+                    epoch,
+                    sha: proof.candidate_sha.clone(),
+                    development_execution_id: execution.id.clone(),
+                    created_by: actor.principal_id.clone(),
+                    created_at_ms: context.now,
+                })
+                .await?;
+                item.candidate_epoch = epoch;
+                item.candidate_sha = Some(proof.candidate_sha.clone());
+                item.phase = "VALIDATE".into();
+                item.state = "QUEUED".into();
+                item.block_reason = None;
+                item.available_at_ms = context.now;
+                execution.state = "SUCCEEDED".into();
+                execution.candidate_epoch = epoch;
+                execution.candidate_sha = Some(proof.candidate_sha);
+                execution.outcome_code = Some("VERIFIED_CANDIDATE".into());
+                event_type = "CANDIDATE_CREATED";
+            } else {
+                let source = tx
+                    .candidate_source(&project.id, &item.id, item.candidate_epoch)
+                    .await?
+                    .ok_or_else(internal)?;
+                if source.work_ref != proof.work_ref
+                    || source.sha != proof.candidate_sha
+                    || item.candidate_sha.as_ref() != Some(&source.sha)
+                    || execution.candidate_sha.as_ref() != Some(&source.sha)
+                {
+                    return Err(error(
+                        ErrorCode::CandidateMismatch,
+                        "Validation candidate changed.",
+                    ));
+                }
+                let rows = tx
+                    .candidate_evidence(&project.id, &item.id, item.candidate_epoch, &source.sha)
+                    .await?;
+                if input.evidence_ids.iter().any(|id| {
+                    !rows
+                        .iter()
+                        .any(|r| &r.id == id && r.verification == "VERIFIED")
+                }) {
+                    return Err(error(
+                        ErrorCode::EvidenceUnverified,
+                        "Referenced evidence is not verified for this candidate.",
+                    ));
+                }
+                evidence_gate(&rows, &frozen)?;
+                item.phase = "REVIEW".into();
+                item.state = "QUEUED".into();
+                item.block_reason = None;
+                item.available_at_ms = context.now;
+                execution.state = "SUCCEEDED".into();
+                execution.outcome_code = Some("VALIDATION_GATE_PASSED".into());
+                event_type = "VALIDATION_RECORDED";
+            }
             // Only project-private leases are currently granted, with no pending
             // external side effects and explicit executor completion.
             tx.release_execution_resources(
@@ -1831,7 +2082,6 @@ impl ControlDomain {
                 "VERIFIED_DEVELOP_COMPLETED",
             )
             .await?;
-            event_type = "CANDIDATE_CREATED";
         } else {
             execution.state = match input.outcome {
                 ReportOutcome::Failed => "FAILED",
@@ -1840,7 +2090,10 @@ impl ControlDomain {
                 _ => return Err(internal()),
             }
             .into();
-            execution.external_ref = input.external_ref.clone();
+            execution.external_ref = input
+                .external_ref
+                .as_ref()
+                .map(|r| format!("unverified-sha256:{}", digest(r.as_bytes())));
             execution.outcome_code = Some(
                 match input.failure_code {
                     Some(FailureCode::Transient) => "TRANSIENT_RECONCILIATION_REQUIRED",
@@ -1878,6 +2131,340 @@ impl ControlDomain {
             decision: None,
         };
         let event=context.event(&project.id,"EXECUTION",&execution.id,event_type,json!({"work_item_id":item.id,"phase":item.phase,"state":item.state,"candidate_sha":item.candidate_sha,"outcome":input.outcome,"failure_code":input.failure_code,"summary":audit_reason(&input.summary)}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Report evidence as REPORTED only; a client cannot grant itself a verified result.
+    pub async fn evidence_add(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAdd,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        let mut tx = self.store.begin_write().await?;
+        let profile = claim_profile(&mut *tx, actor, &input.project_id).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_evidence_add",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let execution = tx
+            .execution_row(&input.project_id, &input.execution_id)
+            .await?
+            .ok_or_else(not_found)?;
+        authorize_execution_owner(&mut *tx, actor, &execution).await?;
+        if !matches!(execution.state.as_str(), "LEASED" | "RUNNING") {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "The execution has ended.",
+            ));
+        }
+        if execution.lease_expires_at_ms <= context.now {
+            expire_live_execution(&mut *tx, &context, &execution).await?;
+            tx.commit().await?;
+            return Err(error(ErrorCode::LeaseExpired, "Execution expired."));
+        }
+        let item = tx
+            .work_row(&input.project_id, &execution.work_item_id)
+            .await?
+            .ok_or_else(internal)?;
+        if positive_integer(&input.fence, "fence")? != execution.fence
+            || item.fence_seq != execution.fence
+        {
+            return Err(error(ErrorCode::StaleFence, "Fence no longer matches."));
+        }
+        let run = tx
+            .run_by_id(&input.project_id, &item.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        if !matches!(run.state.as_str(), "ACTIVE" | "PAUSED") || item.state != "RUNNING" {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "Current run is not valid.",
+            ));
+        }
+        let frozen = policy_dto(
+            &tx.policy(&project.id, run.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let current = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let check_input = WorkItemClaim {
+            project_id: project.id.clone(),
+            idempotency_key: input.idempotency_key.clone(),
+            work_item_id: Some(item.id.clone()),
+            phase: None,
+            capabilities: None,
+            lease_seconds: None,
+        };
+        let resources = tx.active_resources(&project.id, &execution.id).await?;
+        if execution.engine.as_ref() != Some(&profile.engine)
+            || !claim_security(&item, &profile, &frozen, &current, &check_input)?
+                .as_ref()
+                .is_some_and(|keys| keys.iter().all(|k| resources.contains(k)))
+        {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "Current authorization changed.",
+            ));
+        }
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        if execution.phase == "DEVELOP" && input.kind != EvidenceKind::Log {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Only logs can precede development candidate settlement.",
+            ));
+        }
+        if execution.candidate_epoch > 0 && execution.candidate_sha != item.candidate_sha {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Execution candidate is no longer current.",
+            ));
+        }
+        if input
+            .candidate_sha
+            .as_ref()
+            .is_some_and(|sha| Some(sha) != execution.candidate_sha.as_ref())
+        {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Evidence candidate mismatch.",
+            ));
+        }
+        if input.kind != EvidenceKind::Log
+            && (execution.candidate_sha.is_none() || input.check_key.is_none())
+        {
+            return Err(invalid("check_key"));
+        }
+        if input.kind == EvidenceKind::Log {
+            if input.source != "local-log" || input.check_key.is_some() {
+                return Err(invalid("source"));
+            }
+        } else {
+            let allowed = frozen.validation.required.iter().any(|c| {
+                Some(&c.check_key) == input.check_key.as_ref()
+                    && c.kind == input.kind
+                    && c.allowed_sources.contains(&input.source)
+            });
+            if !allowed {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Evidence source is not in the frozen validation policy.",
+                ));
+            }
+        }
+        if input.sha256.as_ref().is_some_and(|sha| {
+            sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) {
+            return Err(invalid("sha256"));
+        }
+        let metadata = input.metadata.as_ref().map(canonical).transpose()?;
+        if metadata.as_ref().is_some_and(|s| s.len() > 16384)
+            || input.metadata.as_ref().is_some_and(|v| !v.is_object())
+        {
+            return Err(limit("metadata"));
+        }
+        let mut safe = json!({});
+        if let Some(meta) = metadata {
+            safe["reported_metadata_sha256"] = Value::String(digest(meta.as_bytes()));
+        }
+        if let Some(uri) = &input.uri {
+            bounded_nonempty(uri, 4096, "uri")?;
+            safe["reported_uri_sha256"] = Value::String(digest(uri.as_bytes()));
+        }
+        let external_ref = input
+            .external_ref
+            .as_ref()
+            .map(|r| format!("unverified-sha256:{}", digest(r.as_bytes())));
+        let row = EvidenceRow {
+            id: new_id(),
+            project_id: project.id.clone(),
+            work_item_id: item.id,
+            execution_id: Some(execution.id),
+            candidate_epoch: execution.candidate_epoch,
+            candidate_sha: execution.candidate_sha,
+            kind: enum_text(input.kind)?,
+            source: input.source,
+            check_key: input.check_key,
+            external_ref,
+            uri: None,
+            sha256: input.sha256,
+            conclusion: enum_text(input.conclusion)?,
+            metadata_json: canonical(&safe)?,
+            verification: "REPORTED".into(),
+            source_check_ref: None,
+            provider_subject: None,
+            provider_revision: None,
+            verified_by: None,
+            verified_at_ms: None,
+            created_by: actor.principal_id.clone(),
+            created_at_ms: context.now,
+        };
+        tx.insert_evidence(&row).await?;
+        let result = evidence_dto(&row)?;
+        let event=context.event(&project.id,"EVIDENCE",&row.id,"EVIDENCE_REPORTED",json!({"work_item_id":row.work_item_id,"kind":row.kind,"candidate_sha":row.candidate_sha,"verification":"REPORTED"}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    /// Independent authorized verifier resolves an operator-owned provider record.
+    pub async fn evidence_verify(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceVerify,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        let mut pre = self.store.begin_read().await?;
+        authorize(&mut *pre, actor, &input.project_id, &["VERIFIER"]).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_evidence_verify",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let row = pre
+            .evidence_row(&input.project_id, &input.evidence_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if row.created_by == actor.principal_id {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Independent evidence verification is required.",
+            ));
+        }
+        if let Some(result) = context.replay(&mut *pre).await? {
+            pre.commit().await?;
+            return Ok(result);
+        }
+        if row.verification != "REPORTED" {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Evidence verification is already settled.",
+            ));
+        }
+        let project = pre
+            .project(&input.project_id)
+            .await?
+            .ok_or_else(not_found)?;
+        pre.commit().await?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        bounded_nonempty(&input.source_check_ref, 512, "source_check_ref")?;
+        let proof = match input.verification {
+            EvidenceVerification::Verified => {
+                let expected = co_partner_infrastructure::EvidenceExpectation {
+                    repository_url: project.repository_url.clone(),
+                    project_id: project.id.clone(),
+                    work_item_id: row.work_item_id.clone(),
+                    candidate_sha: row
+                        .candidate_sha
+                        .clone()
+                        .ok_or_else(|| invalid("candidate_sha"))?,
+                    candidate_epoch: row.candidate_epoch,
+                    kind: row.kind.clone(),
+                    source: row.source.clone(),
+                    check_key: row.check_key.clone().ok_or_else(|| invalid("check_key"))?,
+                    conclusion: row.conclusion.clone(),
+                    sha256: row.sha256.clone(),
+                };
+                let manager = self.evidence_manager.as_ref().ok_or_else(|| {
+                    error(
+                        ErrorCode::EvidenceUnverified,
+                        "Independent trusted evidence manager required.",
+                    )
+                })?;
+                let proof = manager.verify(&input.source_check_ref, &expected).await?;
+                if proof.expectation != expected
+                    || proof.provider_revision <= 0
+                    || proof.provider_subject.is_empty()
+                    || proof.provider_subject.len() > 4096
+                    || proof.source_check_ref.is_empty()
+                    || proof.source_check_ref.len() > 4096
+                {
+                    return Err(error(
+                        ErrorCode::EvidenceUnverified,
+                        "Provider proof did not match the exact report.",
+                    ));
+                }
+                Some(proof)
+            }
+            EvidenceVerification::Rejected => None,
+            EvidenceVerification::Reported => return Err(invalid("verification")),
+        };
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["VERIFIER"]).await?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_evidence_verify",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let mut current = tx
+            .evidence_row(&input.project_id, &input.evidence_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if current.created_by == actor.principal_id {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Independent evidence verification is required.",
+            ));
+        }
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        if current != row || current.verification != "REPORTED" {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Evidence changed during verification.",
+            ));
+        }
+        if let Some(proof) = proof {
+            current.provider_subject = Some(format!(
+                "trusted-provider-sha256:{}",
+                digest(proof.provider_subject.as_bytes())
+            ));
+            current.provider_revision = Some(proof.provider_revision);
+            current.source_check_ref = Some(format!(
+                "trusted-proof-sha256:{}",
+                digest(proof.source_check_ref.as_bytes())
+            ));
+            current.verification = "VERIFIED".into();
+        } else {
+            current.verification = "REJECTED".into();
+            current.source_check_ref = Some(format!(
+                "independent-rejection-sha256:{}",
+                digest(input.source_check_ref.as_bytes())
+            ));
+        }
+        current.verified_by = Some(actor.principal_id.clone());
+        current.verified_at_ms = Some(context.now);
+        if !tx.update_evidence_verification(&current).await? {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Evidence changed during verification.",
+            ));
+        }
+        let result = evidence_dto(&current)?;
+        let event=context.event(&project.id,"EVIDENCE",&current.id,"EVIDENCE_VERIFICATION_SETTLED",json!({"verification":current.verification,"provider_revision":current.provider_revision,"reason":audit_reason(&input.reason)}));
         let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
         Ok(response)
@@ -2406,18 +2993,84 @@ fn attempt_counts(facts: Vec<(String, String, i64)>) -> ControlResult<BTreeMap<S
     }
     Ok(counts)
 }
-fn safe_execution_summary(summary: &str) -> String {
-    let lower = summary.to_ascii_lowercase();
-    if lower.contains("token")
-        || lower.contains("password")
-        || lower.contains("secret")
-        || summary.contains("://")
-        || summary.contains("密钥")
-        || summary.contains("密码")
-    {
-        return "[redacted]".into();
+fn enum_text<T: Serialize>(value: T) -> ControlResult<String> {
+    serde_json::to_value(value)
+        .map_err(|_| internal())?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(internal)
+}
+fn evidence_dto(row: &EvidenceRow) -> ControlResult<Evidence> {
+    Ok(Evidence {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        item_id: row.work_item_id.clone(),
+        execution_id: row.execution_id.clone(),
+        candidate_epoch: row.candidate_epoch.to_string(),
+        candidate_sha: row.candidate_sha.clone(),
+        kind: serde_json::from_value(Value::String(row.kind.clone())).map_err(|_| internal())?,
+        source: row.source.clone(),
+        check_key: row.check_key.clone(),
+        external_ref: row.external_ref.clone(),
+        uri: row.uri.clone(),
+        sha256: row.sha256.clone(),
+        conclusion: serde_json::from_value(Value::String(row.conclusion.clone()))
+            .map_err(|_| internal())?,
+        metadata: serde_json::from_str(&row.metadata_json).map_err(|_| internal())?,
+        verification: serde_json::from_value(Value::String(row.verification.clone()))
+            .map_err(|_| internal())?,
+        provider_subject: row.provider_subject.clone(),
+        provider_revision: row.provider_revision.map(|n| n.to_string()),
+        verified_by: row.verified_by.clone(),
+        verified_at: row.verified_at_ms.map(dt).transpose()?,
+        created_at: dt(row.created_at_ms)?,
+    })
+}
+fn evidence_gate(rows: &[EvidenceRow], policy: &Policy) -> ControlResult<()> {
+    for required in &policy.validation.required {
+        let kind = enum_text(required.kind)?;
+        let mut latest: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
+        for row in rows.iter().filter(|r| {
+            r.verification == "VERIFIED"
+                && r.kind == kind
+                && r.check_key.as_ref() == Some(&required.check_key)
+                && required.allowed_sources.contains(&r.source)
+        }) {
+            let subject = row.provider_subject.as_deref().ok_or_else(internal)?;
+            let rev = row.provider_revision.ok_or_else(internal)?;
+            let pass = row.conclusion == "PASS";
+            match latest.get_mut(subject) {
+                None => {
+                    latest.insert(subject, (rev, pass));
+                }
+                Some((previous, previous_pass)) if rev > *previous => {
+                    *previous = rev;
+                    *previous_pass = pass;
+                }
+                Some((previous, previous_pass)) if rev == *previous => {
+                    *previous_pass &= pass;
+                }
+                _ => {}
+            }
+        }
+        if latest.is_empty() || latest.values().any(|(_, pass)| !*pass) {
+            return Err(error(
+                ErrorCode::EvidenceRequired,
+                "Latest independently verified checks do not satisfy the frozen policy.",
+            ));
+        }
     }
-    summary.chars().filter(|c| !c.is_control()).collect()
+    Ok(())
+}
+fn safe_execution_summary(summary: &str) -> String {
+    let safe = audit_reason(summary);
+    // Unknown arbitrary strings may themselves be naked credentials. Store no raw
+    // substrings; keep only predefined safe summaries and a normalized digest.
+    format!(
+        "{} [reason-sha256:{}]",
+        safe["summary"].as_str().unwrap_or("redacted"),
+        safe["reason_sha256"].as_str().unwrap_or("unavailable")
+    )
 }
 async fn expire_live_execution(
     tx: &mut dyn ControlTransaction,
@@ -2466,6 +3119,30 @@ async fn claim_profile(
                 "An enabled executor profile is required.",
             )
         })
+}
+fn phase_name(phase: WorkPhase) -> &'static str {
+    match phase {
+        WorkPhase::Develop => "DEVELOP",
+        WorkPhase::Validate => "VALIDATE",
+        WorkPhase::Review => "REVIEW",
+        WorkPhase::Deliver => "DELIVER",
+    }
+}
+fn phase_role(phase: &str) -> Option<&'static str> {
+    match phase {
+        "DEVELOP" => Some("DEVELOPER"),
+        "VALIDATE" => Some("VALIDATOR"),
+        "REVIEW" => Some("REVIEWER"),
+        _ => None,
+    }
+}
+fn claim_position(row: &WorkRow) -> ClaimPosition {
+    ClaimPosition {
+        priority: row.priority,
+        available_at_ms: row.available_at_ms,
+        created_at_ms: row.created_at_ms,
+        id: row.id.clone(),
+    }
 }
 fn validate_claim_input(input: &WorkItemClaim, profile: &ExecutorProfileRow) -> ControlResult<()> {
     if input

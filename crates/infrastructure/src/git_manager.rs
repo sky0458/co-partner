@@ -313,11 +313,12 @@ impl TrustedGit for LocalGitManager {
             }
             let changes = self
                 .git_raw(&[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
+                    "diff-tree",
+                    "-r",
+                    "--no-commit-id",
                     "--name-only",
                     "--no-renames",
+                    "--ignore-submodules=none",
                     "-z",
                     base,
                     candidate,

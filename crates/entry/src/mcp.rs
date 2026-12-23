@@ -101,9 +101,11 @@ fn tools() -> Vec<Tool> {
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
         tool::<RequirementActivate,ActivationResult>("co_partner_requirement_activate","原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",false,false),
-        tool::<WorkItemClaim,ClaimResult>("co_partner_work_item_claim","真实领取首轮DEVELOP，当前可信Git及冻结+当前权限必须验证；其他阶段尚未启用。",false,false),
+        tool::<WorkItemClaim,ClaimResult>("co_partner_work_item_claim","真实领取DEVELOP、VALIDATE和独立REVIEW候选；可信Git及冻结与当前安全要求均须核验。",false,false),
         tool::<ExecutionHeartbeat,Execution>("co_partner_execution_heartbeat","严格身份、fence、序号及当前安全策略核验后续租；过期或撤权不可复活。",false,false),
-        tool::<ExecutionReport,ExecutionReportResult>("co_partner_execution_report","首轮开发报告须由可信 Git 核验候选与路径；不明外部副作用保留待对账。",false,true),
+        tool::<ExecutionReport,ExecutionReportResult>("co_partner_execution_report","开发报告核验候选和路径；验证报告必须满足最新独立可信证据；未知外部副作用保留待对账。",false,true),
+        tool::<EvidenceAdd,Evidence>("co_partner_evidence_add","当前有效执行报告证据，始终先标记REPORTED，不自动可信。",false,false),
+        tool::<EvidenceVerify,Evidence>("co_partner_evidence_verify","独立VERIFIER及受信证据manager核验精确候选和提供方版本。",false,true),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -256,6 +258,14 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_execution_report" => match decode::<ExecutionReport>(args) {
                 Ok(input) => committed(&actor, self.service.execution_report(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_evidence_add" => match decode::<EvidenceAdd>(args) {
+                Ok(input) => committed(&actor, self.service.evidence_add(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_evidence_verify" => match decode::<EvidenceVerify>(args) {
+                Ok(input) => committed(&actor, self.service.evidence_verify(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

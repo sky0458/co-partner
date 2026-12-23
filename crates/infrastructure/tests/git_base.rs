@@ -181,3 +181,62 @@ async fn rejects_grafts_ambiguous_origin_wrong_exact_ref_and_unsafe_gitdir() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn candidate_diff_cannot_hide_gitlink_with_ignore_config() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let path = dir.path();
+    git(path, &["init", "--initial-branch=main"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(path, &["rev-parse", "HEAD"]);
+    let url = "https://example.invalid/submodule.git";
+    git(path, &["remote", "add", "origin", url]);
+    git(path, &["config", "diff.ignoreSubmodules", "all"]);
+    git(path, &["checkout", "--detach", &base]);
+    git(
+        path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},forbidden-submodule"),
+        ],
+    );
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "gitlink",
+        ],
+    );
+    let candidate = git(path, &["rev-parse", "HEAD"]);
+    let work_ref = "refs/heads/co-partner/test/test/test";
+    git(path, &["update-ref", work_ref, &candidate]);
+    let manager = LocalGitManager::new(url.into(), path.into()).unwrap();
+    let proof = manager
+        .verify_candidate(url, "refs/heads/main", &base, work_ref, &candidate, &[])
+        .await
+        .unwrap();
+    assert_eq!(proof.changed_paths, vec!["forbidden-submodule".to_string()]);
+}

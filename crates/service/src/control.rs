@@ -104,6 +104,20 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<ExecutionReportResult>> {
         self.domain.execution_report(actor, input).await
     }
+    pub async fn evidence_add(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAdd,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_add(actor, input).await
+    }
+    pub async fn evidence_verify(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceVerify,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_verify(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

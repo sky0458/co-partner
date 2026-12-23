@@ -12,14 +12,16 @@ ADMIN = "00000000-0000-4000-8000-000000000001"
 OWNER = "00000000-0000-4000-8000-000000000002"
 STRANGER = "00000000-0000-4000-8000-000000000003"
 EXECUTOR = "00000000-0000-4000-8000-000000000005"
+VALIDATOR = "00000000-0000-4000-8000-000000000006"
+VERIFIER = "00000000-0000-4000-8000-000000000007"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify"}
 
 class Client:
     validators = {}
-    def __init__(self, binary, db, identity, admin=False, git_config=None):
+    def __init__(self, binary, db, identity, admin=False, git_config=None, evidence_root=None):
         env = os.environ.copy()
         env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
                    CO_PARTNER_LOCAL_ADMIN="1" if admin else "0")
@@ -27,6 +29,8 @@ class Client:
         else:
             env.pop("CO_PARTNER_TRUSTED_GIT_URL",None)
             env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
+        if evidence_root: env["CO_PARTNER_TRUSTED_EVIDENCE_ROOT"]=str(evidence_root)
+        else: env.pop("CO_PARTNER_TRUSTED_EVIDENCE_ROOT",None)
         self.process = subprocess.Popen([binary, "serve-stdio", db], env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, encoding="utf-8")
@@ -106,9 +110,10 @@ def main():
         db=str(Path(temp)/"mcp-test.db")
         env=os.environ.copy()
         env["CO_PARTNER_LOCAL_OPERATOR"]="1"
-        for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger")]:
+        for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger"),(VERIFIER,"verifier")]:
             subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,EXECUTOR,"local-test-issuer","worker","worker"],env=env,check=True,capture_output=True)
+        subprocess.run([binary,"provision-executor",db,VALIDATOR,"local-test-issuer","validator","validator"],env=env,check=True,capture_output=True)
         registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
             "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
             "owner_principal_id":OWNER,"policy":policy()}
@@ -302,13 +307,47 @@ def main():
             assert worker.tool("co_partner_execution_report",report)==done
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert worker.tool("co_partner_execution_report",report)==done
+        # Distinct validator/report owner and independent verifier with operator-owned
+        # fixture manifests. The manifest values are test authority, not real CI.
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            assert admin.tool("co_partner_executor_register",{"principal_id":VALIDATOR,"idempotency_key":key(25),"engine":"test-engine","capabilities":["validate","review"],"enabled":True,"reason":"maintenance"})["ok"]
         with Client(binary,db,OWNER) as owner:
-            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"5","roles":[],"enabled":False,"reason":"security incident"})
+            for rev,k,principal,roles in [("5",26,VALIDATOR,["VALIDATOR","REVIEWER","VERIFIER"]),("6",27,VERIFIER,["VERIFIER"])]:
+                added=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":principal,"idempotency_key":key(k),"expected_revision":rev,"roles":roles,"enabled":True,"reason":"maintenance"})
+                assert added["ok"],added
+        trusted_records=Path(temp)/"trusted-records"
+        trusted_records.mkdir(mode=0o700)
+        with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            validation=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(28),"work_item_id":done["result"]["work_item"]["id"],"phase":"VALIDATE"})
+            assert validation["ok"] and validation["result"]["claimed"],validation
+            val=validation["result"]["assignment"]
+            assert val["workspace_spec"]["checkout_sha"]==candidate
+            validation_report={"project_id":project,"idempotency_key":key(29),"execution_id":val["execution"]["id"],"fence":val["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":candidate}
+            assert worker.tool("co_partner_execution_report",validation_report)["error"]["code"]=="EVIDENCE_REQUIRED"
+            for i,(revision,conclusion) in enumerate([(2,"FAIL"),(1,"PASS"),(3,"PASS")]):
+                evidence=worker.tool("co_partner_evidence_add",{"project_id":project,"idempotency_key":key(30+i),"execution_id":val["execution"]["id"],"fence":val["execution"]["fence"],"kind":"TEST","source":"trusted-validator","check_key":"test","candidate_sha":candidate,"conclusion":conclusion})
+                assert evidence["ok"] and evidence["result"]["verification"]=="REPORTED",evidence
+                ref=f"provider-{i}"
+                record={"repository_url":registration["repository_url"],"project_id":project,"work_item_id":val["work_item"]["id"],"candidate_sha":candidate,"candidate_epoch":1,"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":conclusion,"sha256":None,"provider_revision":revision}
+                f=trusted_records/(ref+".json");f.write_text(json.dumps(record));f.chmod(0o600)
+                verify={"project_id":project,"idempotency_key":key(40+i),"evidence_id":evidence["result"]["id"],"verification":"VERIFIED","source_check_ref":ref,"reason":"maintenance"}
+                assert worker.tool("co_partner_evidence_verify",verify)["error"]["code"]=="FORBIDDEN"
+                with Client(binary,db,VERIFIER,evidence_root=trusted_records) as verifier:
+                    checked=verifier.tool("co_partner_evidence_verify",verify)
+                    assert checked["ok"] and checked["result"]["provider_revision"]==str(revision)
+                if i<2: assert worker.tool("co_partner_execution_report",validation_report)["error"]["code"]=="EVIDENCE_REQUIRED"
+            verified_validation=worker.tool("co_partner_execution_report",validation_report)
+            assert verified_validation["ok"] and verified_validation["result"]["work_item"]["phase"]=="REVIEW"
+            review=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(45),"work_item_id":val["work_item"]["id"],"phase":"REVIEW"})
+            assert review["ok"] and review["result"]["claimed"],review
+            assert review["result"]["assignment"]["execution"]["phase"]=="REVIEW"
+        with Client(binary,db,OWNER) as owner:
+            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"7","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 13 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 15 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

@@ -6,6 +6,739 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "当前有效执行报告证据，始终先标记REPORTED，不自动可信。",
+    "inputSchema": {
+      "$defs": {
+        "EvidenceConclusion": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNKNOWN",
+            "INFO"
+          ],
+          "type": "string"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "candidate_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "check_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "conclusion": {
+          "$ref": "#/$defs/EvidenceConclusion"
+        },
+        "execution_id": {
+          "type": "string"
+        },
+        "external_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fence": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EvidenceKind"
+        },
+        "metadata": true,
+        "project_id": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key",
+        "execution_id",
+        "fence",
+        "kind",
+        "source",
+        "conclusion"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_evidence_add",
+    "outputSchema": {
+      "$defs": {
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/Evidence"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "Evidence": {
+          "additionalProperties": false,
+          "properties": {
+            "candidate_epoch": {
+              "type": "string"
+            },
+            "candidate_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "check_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "conclusion": {
+              "$ref": "#/$defs/EvidenceConclusion"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "execution_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "external_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EvidenceKind"
+            },
+            "metadata": true,
+            "project_id": {
+              "type": "string"
+            },
+            "provider_revision": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider_subject": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "uri": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verification": {
+              "$ref": "#/$defs/EvidenceVerification"
+            },
+            "verified_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verified_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "item_id",
+            "execution_id",
+            "candidate_epoch",
+            "candidate_sha",
+            "kind",
+            "source",
+            "check_key",
+            "external_ref",
+            "uri",
+            "sha256",
+            "conclusion",
+            "metadata",
+            "verification",
+            "provider_subject",
+            "provider_revision",
+            "verified_by",
+            "verified_at",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "EvidenceConclusion": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNKNOWN",
+            "INFO"
+          ],
+          "type": "string"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        },
+        "EvidenceVerification": {
+          "enum": [
+            "REPORTED",
+            "VERIFIED",
+            "REJECTED"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "独立VERIFIER及受信证据manager核验精确候选和提供方版本。",
+    "inputSchema": {
+      "$defs": {
+        "EvidenceVerification": {
+          "enum": [
+            "REPORTED",
+            "VERIFIED",
+            "REJECTED"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "source_check_ref": {
+          "type": "string"
+        },
+        "verification": {
+          "$ref": "#/$defs/EvidenceVerification"
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key",
+        "evidence_id",
+        "verification",
+        "source_check_ref",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_evidence_verify",
+    "outputSchema": {
+      "$defs": {
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/Evidence"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "Evidence": {
+          "additionalProperties": false,
+          "properties": {
+            "candidate_epoch": {
+              "type": "string"
+            },
+            "candidate_sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "check_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "conclusion": {
+              "$ref": "#/$defs/EvidenceConclusion"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "execution_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "external_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EvidenceKind"
+            },
+            "metadata": true,
+            "project_id": {
+              "type": "string"
+            },
+            "provider_revision": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider_subject": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "uri": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verification": {
+              "$ref": "#/$defs/EvidenceVerification"
+            },
+            "verified_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verified_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "item_id",
+            "execution_id",
+            "candidate_epoch",
+            "candidate_sha",
+            "kind",
+            "source",
+            "check_key",
+            "external_ref",
+            "uri",
+            "sha256",
+            "conclusion",
+            "metadata",
+            "verification",
+            "provider_subject",
+            "provider_revision",
+            "verified_by",
+            "verified_at",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "EvidenceConclusion": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNKNOWN",
+            "INFO"
+          ],
+          "type": "string"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        },
+        "EvidenceVerification": {
+          "enum": [
+            "REPORTED",
+            "VERIFIED",
+            "REJECTED"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "严格身份、fence、序号及当前安全策略核验后续租；过期或撤权不可复活。",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -332,7 +1065,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "首轮开发报告须由可信 Git 核验候选与路径；不明外部副作用保留待对账。",
+    "description": "开发报告核验候选和路径；验证报告必须满足最新独立可信证据；未知外部副作用保留待对账。",
     "inputSchema": {
       "$defs": {
         "DecisionOption": {
@@ -6172,7 +6905,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "真实领取首轮DEVELOP，当前可信Git及冻结+当前权限必须验证；其他阶段尚未启用。",
+    "description": "真实领取DEVELOP、VALIDATE和独立REVIEW候选；可信Git及冻结与当前安全要求均须核验。",
     "inputSchema": {
       "$defs": {
         "WorkPhase": {
@@ -7325,6 +8058,17 @@
             "base_sha": {
               "type": "string"
             },
+            "candidate_source_ref": {
+              "description": "候选创建时独立核验的开发引用；仅有候选时返回。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checkout_sha": {
+              "description": "实际工作区起点：开发基准或当前候选。",
+              "type": "string"
+            },
             "repository_url": {
               "type": "string"
             },
@@ -7339,6 +8083,8 @@
             "repository_url",
             "target_ref",
             "base_sha",
+            "checkout_sha",
+            "candidate_source_ref",
             "work_ref",
             "allowed_paths"
           ],

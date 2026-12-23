@@ -13,6 +13,7 @@ enum Action {
 pub struct LocalInvocation {
     pub database_path: PathBuf,
     pub trusted_git: Option<(String, PathBuf)>,
+    pub trusted_evidence_root: Option<PathBuf>,
     action: Action,
 }
 /// Parse local CLI and trusted launch environment. No identity comes from JSON-RPC arguments.
@@ -21,17 +22,17 @@ pub fn parse_local_invocation() -> Result<LocalInvocation, String> {
     let mut invocation=match args.as_slice(){
         [command,db,id,issuer,subject,display] if command=="provision-human"=>{
             if env::var("CO_PARTNER_LOCAL_OPERATOR").as_deref()!=Ok("1"){return Err("Explicit trusted local operator profile required.".into());}
-            LocalInvocation{database_path:db.into(),trusted_git:None,action:Action::Provision(LocalHuman{id:id.clone(),issuer:issuer.clone(),subject:subject.clone(),display_name:display.clone()})}
+            LocalInvocation{database_path:db.into(),trusted_git:None,trusted_evidence_root:None,action:Action::Provision(LocalHuman{id:id.clone(),issuer:issuer.clone(),subject:subject.clone(),display_name:display.clone()})}
         }
         [command,db,id,issuer,subject,display] if command=="provision-executor"=>{
             if env::var("CO_PARTNER_LOCAL_OPERATOR").as_deref()!=Ok("1"){return Err("Explicit trusted local operator profile required.".into());}
-            LocalInvocation{database_path:db.into(),trusted_git:None,action:Action::ProvisionExecutor(LocalExecutor{id:id.clone(),issuer:issuer.clone(),subject:subject.clone(),display_name:display.clone()})}
+            LocalInvocation{database_path:db.into(),trusted_git:None,trusted_evidence_root:None,action:Action::ProvisionExecutor(LocalExecutor{id:id.clone(),issuer:issuer.clone(),subject:subject.clone(),display_name:display.clone()})}
         }
         [command,db] if command=="serve-stdio"=>{
             if env::var("CO_PARTNER_LOCAL_STDIO").as_deref()!=Ok("1"){return Err("Explicit trusted local stdio profile required.".into());}
             let principal_id=env::var("CO_PARTNER_PRINCIPAL_ID").map_err(|_|"Missing provisioned principal ID.")?;
             let global_admin=match env::var("CO_PARTNER_LOCAL_ADMIN").as_deref(){Ok("1")=>true,Ok("0")|Err(_)=>false,_=>return Err("Invalid local admin setting.".into())};
-            LocalInvocation{database_path:db.into(),trusted_git:None,action:Action::Serve(LocalIdentity{principal_id,global_admin})}
+            LocalInvocation{database_path:db.into(),trusted_git:None,trusted_evidence_root:None,action:Action::Serve(LocalIdentity{principal_id,global_admin})}
         }
         _=>return Err("Usage: co-partner provision-human/provision-executor <db-file> <uuid> <issuer> <subject> <display> | serve-stdio <db-file>".into()),
     };
@@ -51,6 +52,11 @@ pub fn parse_local_invocation() -> Result<LocalInvocation, String> {
                 "Trusted Git configuration requires both URL and canonical local checkout.".into(),
             )
         }
+    };
+    invocation.trusted_evidence_root = match env::var("CO_PARTNER_TRUSTED_EVIDENCE_ROOT") {
+        Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+        Err(env::VarError::NotPresent) => None,
+        _ => return Err("Trusted evidence root configuration is invalid.".into()),
     };
     Ok(invocation)
 }

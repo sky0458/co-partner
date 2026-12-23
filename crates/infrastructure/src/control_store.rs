@@ -121,6 +121,36 @@ pub trait ControlTransaction: Send {
     ) -> ControlResult<Vec<(String, String, i64)>>;
     async fn live_count(&mut self, project: &str) -> ControlResult<i64>;
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool>;
+    async fn insert_evidence(&mut self, row: &EvidenceRow) -> ControlResult<()>;
+    async fn evidence_row(&mut self, project: &str, id: &str)
+        -> ControlResult<Option<EvidenceRow>>;
+    async fn update_evidence_verification(&mut self, row: &EvidenceRow) -> ControlResult<bool>;
+    async fn candidate_evidence(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<EvidenceRow>>;
+    async fn candidate_source(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+    ) -> ControlResult<Option<CandidateSource>>;
+    async fn contributor_ids(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+    ) -> ControlResult<Vec<String>>;
+    async fn reviewer_already_approved(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        reviewer: &str,
+    ) -> ControlResult<bool>;
     async fn insert_candidate(&mut self, row: &CandidateRow) -> ControlResult<()>;
     async fn end_execution(&mut self, row: &ExecutionRow) -> ControlResult<bool>;
     async fn update_reported_work(
@@ -509,6 +539,34 @@ fn execution_record(row: SqliteRow) -> ControlResult<ExecutionRow> {
         reconciliation_state
     )
 }
+fn evidence_record(row: SqliteRow) -> ControlResult<EvidenceRow> {
+    record!(
+        row,
+        EvidenceRow,
+        id,
+        project_id,
+        work_item_id,
+        execution_id,
+        candidate_epoch,
+        candidate_sha,
+        kind,
+        source,
+        check_key,
+        external_ref,
+        uri,
+        sha256,
+        conclusion,
+        metadata_json,
+        verification,
+        source_check_ref,
+        provider_subject,
+        provider_revision,
+        verified_by,
+        verified_at_ms,
+        created_by,
+        created_at_ms
+    )
+}
 fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
     record!(
         row,
@@ -785,6 +843,62 @@ impl ControlTransaction for SqliteControlTransaction {
     }
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_key=? AND released_at_ms IS NULL)").bind(key).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn insert_evidence(&mut self, r: &EvidenceRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO evidence(id,project_id,work_item_id,execution_id,candidate_epoch,candidate_sha,kind,source,check_key,external_ref,uri,sha256,conclusion,metadata_json,verification,source_check_ref,provider_subject,provider_revision,verified_by,verified_at_ms,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.execution_id).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.kind).bind(&r.source).bind(&r.check_key).bind(&r.external_ref).bind(&r.uri).bind(&r.sha256).bind(&r.conclusion).bind(&r.metadata_json).bind(&r.verification).bind(&r.source_check_ref).bind(&r.provider_subject).bind(r.provider_revision).bind(&r.verified_by).bind(r.verified_at_ms).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn evidence_row(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Option<EvidenceRow>> {
+        sqlx::query("SELECT * FROM evidence WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(evidence_record)
+            .transpose()
+    }
+    async fn update_evidence_verification(&mut self, r: &EvidenceRow) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE evidence SET verification=?,source_check_ref=?,provider_subject=?,provider_revision=?,verified_by=?,verified_at_ms=? WHERE project_id=? AND id=? AND verification='REPORTED'").bind(&r.verification).bind(&r.source_check_ref).bind(&r.provider_subject).bind(r.provider_revision).bind(&r.verified_by).bind(r.verified_at_ms).bind(&r.project_id).bind(&r.id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn candidate_evidence(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<EvidenceRow>> {
+        sqlx::query("SELECT * FROM evidence WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
+    }
+    async fn candidate_source(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+    ) -> ControlResult<Option<CandidateSource>> {
+        sqlx::query("SELECT c.sha,c.epoch,c.development_execution_id,c.created_by,e.work_ref FROM candidates c JOIN executions e ON e.project_id=c.project_id AND e.id=c.development_execution_id WHERE c.project_id=? AND c.work_item_id=? AND c.epoch=?").bind(project).bind(item).bind(epoch).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(|row|record!(row,CandidateSource,sha,epoch,development_execution_id,created_by,work_ref)).transpose()
+    }
+    async fn contributor_ids(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+    ) -> ControlResult<Vec<String>> {
+        sqlx::query_scalar("WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT d.depends_on_id FROM ancestors a JOIN work_item_dependencies d ON d.project_id=? AND d.run_id=? AND d.work_item_id=a.id) SELECT DISTINCT c.created_by FROM ancestors a JOIN candidates c ON c.project_id=? AND c.work_item_id=a.id ORDER BY c.created_by").bind(item).bind(project).bind(run).bind(project).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn reviewer_already_approved(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        reviewer: &str,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND reviewer_id=? AND verdict='APPROVE')").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn insert_candidate(&mut self, r: &CandidateRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO candidates(project_id,work_item_id,epoch,sha,development_execution_id,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(r.epoch).bind(&r.sha).bind(&r.development_execution_id).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;

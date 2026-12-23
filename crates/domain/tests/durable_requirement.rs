@@ -1690,6 +1690,7 @@ async fn actual_live_profile_and_policy_revocation_and_current_resource() {
 #[tokio::test]
 async fn report_develop_success_requires_real_scoped_candidate() {
     const EXECUTOR: &str = "00000000-0000-4000-8000-000000000005";
+    const VALIDATOR: &str = "00000000-0000-4000-8000-000000000006";
     let (dir, _store, domain) = fixture().await;
     let repo = private_test_dir();
     let path = repo.path();
@@ -1724,6 +1725,10 @@ async fn report_develop_success_requires_real_scoped_candidate() {
     let domain = domain.with_trusted_git(Arc::new(
         co_partner_infrastructure::LocalGitManager::new(p.repository_url.clone(), path.into())
             .unwrap(),
+    ));
+    let evidence_dir = private_test_dir();
+    let domain = domain.with_trusted_evidence(Arc::new(
+        co_partner_infrastructure::LocalEvidenceManager::new(evidence_dir.path().into()).unwrap(),
     ));
     domain
         .provision_local_executor(LocalExecutor {
@@ -1765,6 +1770,80 @@ async fn report_develop_success_requires_real_scoped_candidate() {
                 expected_revision: "1".into(),
                 principal_id: EXECUTOR.into(),
                 roles: vec![ProjectRole::Developer],
+                enabled: true,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    domain
+        .provision_local_executor(LocalExecutor {
+            id: VALIDATOR.into(),
+            issuer: "test-issuer".into(),
+            subject: "validator".into(),
+            display_name: "validator".into(),
+        })
+        .await
+        .unwrap();
+    domain
+        .executor_register(
+            &auth(ADMIN, true),
+            ExecutorRegister {
+                principal_id: VALIDATOR.into(),
+                idempotency_key: key(711),
+                engine: "test-engine".into(),
+                model_label: None,
+                capabilities: vec!["validate".into(), "review".into()],
+                enabled: true,
+                expected_revision: None,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    domain
+        .project_member_set(
+            &auth(OWNER, false),
+            ProjectMemberSet {
+                project_id: project.id.clone(),
+                idempotency_key: key(712),
+                expected_revision: "2".into(),
+                principal_id: VALIDATOR.into(),
+                roles: vec![
+                    ProjectRole::Validator,
+                    ProjectRole::Verifier,
+                    ProjectRole::Reviewer,
+                ],
+                enabled: true,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    domain
+        .project_member_set(
+            &auth(OWNER, false),
+            ProjectMemberSet {
+                project_id: project.id.clone(),
+                idempotency_key: key(713),
+                expected_revision: "3".into(),
+                principal_id: STRANGER.into(),
+                roles: vec![ProjectRole::Verifier],
+                enabled: true,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    domain
+        .project_member_set(
+            &auth(OWNER, false),
+            ProjectMemberSet {
+                project_id: project.id.clone(),
+                idempotency_key: key(714),
+                expected_revision: "4".into(),
+                principal_id: EXECUTOR.into(),
+                roles: vec![ProjectRole::Developer, ProjectRole::Reviewer],
                 enabled: true,
                 reason: "maintenance".into(),
             },
@@ -1905,7 +1984,7 @@ async fn report_develop_success_requires_real_scoped_candidate() {
         .await
         .unwrap();
     assert_eq!(reported.result.work_item.phase, WorkPhase::Validate);
-    assert_eq!(reported.result.work_item.candidate_sha, Some(good));
+    assert_eq!(reported.result.work_item.candidate_sha, Some(good.clone()));
     assert_eq!(reported.result.execution.state, ExecutionState::Succeeded);
     assert_eq!(
         domain
@@ -1916,6 +1995,140 @@ async fn report_develop_success_requires_real_scoped_candidate() {
     );
     let occupied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL").bind(&assignment.execution.id).fetch_one(&pool).await.unwrap();
     assert_eq!(occupied, 0);
+    let validator = domain
+        .work_item_claim(
+            &auth(VALIDATOR, false),
+            WorkItemClaim {
+                project_id: project.id.clone(),
+                idempotency_key: key(715),
+                work_item_id: Some(reported.result.work_item.id.clone()),
+                phase: Some(WorkPhase::Validate),
+                capabilities: None,
+                lease_seconds: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let ClaimResult::Claimed {
+        assignment: val, ..
+    } = validator
+    else {
+        panic!("actual VALIDATE claim required");
+    };
+    assert_eq!(val.workspace_spec.checkout_sha, good);
+    let verify_report = ExecutionReport {
+        project_id: project.id.clone(),
+        idempotency_key: key(716),
+        execution_id: val.execution.id.clone(),
+        fence: val.execution.fence.clone(),
+        outcome: ReportOutcome::Succeeded,
+        summary: "completed".into(),
+        external_ref: None,
+        candidate_sha: Some(good.clone()),
+        evidence_ids: vec![],
+        failure_code: None,
+        decision_request: None,
+    };
+    assert_eq!(
+        domain
+            .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceRequired
+    );
+    let outcomes = [
+        (2, EvidenceConclusion::Fail, "FAIL"),
+        (1, EvidenceConclusion::Pass, "PASS"),
+        (3, EvidenceConclusion::Pass, "PASS"),
+    ];
+    for (i, (revision, conclusion, label)) in outcomes.into_iter().enumerate() {
+        let evidence = domain
+            .evidence_add(
+                &auth(VALIDATOR, false),
+                EvidenceAdd {
+                    project_id: project.id.clone(),
+                    idempotency_key: key(720 + i as u32),
+                    execution_id: val.execution.id.clone(),
+                    fence: val.execution.fence.clone(),
+                    kind: EvidenceKind::Test,
+                    source: "trusted-validator".into(),
+                    check_key: Some("test".into()),
+                    external_ref: None,
+                    uri: None,
+                    sha256: None,
+                    conclusion,
+                    metadata: None,
+                    candidate_sha: Some(good.clone()),
+                },
+            )
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(evidence.verification, EvidenceVerification::Reported);
+        let reference = format!("check-{i}");
+        let record = serde_json::json!({"repository_url":project.repository_url,"project_id":project.id,"work_item_id":val.work_item.id,"candidate_sha":good,"candidate_epoch":1,"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":label,"sha256":null,"provider_revision":revision});
+        use std::os::unix::fs::PermissionsExt;
+        let file = evidence_dir.path().join(format!("{reference}.json"));
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let command = EvidenceVerify {
+            project_id: project.id.clone(),
+            idempotency_key: key(730 + i as u32),
+            evidence_id: evidence.id.clone(),
+            verification: EvidenceVerification::Verified,
+            source_check_ref: reference,
+            reason: "maintenance".into(),
+        };
+        assert_eq!(
+            domain
+                .evidence_verify(&auth(VALIDATOR, false), command.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Forbidden
+        );
+        let verified = domain
+            .evidence_verify(&auth(STRANGER, false), command)
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(verified.verification, EvidenceVerification::Verified);
+        assert_eq!(verified.provider_revision, Some(revision.to_string()));
+        if i < 2 {
+            assert_eq!(
+                domain
+                    .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::EvidenceRequired
+            );
+        }
+    }
+    let reviewed = domain
+        .execution_report(&auth(VALIDATOR, false), verify_report)
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(reviewed.work_item.phase, WorkPhase::Review);
+    let contributor = domain
+        .work_item_claim(
+            &auth(EXECUTOR, false),
+            WorkItemClaim {
+                project_id: project.id.clone(),
+                idempotency_key: key(740),
+                work_item_id: Some(reviewed.work_item.id.clone()),
+                phase: Some(WorkPhase::Review),
+                capabilities: None,
+                lease_seconds: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    assert!(matches!(contributor, ClaimResult::NotClaimed { .. }));
     let req = domain
         .requirement_create(&auth(OWNER, false), requirement_command(&project.id, 707))
         .await
@@ -1981,10 +2194,11 @@ async fn report_develop_success_requires_real_scoped_candidate() {
         .unwrap()
         .result;
     assert_eq!(pending.work_item.state, WorkState::Blocked);
-    assert_eq!(
-        pending.execution.external_ref.as_deref(),
-        Some("provider-job-1")
-    );
+    assert!(pending
+        .execution
+        .external_ref
+        .as_ref()
+        .is_some_and(|r| r.starts_with("unverified-sha256:") && !r.contains("provider-job-1")));
     let occupied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL").bind(&second.execution.id).fetch_one(&pool).await.unwrap();
     assert_eq!(occupied, 1);
     pool.close().await;

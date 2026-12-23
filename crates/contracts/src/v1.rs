@@ -699,6 +699,10 @@ pub struct WorkspaceSpec {
     pub repository_url: String,
     pub target_ref: String,
     pub base_sha: String,
+    /// 实际工作区起点：开发基准或当前候选。
+    pub checkout_sha: String,
+    /// 候选创建时独立核验的开发引用；仅有候选时返回。
+    pub candidate_source_ref: Option<String>,
     pub work_ref: String,
     pub allowed_paths: Vec<String>,
 }
@@ -785,6 +789,72 @@ pub struct ExecutionReportResult {
     pub execution: Execution,
     pub work_item: WorkItem,
     pub decision: Option<Value>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceConclusion {
+    Pass,
+    Fail,
+    Unknown,
+    Info,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EvidenceVerification {
+    Reported,
+    Verified,
+    Rejected,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceAdd {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub execution_id: String,
+    pub fence: String,
+    pub kind: EvidenceKind,
+    pub source: String,
+    pub check_key: Option<String>,
+    pub external_ref: Option<String>,
+    pub uri: Option<String>,
+    pub sha256: Option<String>,
+    pub conclusion: EvidenceConclusion,
+    pub metadata: Option<Value>,
+    pub candidate_sha: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceVerify {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub evidence_id: String,
+    pub verification: EvidenceVerification,
+    pub source_check_ref: String,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub id: String,
+    pub project_id: String,
+    pub item_id: String,
+    pub execution_id: Option<String>,
+    pub candidate_epoch: String,
+    pub candidate_sha: Option<String>,
+    pub kind: EvidenceKind,
+    pub source: String,
+    pub check_key: Option<String>,
+    pub external_ref: Option<String>,
+    pub uri: Option<String>,
+    pub sha256: Option<String>,
+    pub conclusion: EvidenceConclusion,
+    pub metadata: Value,
+    pub verification: EvidenceVerification,
+    pub provider_subject: Option<String>,
+    pub provider_revision: Option<String>,
+    pub verified_by: Option<String>,
+    pub verified_at: Option<String>,
+    pub created_at: String,
 }
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
@@ -938,12 +1008,45 @@ pub mod records {
         pub reconciliation_state: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CandidateSource {
+        pub sha: String,
+        pub epoch: i64,
+        pub development_execution_id: String,
+        pub created_by: String,
+        pub work_ref: String,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct CandidateRow {
         pub project_id: String,
         pub work_item_id: String,
         pub epoch: i64,
         pub sha: String,
         pub development_execution_id: String,
+        pub created_by: String,
+        pub created_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EvidenceRow {
+        pub id: String,
+        pub project_id: String,
+        pub work_item_id: String,
+        pub execution_id: Option<String>,
+        pub candidate_epoch: i64,
+        pub candidate_sha: Option<String>,
+        pub kind: String,
+        pub source: String,
+        pub check_key: Option<String>,
+        pub external_ref: Option<String>,
+        pub uri: Option<String>,
+        pub sha256: Option<String>,
+        pub conclusion: String,
+        pub metadata_json: String,
+        pub verification: String,
+        pub source_check_ref: Option<String>,
+        pub provider_subject: Option<String>,
+        pub provider_revision: Option<i64>,
+        pub verified_by: Option<String>,
+        pub verified_at_ms: Option<i64>,
         pub created_by: String,
         pub created_at_ms: i64,
     }

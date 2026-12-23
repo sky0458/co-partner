@@ -27,3 +27,8 @@ pub use control_store::{ControlStore, ControlTransaction, SummaryFacts};
 
 mod git_manager;
 pub use git_manager::{BaseProof, CandidateProof, LocalGitManager, TrustedGit};
+
+mod evidence_manager;
+pub use evidence_manager::{
+    EvidenceExpectation, EvidenceProof, LocalEvidenceManager, TrustedEvidence,
+};
