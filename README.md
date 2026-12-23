@@ -2,7 +2,12 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. This is not yet an operational MCP server. The initial durable project/requirement command slice is real; no live execution-tool invocation, operational MCP transport, task leasing, or automated delivery is available.
+> Early development. Real local MCP stdio with SQLite is available for five of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+
+## Version 0.1.3 — 2026-12-24
+- RMCP 3.17.0 原生 JSON-RPC stdio 握手与五个真实工具，独立客户端跨进程验证 SQLite 幂等原始完整回执。
+- 启动检查拒绝伪装 SQLite 内建前缀的触发器，需求版本保留未修改验收项 ID。
+- 仅可信本地 OS 启动配置；非远程认证配置。
 
 ## Version 0.1.2 — 2026-12-23
 - 原生 SQLite 项目注册/查询、需求创建/不可变版本更新/查询五个 Domain 命令；身份/项目授权、幂等和审计同事务，32 个 barrier 并发更新同一 revision 只允许一个成功。
@@ -51,4 +56,16 @@ cargo test --workspace
 python3 scripts/data_dictionary.py --check
 ```
 
-A server start command will be added only once the actual MCP server and persistent database adapter exist.
+## Local development MCP stdio
+
+Use an absolute database path in a private OS-account directory. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Production remote authentication remains unimplemented.
+
+```sh
+cargo build --locked -p co-partner-bootstrap
+# Local operator provisions an enabled principal; choose your own UUID.
+CO_PARTNER_LOCAL_OPERATOR=1 target/debug/co-partner provision-human /absolute/private/co-partner.sqlite 12345678-1234-4234-8234-123456789abc local operator Operator
+CO_PARTNER_LOCAL_STDIO=1 CO_PARTNER_PRINCIPAL_ID=12345678-1234-4234-8234-123456789abc CO_PARTNER_LOCAL_ADMIN=1 target/debug/co-partner serve-stdio /absolute/private/co-partner.sqlite
+python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
+```
+
+Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented five tools are `project_register`, `project_get`, `requirement_create`, `requirement_update` and `requirement_get`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).

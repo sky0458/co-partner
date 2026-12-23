@@ -113,7 +113,7 @@ impl SqliteRepository {
             .fetch_one(&mut *conn)
             .await?;
         let table_count = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT IN ('_sqlx_migrations','sqlite_sequence','sqlite_stat1','sqlite_stat4')",
         ).fetch_one(&mut *conn).await?;
         let journal_mode = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&mut *conn)
@@ -142,8 +142,8 @@ impl SqliteRepository {
         // foreign keys, table checks, or unexpected triggers/views.
         let rows = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema
-            WHERE tbl_name <> '_sqlx_migrations' AND tbl_name <> 'sqlite_sequence'
-            AND (name NOT LIKE 'sqlite_%' OR name LIKE 'sqlite_autoindex_%')
+            WHERE NOT (type='table' AND name=tbl_name AND name IN ('_sqlx_migrations','sqlite_sequence','sqlite_stat1','sqlite_stat4'))
+            AND NOT (type='index' AND name='sqlite_autoindex__sqlx_migrations_1' AND tbl_name='_sqlx_migrations' AND sql IS NULL)
             ORDER BY type COLLATE BINARY,name COLLATE BINARY",
         )
         .fetch_all(&mut *conn)

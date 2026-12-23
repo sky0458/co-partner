@@ -1,0 +1,46 @@
+//! Explicit trusted-operating-system local process profile. No remote authentication claims.
+use crate::mcp::{serve_stdio, LocalIdentity};
+use co_partner_contracts::v1::LocalHuman;
+use co_partner_service::ControlService;
+use std::{env, path::PathBuf};
+
+enum Action {
+    Provision(LocalHuman),
+    Serve(LocalIdentity),
+}
+/// Local entry invocation; composition root only reads the database path to wire dependencies.
+pub struct LocalInvocation {
+    pub database_path: PathBuf,
+    action: Action,
+}
+/// Parse local CLI and trusted launch environment. No identity comes from JSON-RPC arguments.
+pub fn parse_local_invocation() -> Result<LocalInvocation, String> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let invocation=match args.as_slice(){
+        [command,db,id,issuer,subject,display] if command=="provision-human"=>{
+            if env::var("CO_PARTNER_LOCAL_OPERATOR").as_deref()!=Ok("1"){return Err("Explicit trusted local operator profile required.".into());}
+            LocalInvocation{database_path:db.into(),action:Action::Provision(LocalHuman{id:id.clone(),issuer:issuer.clone(),subject:subject.clone(),display_name:display.clone()})}
+        }
+        [command,db] if command=="serve-stdio"=>{
+            if env::var("CO_PARTNER_LOCAL_STDIO").as_deref()!=Ok("1"){return Err("Explicit trusted local stdio profile required.".into());}
+            let principal_id=env::var("CO_PARTNER_PRINCIPAL_ID").map_err(|_|"Missing provisioned principal ID.")?;
+            let global_admin=match env::var("CO_PARTNER_LOCAL_ADMIN").as_deref(){Ok("1")=>true,Ok("0")|Err(_)=>false,_=>return Err("Invalid local admin setting.".into())};
+            LocalInvocation{database_path:db.into(),action:Action::Serve(LocalIdentity{principal_id,global_admin})}
+        }
+        _=>return Err("Usage: co-partner provision-human <db-file> <uuid> <issuer> <subject> <display> | serve-stdio <db-file>".into()),
+    };
+    if !invocation.database_path.is_absolute() {
+        return Err("Use an explicit absolute local SQLite database path.".into());
+    }
+    Ok(invocation)
+}
+/// Execute the selected local entry use case through Service.
+pub async fn run_local(invocation: LocalInvocation, service: ControlService) -> Result<(), String> {
+    match invocation.action {
+        Action::Provision(human) => service
+            .provision_local_human(human)
+            .await
+            .map_err(|_| "Trusted provisioning was rejected.".into()),
+        Action::Serve(identity) => serve_stdio(service, identity).await,
+    }
+}

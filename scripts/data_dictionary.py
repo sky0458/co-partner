@@ -302,8 +302,8 @@ def schema_fingerprint(source):
         conn.executescript(source)
         digest = hashlib.sha256()
         rows = conn.execute("""SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema
-            WHERE tbl_name <> '_sqlx_migrations' AND tbl_name <> 'sqlite_sequence'
-            AND (name NOT LIKE 'sqlite_%' OR name LIKE 'sqlite_autoindex_%')
+            WHERE NOT (type='table' AND name=tbl_name AND name IN ('_sqlx_migrations','sqlite_sequence','sqlite_stat1','sqlite_stat4'))
+            AND NOT (type='index' AND name='sqlite_autoindex__sqlx_migrations_1' AND tbl_name='_sqlx_migrations' AND sql IS NULL)
             ORDER BY type COLLATE BINARY,name COLLATE BINARY""")
         for row in rows:
             for value in row:

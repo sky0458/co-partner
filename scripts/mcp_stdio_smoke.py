@@ -1,0 +1,157 @@
+"""Real MCP JSON-RPC subprocess interoperability; only an isolated SQLite file."""
+from pathlib import Path
+import argparse
+import json
+import os
+import queue
+import subprocess
+import tempfile
+import threading
+
+ADMIN = "00000000-0000-4000-8000-000000000001"
+OWNER = "00000000-0000-4000-8000-000000000002"
+STRANGER = "00000000-0000-4000-8000-000000000003"
+SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
+TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
+         "co_partner_requirement_update", "co_partner_requirement_get"}
+
+class Client:
+    def __init__(self, binary, db, identity, admin=False):
+        env = os.environ.copy()
+        env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
+                   CO_PARTNER_LOCAL_ADMIN="1" if admin else "0")
+        self.process = subprocess.Popen([binary, "serve-stdio", db], env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        self.responses = queue.Queue()
+        self.ids = 0
+        threading.Thread(target=self._read, daemon=True).start()
+        initialized = self.request("initialize", {"protocolVersion": "2025-11-25",
+            "capabilities": {}, "clientInfo": {"name":"independent-python-wire-probe","version":"1"}})
+        assert initialized["result"]["serverInfo"]["name"] == "co-partner", initialized
+        assert initialized["result"]["protocolVersion"] == "2025-11-25", initialized
+        self.send({"jsonrpc":"2.0","method":"notifications/initialized"})
+    def _read(self):
+        for line in self.process.stdout:
+            try:
+                self.responses.put(json.loads(line))
+            except json.JSONDecodeError:
+                self.responses.put({"unexpected_stdout":line})
+        self.responses.put({"eof":True})
+    def send(self, msg):
+        self.process.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+    def request(self, method, params=None):
+        self.ids += 1
+        msg={"jsonrpc":"2.0","id":self.ids,"method":method}
+        if params is not None: msg["params"]=params
+        self.send(msg)
+        while True:
+            response=self.responses.get(timeout=15)
+            assert not ("unexpected_stdout" in response or "eof" in response), response
+            if response.get("id")==self.ids:
+                return response
+    def tool(self, name, args):
+        response=self.request("tools/call",{"name": name, "arguments":args})
+        assert "result" in response,response
+        result=response["result"]
+        envelope=result["structuredContent"]
+        assert result["isError"] != envelope["ok"]
+        assert json.loads(result["content"][0]["text"])==envelope
+        assert envelope["api_version"]=="1" and envelope["request_id"] and envelope["server_time"]
+        return envelope
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise
+        assert self.process.returncode==0,self.process.stderr.read()
+    def __enter__(self): return self
+    def __exit__(self,*_): self.close()
+
+def key(n): return "wire-test-"+str(n).zfill(20)
+
+def policy():
+    return {
+        "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
+        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":3,
+        "max_failed_attempts_per_item":10,
+        "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
+        "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
+        "validation":{"required":[{"check_key":"test","kind":"TEST","allowed_sources":["trusted-validator"]}]},
+        "review":{"min_distinct_approvals":1,"blocking_severities":["BLOCKER","HIGH"],"independent":True},
+        "delivery":{"allowed_modes":["MANUAL_ACCEPT"],"require_owner_authorization":True},
+        "resource_policy":{"require_isolated_worktree":True,"exclusive_keys":[]}
+    }
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--write-snapshot",action="store_true")
+    args=parser.parse_args()
+    binary=str(Path(args.binary).resolve())
+    with tempfile.TemporaryDirectory() as temp:
+        db=str(Path(temp)/"mcp-test.db")
+        env=os.environ.copy()
+        env["CO_PARTNER_LOCAL_OPERATOR"]="1"
+        for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger")]:
+            subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
+        registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
+            "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
+            "owner_principal_id":OWNER,"policy":policy()}
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            tools=admin.request("tools/list")["result"]["tools"]
+            assert set(t["name"] for t in tools)==TOOLS
+            for tool in tools:
+                assert tool["inputSchema"]["additionalProperties"] is False
+                assert "outputSchema" in tool
+                assert tool["annotations"]["readOnlyHint"] is not None
+            snapshot=json.dumps(sorted(tools,key=lambda t:t["name"]),ensure_ascii=False,indent=2,sort_keys=True)+"\n"
+            if args.write_snapshot: SNAPSHOT.write_text(snapshot)
+            else: assert SNAPSHOT.read_text()==snapshot,"tool schema snapshot drift"
+            registered=admin.tool("co_partner_project_register",registration)
+            assert registered["ok"],registered
+            project=registered["result"]["project"]["id"]
+            denied=admin.tool("co_partner_project_get",{"project_id":project})
+            assert denied["error"]["code"]=="NOT_FOUND"
+            unknown=admin.request("tools/call",{"name":"co_partner_unknown","arguments":{}})
+            assert unknown["error"]["code"]==-32601
+        # A new process repeats the same authorized mutation after a clean disconnect.
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            assert admin.tool("co_partner_project_register",registration)==registered
+        content={"project_id":project,"idempotency_key":key(2),"external_ref":"wire-1",
+            "title":"需求","body_markdown":"# 中文\n原文", "acceptance_criteria":[{"id":"c1","text":"不改原文"}]}
+        with Client(binary,db,OWNER) as owner:
+            created=owner.tool("co_partner_requirement_create",content)
+            assert created["ok"],created
+            assert created["result"]["version"]["body_markdown"]=="# 中文\n原文"
+            req=created["result"]["requirement"]["id"]
+            forged=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req,"actor_id":ADMIN})
+            assert forged["error"]["code"]=="INVALID_ARGUMENT"
+            summary=owner.tool("co_partner_project_get",{"project_id":project})
+            assert summary["result"]["status_summary"]["requirements_by_status"]["DRAFT"]==1
+        with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_requirement_create",content)==created
+            seen=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
+            assert seen["result"]==created["result"]
+            conflict=owner.tool("co_partner_requirement_create",{**content,"title":"异参"})
+            assert conflict["error"]["code"]=="IDEMPOTENCY_CONFLICT"
+            update={**content,"idempotency_key":key(3),"expected_revision":"1","requirement_id":req,
+                    "title":"新需求", "reason":"测试更新"}
+            del update["external_ref"]
+            changed=owner.tool("co_partner_requirement_update",update)
+            assert changed["ok"],changed
+            assert changed["result"]["version"]["version"]=="2"
+            assert owner.tool("co_partner_requirement_update",update)==changed
+            stale=owner.tool("co_partner_requirement_update",{**update,"idempotency_key":key(4)})
+            assert stale["error"]["code"]=="REVISION_CONFLICT"
+        with Client(binary,db,STRANGER) as stranger:
+            denied=stranger.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
+            assert denied["error"]["code"]=="NOT_FOUND"
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 5 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+
+if __name__=="__main__":
+    main()

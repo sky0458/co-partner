@@ -27,12 +27,37 @@ impl ControlDomain {
         Self { store }
     }
 
+    /// Trusted local deployment bootstrap, never registered as an MCP tool.
+    pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
+        if !canonical_uuid(&human.id) {
+            return Err(invalid("principal_id"));
+        }
+        bounded_nonempty(&human.issuer, 1024, "issuer")?;
+        bounded_nonempty(&human.subject, 1024, "subject")?;
+        bounded_nonempty(&human.display_name, 1024, "display_name")?;
+        self.store
+            .provision_human(
+                &human.id,
+                &human.issuer,
+                &human.subject,
+                &human.display_name,
+            )
+            .await
+    }
+
+    /// Verify a locally supplied, already-provisioned principal before accepting protocol traffic.
+    pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
+        let mut tx = self.store.begin_read().await?;
+        authenticate(&mut *tx, actor).await?;
+        tx.commit().await
+    }
+
     /// Register a new project, policy v1 and its owner atomically.
     pub async fn project_register(
         &self,
         actor: &AuthContext,
         input: ProjectRegister,
-    ) -> ControlResult<ProjectResult> {
+    ) -> ControlResult<ApiSuccess<ProjectResult>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
         if !actor.global_admin {
@@ -97,9 +122,9 @@ impl ControlDomain {
             "PROJECT_REGISTERED",
             json!({"policy_version":"1"}),
         );
-        context.finish(&mut *tx, &result, event).await?;
+        let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
-        Ok(result)
+        Ok(response)
     }
 
     /// Return a project only to its presently authorized members, even for a global administrator.
@@ -130,7 +155,7 @@ impl ControlDomain {
         &self,
         actor: &AuthContext,
         input: RequirementCreate,
-    ) -> ControlResult<RequirementResult> {
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
         key(&input.idempotency_key)?;
@@ -176,9 +201,9 @@ impl ControlDomain {
             "REQUIREMENT_CREATED",
             json!({"version":"1","revision":"1"}),
         );
-        context.finish(&mut *tx, &result, event).await?;
+        let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
-        Ok(result)
+        Ok(response)
     }
 
     /// Atomically CAS the head and append a new version, provided no run is nonterminal.
@@ -186,7 +211,7 @@ impl ControlDomain {
         &self,
         actor: &AuthContext,
         input: RequirementUpdate,
-    ) -> ControlResult<RequirementResult> {
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
         key(&input.idempotency_key)?;
@@ -224,6 +249,9 @@ impl ControlDomain {
             .version(&row.project_id, &row.id, row.head_version)
             .await?
             .ok_or_else(internal)?;
+        let old_criteria: Vec<AcceptanceCriterion> =
+            serde_json::from_str(&prior.acceptance_json).map_err(|_| internal())?;
+        stable_criteria(&old_criteria, &input.acceptance_criteria)?;
         let priority = input
             .priority
             .unwrap_or(u8::try_from(prior.priority).map_err(|_| internal())?);
@@ -251,9 +279,9 @@ impl ControlDomain {
             "REQUIREMENT_UPDATED",
             json!({"version":row.head_version.to_string(),"revision":row.revision.to_string()}),
         );
-        context.finish(&mut *tx, &result, event).await?;
+        let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
-        Ok(result)
+        Ok(response)
     }
 
     /// Retrieve current or explicitly requested immutable content and its matching run.
@@ -476,7 +504,7 @@ impl<'a> WriteContext<'a> {
     async fn replay<T: DeserializeOwned>(
         &self,
         tx: &mut dyn ControlTransaction,
-    ) -> ControlResult<Option<T>> {
+    ) -> ControlResult<Option<ApiSuccess<T>>> {
         let Some(row) = tx
             .receipt(&self.actor.principal_id, self.scope(), self.tool, self.key)
             .await?
@@ -489,9 +517,12 @@ impl<'a> WriteContext<'a> {
                 "The idempotency key is already bound to different parameters.",
             ));
         }
-        serde_json::from_str(&row.result_json)
-            .map(Some)
-            .map_err(|_| internal())
+        let response: ApiSuccess<T> =
+            serde_json::from_str(&row.result_json).map_err(|_| internal())?;
+        if !response.ok || response.api_version != "1" {
+            return Err(internal());
+        }
+        Ok(Some(response))
     }
     fn event(&self, project: &str, kind: &str, id: &str, event: &str, payload: Value) -> EventRow {
         EventRow {
@@ -508,9 +539,16 @@ impl<'a> WriteContext<'a> {
     async fn finish<T: Serialize>(
         &self,
         tx: &mut dyn ControlTransaction,
-        result: &T,
+        result: T,
         event: EventRow,
-    ) -> ControlResult<()> {
+    ) -> ControlResult<ApiSuccess<T>> {
+        let response = ApiSuccess {
+            api_version: "1".into(),
+            request_id: self.actor.request_id.clone(),
+            server_time: dt(self.now)?,
+            ok: true,
+            result,
+        };
         tx.insert_event(&event).await?;
         let row = ReceiptRow {
             principal_id: self.actor.principal_id.clone(),
@@ -519,10 +557,11 @@ impl<'a> WriteContext<'a> {
             tool_name: self.tool.into(),
             idempotency_key: self.key.into(),
             request_sha256: self.hash.clone(),
-            result_json: canonical(result)?,
+            result_json: canonical(&response)?,
             created_at_ms: self.now,
         };
-        tx.insert_receipt(&row).await
+        tx.insert_receipt(&row).await?;
+        Ok(response)
     }
 }
 
@@ -641,6 +680,33 @@ fn validate_policy(p: &Policy) -> ControlResult<()> {
             return Err(invalid("validation.kind"));
         }
         distinct_labels(&check.allowed_sources, "allowed_sources")?;
+    }
+    Ok(())
+}
+
+// For each unchanged text, retain the IDs of the corresponding unchanged criteria.
+// The multiset approach permits a genuinely added/removed duplicate text while
+// rejecting silent renaming or swapping the IDs of otherwise unchanged entries.
+fn stable_criteria(old: &[AcceptanceCriterion], new: &[AcceptanceCriterion]) -> ControlResult<()> {
+    let mut previous: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut next: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for criterion in old {
+        previous
+            .entry(&criterion.text)
+            .or_default()
+            .insert(&criterion.id);
+    }
+    for criterion in new {
+        next.entry(&criterion.text)
+            .or_default()
+            .insert(&criterion.id);
+    }
+    for (text, ids) in previous {
+        if let Some(new_ids) = next.get(text) {
+            if ids.intersection(new_ids).count() < ids.len().min(new_ids.len()) {
+                return Err(invalid("acceptance_criteria.id"));
+            }
+        }
     }
     Ok(())
 }

@@ -91,7 +91,7 @@ async fn register_and_replay_without_membership_bypass() {
             .code,
         ErrorCode::IdempotencyConflict
     );
-    let id = registered.project.id;
+    let id = registered.result.project.id;
     assert_eq!(
         domain
             .project_get(&auth(ADMIN, true), &id)
@@ -117,16 +117,23 @@ async fn draft_persists_and_replay_survives_restart() {
         .project_register(&auth(ADMIN, true), project_command(1))
         .await
         .unwrap()
+        .result
         .project;
     let command = requirement_command(&project.id, 2);
     let created = domain
         .requirement_create(&auth(OWNER, false), command.clone())
         .await
         .unwrap();
-    assert_eq!(created.requirement.derived_status, RequirementStatus::Draft);
-    assert_eq!(created.requirement.head_version, "1");
-    assert_eq!(created.requirement.revision, "1");
-    assert_eq!(created.version.body_markdown, "# 需求\n必须保存原始内容。");
+    assert_eq!(
+        created.result.requirement.derived_status,
+        RequirementStatus::Draft
+    );
+    assert_eq!(created.result.requirement.head_version, "1");
+    assert_eq!(created.result.requirement.revision, "1");
+    assert_eq!(
+        created.result.version.body_markdown,
+        "# 需求\n必须保存原始内容。"
+    );
     assert_eq!(
         domain
             .requirement_create(&auth(STRANGER, false), command.clone())
@@ -143,7 +150,13 @@ async fn draft_persists_and_replay_survives_restart() {
     let domain = ControlDomain::new(Arc::new(reopened));
     assert_eq!(
         domain
-            .requirement_create(&auth(OWNER, false), command)
+            .requirement_create(
+                &AuthContext {
+                    request_id: "retry-request".into(),
+                    ..auth(OWNER, false)
+                },
+                command
+            )
             .await
             .unwrap(),
         created
@@ -154,14 +167,14 @@ async fn draft_persists_and_replay_survives_restart() {
                 &auth(OWNER, false),
                 RequirementGet {
                     project_id: project.id,
-                    requirement_id: created.requirement.id.clone(),
+                    requirement_id: created.result.requirement.id.clone(),
                     version: None,
                     run_id: None
                 },
             )
             .await
             .unwrap(),
-        created
+        created.result
     );
 }
 #[tokio::test]
@@ -171,6 +184,7 @@ async fn rollback_if_audit_write_fails() {
         .project_register(&auth(ADMIN, true), project_command(1))
         .await
         .unwrap()
+        .result
         .project;
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db"));
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -212,6 +226,7 @@ async fn version_cas_has_one_winner() {
         .project_register(&auth(ADMIN, true), project_command(1))
         .await
         .unwrap()
+        .result
         .project;
     let original = domain
         .requirement_create(&auth(OWNER, false), requirement_command(&p.id, 2))
@@ -223,7 +238,7 @@ async fn version_cas_has_one_winner() {
         let d = domain.clone();
         let b = barrier.clone();
         let p = p.id.clone();
-        let id = original.requirement.id.clone();
+        let id = original.result.requirement.id.clone();
         joins.push(tokio::spawn(async move {
             let command = RequirementUpdate {
                 project_id: p,
@@ -247,8 +262,8 @@ async fn version_cas_has_one_winner() {
         match join.await.unwrap() {
             Ok(result) => {
                 winners += 1;
-                assert_eq!(result.requirement.revision, "2");
-                assert_eq!(result.version.version, "2");
+                assert_eq!(result.result.requirement.revision, "2");
+                assert_eq!(result.result.version.version, "2");
             }
             Err(err) => assert_eq!(err.code, ErrorCode::RevisionConflict),
         }
@@ -259,12 +274,78 @@ async fn version_cas_has_one_winner() {
             &auth(OWNER, false),
             RequirementGet {
                 project_id: p.id,
-                requirement_id: original.requirement.id.clone(),
+                requirement_id: original.result.requirement.id.clone(),
                 version: Some("1".into()),
                 run_id: None,
             },
         )
         .await
         .unwrap();
-    assert_eq!(history.version, original.version);
+    assert_eq!(history.version, original.result.version);
+}
+
+#[tokio::test]
+async fn durable_receipt_retains_response_metadata() {
+    let (dir, _store, domain) = fixture().await;
+    let project = domain
+        .project_register(&auth(ADMIN, true), project_command(1))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let command = requirement_command(&project.id, 2);
+    domain
+        .requirement_create(&auth(OWNER, false), command)
+        .await
+        .unwrap();
+    let conn = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+        )
+        .await
+        .unwrap();
+    let json_text=sqlx::query_scalar::<_,String>("SELECT result_json FROM idempotency_receipts WHERE tool_name='co_partner_requirement_create'").fetch_one(&conn).await.unwrap();
+    let result: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(result["request_id"], "test-request");
+    assert!(result["server_time"].as_str().is_some());
+    assert_eq!(result["api_version"], "1");
+    assert_eq!(result["ok"], true);
+    assert!(result["result"]["requirement"].is_object());
+}
+
+#[tokio::test]
+async fn unchanged_criterion_id_cannot_change() {
+    let (_dir, _store, domain) = fixture().await;
+    let p = domain
+        .project_register(&auth(ADMIN, true), project_command(1))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let original = domain
+        .requirement_create(&auth(OWNER, false), requirement_command(&p.id, 2))
+        .await
+        .unwrap();
+    let mut criteria = original.result.version.acceptance_criteria.clone();
+    criteria[0].id = "unstable-id".into();
+    let update = RequirementUpdate {
+        project_id: p.id,
+        idempotency_key: key(3),
+        expected_revision: "1".into(),
+        requirement_id: original.result.requirement.id,
+        title: original.result.version.title,
+        body_markdown: original.result.version.body_markdown,
+        acceptance_criteria: criteria,
+        references: vec![],
+        priority: None,
+        reason: "测试不允许改未修改验收ID".into(),
+    };
+    assert_eq!(
+        domain
+            .requirement_update(&auth(OWNER, false), update)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
 }

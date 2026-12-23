@@ -80,6 +80,14 @@ pub trait ControlTransaction: Send {
 /// Backend-neutral transaction factory; later PostgreSQL implements the same boundary.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
+    /// Provision a trusted deployment identity, separate from tool authorization.
+    async fn provision_human(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+    ) -> ControlResult<()>;
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>>;
     async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>>;
 }
@@ -134,6 +142,16 @@ fn storage(error: sqlx::Error) -> ControlError {
 
 #[async_trait]
 impl ControlStore for SqliteRepository {
+    async fn provision_human(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+    ) -> ControlResult<()> {
+        SqliteRepository::provision_human(self, id, issuer, subject, display).await
+    }
+
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
         Ok(Box::new(SqliteControlTransaction {
             tx: self.pool.begin().await.map_err(storage)?,
@@ -162,8 +180,18 @@ impl SqliteRepository {
         subject: &str,
         display: &str,
     ) -> ControlResult<()> {
-        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,'HUMAN',?,1,CAST(unixepoch('subsec')*1000 AS INTEGER))")
-            .bind(id).bind(issuer).bind(subject).bind(display)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .ok_or_else(|| ControlError {
+                code: ErrorCode::InternalError,
+                message: "System UTC clock is invalid.".into(),
+                retryable: false,
+                details: Default::default(),
+            })?;
+        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,'HUMAN',?,1,?)")
+            .bind(id).bind(issuer).bind(subject).bind(display).bind(now)
             .execute(&self.pool).await.map_err(storage)?;
         Ok(())
     }

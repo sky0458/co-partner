@@ -1,0 +1,215 @@
+//! Native MCP SDK transport adapter. No domain rules, persistence handles or external executors.
+use chrono::{SecondsFormat, Utc};
+use co_partner_contracts::v1::*;
+use co_partner_service::ControlService;
+use rmcp::{
+    handler::server::common::{schema_for_input, schema_for_output},
+    model::{
+        CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
+        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        Tool, ToolAnnotations,
+    },
+    service::RequestContext,
+    transport::{async_rw::AsyncRwTransport, io::stdio_pipes},
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+};
+use schemars::JsonSchema;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{Map, Value};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+const MAX_MESSAGE: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct LocalIdentity {
+    pub(crate) principal_id: String,
+    pub(crate) global_admin: bool,
+}
+impl LocalIdentity {
+    fn request_context(&self) -> AuthContext {
+        AuthContext {
+            principal_id: self.principal_id.clone(),
+            global_admin: self.global_admin,
+            request_id: Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct McpHandler {
+    service: ControlService,
+    identity: LocalIdentity,
+}
+/// Serve the trusted local stdio profile. This is actual MCP but not a remote/OIDC deployment.
+pub(crate) async fn serve_stdio(
+    service: ControlService,
+    identity: LocalIdentity,
+) -> Result<(), String> {
+    service
+        .check_local_identity(&identity.request_context())
+        .await
+        .map_err(|_| "Local authentication failed.")?;
+    let handler = McpHandler { service, identity };
+    let (input, output) = stdio_pipes();
+    let transport =
+        AsyncRwTransport::<RoleServer, _, _>::new(input, output).with_max_line_length(MAX_MESSAGE);
+    let running = tokio::time::timeout(Duration::from_secs(30), handler.serve(transport))
+        .await
+        .map_err(|_| "MCP initialization timeout.")?
+        .map_err(|_| "MCP initialization failed.")?;
+    running
+        .waiting()
+        .await
+        .map_err(|_| "MCP service terminated unexpectedly.")?;
+    Ok(())
+}
+
+fn tool<I: JsonSchema + 'static, O: JsonSchema + 'static>(
+    name: &'static str,
+    description: &'static str,
+    read_only: bool,
+    destructive: bool,
+) -> Tool {
+    let input =
+        schema_for_input::<I>().expect("closed tool inputs must have a valid object schema");
+    let mut output = schema_for_output::<ApiEnvelope<O>>().as_ref().clone();
+    // 2025-11-25 requires a structured response object; the two disjoint branches
+    // share an outer object. The const true/false fields enforce mutual exclusion.
+    output.insert("type".into(), Value::String("object".into()));
+    if let Some(branches) = output.remove("anyOf") {
+        output.insert("oneOf".into(), branches);
+    }
+    Tool::new(name, description, input)
+        .with_raw_output_schema(Arc::new(output))
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(read_only)
+                .destructive(destructive)
+                .idempotent(true)
+                .open_world(false),
+        )
+}
+fn tools() -> Vec<Tool> {
+    vec![
+        tool::<ProjectRegister,ProjectResult>("co_partner_project_register","Register a project and its initial policy with a preprovisioned owner. Requires trusted global administrator.",false,false),
+        tool::<ProjectGet,ProjectDetails>("co_partner_project_get","Read an authorized project, current policy and persisted status summary.",true,false),
+        tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
+        tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
+        tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
+    ]
+}
+fn failure(actor: &AuthContext, error: ControlError) -> CallToolResult {
+    let value = serde_json::to_value(ApiFailure {
+        api_version: "1".into(),
+        request_id: actor.request_id.clone(),
+        server_time: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        ok: false,
+        error,
+    })
+    .expect("plain business error is serializable");
+    CallToolResult::structured_error(value)
+}
+fn invalid_input() -> ControlError {
+    ControlError {
+        code: ErrorCode::InvalidArgument,
+        message: "Tool arguments do not match the documented schema.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
+fn decode<T: DeserializeOwned>(args: Map<String, Value>) -> ControlResult<T> {
+    serde_json::from_value(Value::Object(args)).map_err(|_| invalid_input())
+}
+fn committed<T: Serialize>(
+    actor: &AuthContext,
+    result: ControlResult<ApiSuccess<T>>,
+) -> CallToolResult {
+    match result {
+        Ok(response) => match serde_json::to_value(response) {
+            Ok(value) => CallToolResult::structured(value),
+            Err(_) => failure(
+                actor,
+                ControlError {
+                    code: ErrorCode::InternalError,
+                    message: "Response encoding failed.".into(),
+                    retryable: false,
+                    details: Default::default(),
+                },
+            ),
+        },
+        Err(error) => failure(actor, error),
+    }
+}
+fn read<T: Serialize>(actor: &AuthContext, result: ControlResult<T>) -> CallToolResult {
+    let wrapped = result.map(|result| ApiSuccess {
+        api_version: "1".into(),
+        request_id: actor.request_id.clone(),
+        server_time: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        ok: true,
+        result,
+    });
+    committed(actor, wrapped)
+}
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("co-partner",env!("CARGO_PKG_VERSION")))
+            .with_instructions("Co-Partner durable control plane. Only the listed initial tools are implemented; no execution, review or delivery is currently available.")
+    }
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        tools().into_iter().find(|t| t.name == name)
+    }
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        if request.and_then(|r| r.cursor).is_some() {
+            return Err(ErrorData::invalid_params("No cursor was issued.", None));
+        }
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let actor = self.identity.request_context();
+        if request.request_state.is_some() || request.input_responses.is_some() {
+            return Err(ErrorData::invalid_params(
+                "Co-Partner does not use intermediate MCP input state.",
+                None,
+            ));
+        }
+        let args = request.arguments.unwrap_or_default();
+        let result = match request.name.as_ref() {
+            "co_partner_project_register" => match decode::<ProjectRegister>(args) {
+                Ok(input) => committed(&actor, self.service.project_register(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_project_get" => match decode::<ProjectGet>(args) {
+                Ok(input) => read(&actor, self.service.project_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_create" => match decode::<RequirementCreate>(args) {
+                Ok(input) => {
+                    committed(&actor, self.service.requirement_create(&actor, input).await)
+                }
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_update" => match decode::<RequirementUpdate>(args) {
+                Ok(input) => {
+                    committed(&actor, self.service.requirement_update(&actor, input).await)
+                }
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_get" => match decode::<RequirementGet>(args) {
+                Ok(input) => read(&actor, self.service.requirement_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            _ => return Err(ErrorData::method_not_found::<CallToolRequestMethod>()),
+        };
+        Ok(result.into())
+    }
+}

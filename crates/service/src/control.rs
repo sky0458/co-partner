@@ -1,0 +1,55 @@
+//! Application use-case entry points, delegating behavior to Domain only.
+use co_partner_contracts::v1::*;
+use co_partner_domain::ControlDomain;
+
+/// Services for durable project and requirement use cases.
+#[derive(Clone)]
+pub struct ControlService {
+    domain: ControlDomain,
+}
+impl ControlService {
+    pub fn new(domain: ControlDomain) -> Self {
+        Self { domain }
+    }
+    pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
+        self.domain.provision_local_human(human).await
+    }
+    pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
+        self.domain.check_local_identity(actor).await
+    }
+    pub async fn project_register(
+        &self,
+        actor: &AuthContext,
+        input: ProjectRegister,
+    ) -> ControlResult<ApiSuccess<ProjectResult>> {
+        self.domain.project_register(actor, input).await
+    }
+    pub async fn project_get(
+        &self,
+        actor: &AuthContext,
+        input: ProjectGet,
+    ) -> ControlResult<ProjectDetails> {
+        self.domain.project_get(actor, &input.project_id).await
+    }
+    pub async fn requirement_create(
+        &self,
+        actor: &AuthContext,
+        input: RequirementCreate,
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
+        self.domain.requirement_create(actor, input).await
+    }
+    pub async fn requirement_update(
+        &self,
+        actor: &AuthContext,
+        input: RequirementUpdate,
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
+        self.domain.requirement_update(actor, input).await
+    }
+    pub async fn requirement_get(
+        &self,
+        actor: &AuthContext,
+        input: RequirementGet,
+    ) -> ControlResult<RequirementResult> {
+        self.domain.requirement_get(actor, input).await
+    }
+}

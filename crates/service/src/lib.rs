@@ -25,3 +25,6 @@ impl RequirementService {
         self.domain.activate(id)
     }
 }
+
+mod control;
+pub use control::ControlService;

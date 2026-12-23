@@ -23,6 +23,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
-      - run: cargo test --workspace
+      - run: cargo test --locked --workspace
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --locked -p co-partner-bootstrap
+      - run: python3 scripts/mcp_stdio_smoke.py target/debug/co-partner

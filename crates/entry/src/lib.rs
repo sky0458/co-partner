@@ -25,3 +25,7 @@ impl RequirementController {
         self.service.activate(id)
     }
 }
+
+mod local;
+mod mcp;
+pub use local::{parse_local_invocation, run_local, LocalInvocation};

@@ -110,3 +110,25 @@ async fn reopened_file_rejects_changed_index_predicate() {
         Err(co_partner_infrastructure::SqliteOpenError::Unhealthy)
     ));
 }
+
+#[tokio::test]
+async fn reopened_file_rejects_lookalike_system_trigger() {
+    use sqlx::{
+        sqlite::{SqliteConnectOptions, SqliteConnection},
+        Connection,
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("co-partner.db");
+    let store = SqliteRepository::open(&path).await.unwrap();
+    store.close().await;
+    let mut external = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER sqliteX_audit AFTER INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'synthetic drift'); END")
+        .execute(&mut external).await.unwrap();
+    external.close().await.unwrap();
+    assert!(matches!(
+        SqliteRepository::open(&path).await,
+        Err(co_partner_infrastructure::SqliteOpenError::Unhealthy)
+    ));
+}

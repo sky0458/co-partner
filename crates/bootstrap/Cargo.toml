@@ -1,0 +1,18 @@
+[package]
+name = "co-partner-bootstrap"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.co-partner]
+layer = "bootstrap"
+
+[[bin]]
+name = "co-partner"
+path = "src/main.rs"
+
+[dependencies]
+co-partner-entry = { path = "../entry" }
+co-partner-service = { path = "../service" }
+co-partner-domain = { path = "../domain" }
+co-partner-infrastructure = { path = "../infrastructure" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
