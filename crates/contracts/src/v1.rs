@@ -1081,6 +1081,58 @@ pub struct ExecutionList {
     pub state: Option<ExecutionState>,
     pub phase: Option<WorkPhase>,
 }
+/// Run 管理请求；expected_revision 为运行 CAS 版本，而非需求版本。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunControl {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub expected_revision: String,
+    pub run_id: String,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunCancelResult {
+    pub run: Run,
+    pub outstanding_reconciliation_ids: Vec<String>,
+}
+/// WorkItem 管理请求；不接受客户端指定目标状态。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkControl {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub expected_revision: String,
+    pub work_item_id: String,
+    pub reason: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReconcileOutcome {
+    Stopped,
+    NoEffect,
+    EffectObserved,
+    Unknown,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReconcile {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub execution_id: String,
+    pub outcome: ReconcileOutcome,
+    pub evidence_ids: Vec<String>,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileResult {
+    pub reconciliation_state: String,
+    pub execution: Execution,
+    pub work_item: WorkItem,
+    pub run: Run,
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;

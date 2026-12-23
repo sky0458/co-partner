@@ -1038,7 +1038,8 @@ impl ControlDomain {
                     if candidate.phase == "DEVELOP"
                         && attempts.iter().any(|(p, _, _)| p == "DEVELOP")
                         && !(candidate.candidate_epoch > 0
-                            && candidate.block_reason.as_deref() == Some("FIX_REQUIRED"))
+                            && candidate.block_reason.as_deref() == Some("FIX_REQUIRED")
+                            || candidate.block_reason.as_deref() == Some("RETRY_AUTHORIZED"))
                     {
                         continue;
                     }
@@ -1388,7 +1389,8 @@ impl ControlDomain {
             || item.phase == "DEVELOP"
                 && previous > 0
                 && !(item.candidate_epoch > 0
-                    && item.block_reason.as_deref() == Some("FIX_REQUIRED"))
+                    && item.block_reason.as_deref() == Some("FIX_REQUIRED")
+                    || item.block_reason.as_deref() == Some("RETRY_AUTHORIZED"))
         {
             // Subsequent attempts require the execution/reconciliation workflow.
             return finish_no_work(tx, &context, project_id, "RETRY_REQUIRES_RECONCILIATION").await;
@@ -2841,6 +2843,16 @@ impl ControlDomain {
         {
             return Err(limit("external_ref"));
         }
+        if manual
+            && input.kind == EvidenceKind::Reconciliation
+            && (input.execution_id.is_none()
+                || !matches!(
+                    input.source_check_ref.as_str(),
+                    "STOPPED" | "NO_EFFECT" | "EFFECT_OBSERVED" | "UNKNOWN"
+                ))
+        {
+            return Err(invalid("source_check_ref"));
+        }
         let proof = if manual {
             if !matches!(
                 input.kind,
@@ -2958,7 +2970,7 @@ impl ControlDomain {
             sha256: input.sha256,
             conclusion: enum_text(input.conclusion)?,
             metadata_json: canonical(
-                &json!({"manual_attestation":manual,"reason":audit_reason(&input.reason),"reported_uri_sha256":input.uri.as_ref().map(|v|digest(v.as_bytes()))}),
+                &json!({"manual_attestation":manual,"reason":audit_reason(&input.reason),"reported_uri_sha256":input.uri.as_ref().map(|v|digest(v.as_bytes())),"manual_reconciliation_outcome":if manual && input.kind==EvidenceKind::Reconciliation{Some(input.source_check_ref.as_str())}else{None}}),
             )?,
             verification: "REPORTED".into(),
             source_check_ref: None,
@@ -3956,6 +3968,556 @@ impl ControlDomain {
         })
     }
 
+    pub async fn requirement_pause(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.set_run_paused(actor, input, true).await
+    }
+    pub async fn requirement_resume(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.set_run_paused(actor, input, false).await
+    }
+    async fn set_run_paused(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+        pause: bool,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "DISPATCHER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            if pause {
+                "co_partner_requirement_pause"
+            } else {
+                "co_partner_requirement_resume"
+            },
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut run = tx
+            .run_by_id(&input.project_id, &input.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if run.revision != expected {
+            return Err(conflict(run.revision));
+        }
+        if pause && run.state != "ACTIVE" || !pause && run.state != "PAUSED" {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Run cannot transition.",
+            ));
+        }
+        if !pause
+            && !tx
+                .project(&input.project_id)
+                .await?
+                .ok_or_else(not_found)?
+                .enabled
+        {
+            return Err(error(ErrorCode::InvalidTransition, "Project disabled."));
+        }
+        run.state = if pause { "PAUSED" } else { "ACTIVE" }.into();
+        run.revision += 1;
+        if !tx.set_run_control(&run, expected, context.now).await? {
+            return Err(conflict(expected));
+        }
+        let result = run_dto(&run)?;
+        let event = context.event(
+            &run.project_id,
+            "RUN",
+            &run.id,
+            if pause { "RUN_PAUSED" } else { "RUN_RESUMED" },
+            json!({"reason":audit_reason(&input.reason)}),
+        );
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn requirement_cancel(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<RunCancelResult>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_requirement_cancel",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut run = tx
+            .run_by_id(&input.project_id, &input.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if run.revision != expected {
+            return Err(conflict(run.revision));
+        }
+        if !matches!(run.state.as_str(), "ACTIVE" | "PAUSED") {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Run cannot be cancelled.",
+            ));
+        }
+        let items = tx.run_items(&run.project_id, &run.id).await?;
+        let ids: BTreeSet<_> = items.iter().map(|w| w.id.clone()).collect();
+        let live = tx
+            .live_executions(None, Some(&run.project_id))
+            .await?
+            .into_iter()
+            .filter(|e| ids.contains(&e.work_item_id))
+            .collect();
+        revoke_executions(&mut *tx, &context, live).await?;
+        for mut w in tx.run_items(&run.project_id, &run.id).await? {
+            if !matches!(w.state.as_str(), "DONE" | "CANCELLED") {
+                cancel_work(&mut *tx, &context, &mut w).await?;
+            }
+        }
+        if let Some(mut d) = tx.open_delivery(&run.project_id, &run.id).await? {
+            if d.mode == "MANUAL_ACCEPT" && d.state == "AUTHORIZED" {
+                let rev = d.revision;
+                d.state = "CANCELLED".into();
+                d.revision += 1;
+                d.ended_at_ms = Some(context.now);
+                d.updated_at_ms = context.now;
+                if !tx.settle_delivery(&d, rev).await? {
+                    return Err(conflict(rev));
+                }
+            }
+        }
+        let pending = tx
+            .pending_run_reconciliation(&run.project_id, &run.id)
+            .await?;
+        run.state = if pending.is_empty() {
+            "CANCELLED"
+        } else {
+            "CANCELLING"
+        }
+        .into();
+        run.revision += 1;
+        run.ended_at_ms = if pending.is_empty() {
+            Some(context.now)
+        } else {
+            None
+        };
+        if !tx.set_run_control(&run, expected, context.now).await? {
+            return Err(conflict(expected));
+        }
+        let result = RunCancelResult {
+            run: run_dto(&run)?,
+            outstanding_reconciliation_ids: pending,
+        };
+        let event = context.event(
+            &run.project_id,
+            "RUN",
+            &run.id,
+            "RUN_CANCEL_REQUESTED",
+            json!({"state":run.state,"reason":audit_reason(&input.reason)}),
+        );
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn work_item_pause(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.control_work(actor, input, "pause").await
+    }
+    pub async fn work_item_resume(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.control_work(actor, input, "resume").await
+    }
+    pub async fn work_item_cancel(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.control_work(actor, input, "cancel").await
+    }
+    async fn control_work(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+        action: &str,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        let mut tx = self.store.begin_write().await?;
+        let roles = if action == "cancel" {
+            vec!["OWNER"]
+        } else {
+            vec!["OWNER", "DISPATCHER"]
+        };
+        authorize(&mut *tx, actor, &input.project_id, &roles).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let tool = match action {
+            "pause" => "co_partner_work_item_pause",
+            "resume" => "co_partner_work_item_resume",
+            "cancel" => "co_partner_work_item_cancel",
+            _ => return Err(internal()),
+        };
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            tool,
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut w = tx
+            .work_row(&input.project_id, &input.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if w.revision != expected {
+            return Err(conflict(w.revision));
+        }
+        let run = tx
+            .run_by_id(&w.project_id, &w.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        if !matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
+            || matches!(w.state.as_str(), "DONE" | "CANCELLED")
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Work item cannot transition.",
+            ));
+        }
+        let live: Vec<_> = tx
+            .live_executions(None, Some(&w.project_id))
+            .await?
+            .into_iter()
+            .filter(|e| e.work_item_id == w.id)
+            .collect();
+        if action != "cancel" && !live.is_empty() {
+            return Err(error(
+                ErrorCode::ActiveExecution,
+                "Active lease cannot be paused or resumed.",
+            ));
+        }
+        match action {
+            "pause" => {
+                if !matches!(w.state.as_str(), "QUEUED" | "RETRY_WAIT" | "BLOCKED") {
+                    return Err(error(
+                        ErrorCode::InvalidTransition,
+                        "Work item cannot be paused.",
+                    ));
+                }
+                w.paused_from = Some(w.state.clone());
+                w.state = "PAUSED".into();
+                w.revision += 1;
+                if !tx.set_work_control(&w, expected, context.now, None).await? {
+                    return Err(conflict(expected));
+                }
+            }
+            "resume" => {
+                if !matches!(w.state.as_str(), "PAUSED" | "RETRY_WAIT" | "BLOCKED") {
+                    return Err(error(
+                        ErrorCode::InvalidTransition,
+                        "Work item cannot resume.",
+                    ));
+                }
+                if !tx
+                    .pending_item_reconciliation(&w.project_id, &w.id)
+                    .await?
+                    .is_empty()
+                    || tx.count_open_item_decisions(&w.project_id, &w.id).await? > 0
+                {
+                    return Err(error(
+                        ErrorCode::ReconciliationRequired,
+                        "Open reconciliation or decision prevents resume.",
+                    ));
+                }
+                let deps = tx
+                    .dependency_outputs(&w.project_id, &w.run_id, &w.id)
+                    .await?;
+                if deps
+                    .iter()
+                    .any(|(_, sha, state)| state != "DONE" || sha.is_none())
+                {
+                    return Err(error(
+                        ErrorCode::DependencyUnmet,
+                        "Dependency is not complete.",
+                    ));
+                }
+                if !tx
+                    .project(&w.project_id)
+                    .await?
+                    .ok_or_else(not_found)?
+                    .enabled
+                {
+                    return Err(error(ErrorCode::InvalidTransition, "Project disabled."));
+                }
+                let prior = w.paused_from.take().unwrap_or(w.state.clone());
+                if prior == "BLOCKED" {
+                    return Err(error(
+                        ErrorCode::InvalidTransition,
+                        "Blocked reason must be resolved by its dedicated workflow.",
+                    ));
+                }
+                w.state = if prior == "RETRY_WAIT" && w.available_at_ms > context.now {
+                    "RETRY_WAIT"
+                } else {
+                    "QUEUED"
+                }
+                .into();
+                w.revision += 1;
+                if !tx.set_work_control(&w, expected, context.now, None).await? {
+                    return Err(conflict(expected));
+                }
+            }
+            "cancel" => {
+                revoke_executions(&mut *tx, &context, live).await?;
+                w = tx
+                    .work_row(&w.project_id, &w.id)
+                    .await?
+                    .ok_or_else(internal)?;
+                cancel_work(&mut *tx, &context, &mut w).await?;
+                if w.role == "ANCHOR" {
+                    if let Some(mut d) = tx.open_delivery(&run.project_id, &run.id).await? {
+                        if d.mode == "MANUAL_ACCEPT" && d.state == "AUTHORIZED" {
+                            let rev = d.revision;
+                            d.state = "CANCELLED".into();
+                            d.revision += 1;
+                            d.ended_at_ms = Some(context.now);
+                            d.updated_at_ms = context.now;
+                            if !tx.settle_delivery(&d, rev).await? {
+                                return Err(conflict(rev));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Err(internal()),
+        }
+        let result = assemble_work(&mut *tx, &w).await?;
+        let event = context.event(
+            &w.project_id,
+            "WORK_ITEM",
+            &w.id,
+            "WORK_CONTROL_CHANGED",
+            json!({"action":action,"state":w.state,"reason":audit_reason(&input.reason)}),
+        );
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Resolve a stopped local execution only on explicit bounded owner evidence.
+    /// Unknown or observed external effects remain blocked until a trusted adapter settles them.
+    pub async fn execution_reconcile(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionReconcile,
+    ) -> ControlResult<ApiSuccess<ReconcileResult>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "VERIFIER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_execution_reconcile",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut ex = tx
+            .execution_row(&input.project_id, &input.execution_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if ex.reconciliation_state != "PENDING" || matches!(ex.state.as_str(), "LEASED" | "RUNNING")
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Only an ended pending execution can reconcile.",
+            ));
+        }
+        let mut w = tx
+            .work_row(&ex.project_id, &ex.work_item_id)
+            .await?
+            .ok_or_else(internal)?;
+        let mut run = tx
+            .run_by_id(&ex.project_id, &w.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        let ids: BTreeSet<_> = input.evidence_ids.iter().collect();
+        if ids.len() != input.evidence_ids.len() || ids.len() > 100 {
+            return Err(invalid("evidence_ids"));
+        }
+        let safe = matches!(
+            input.outcome,
+            ReconcileOutcome::Stopped | ReconcileOutcome::NoEffect
+        );
+        if safe {
+            authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+            if tx
+                .pending_external_operations(&ex.project_id, &ex.id)
+                .await?
+                > 0
+            {
+                return Err(error(
+                    ErrorCode::ReconciliationRequired,
+                    "Unresolved external operation requires a trusted provider.",
+                ));
+            }
+            let expected = enum_text(input.outcome)?;
+            if ids.is_empty() {
+                return Err(error(
+                    ErrorCode::EvidenceRequired,
+                    "Explicit owner reconciliation evidence required.",
+                ));
+            }
+            for id in &ids {
+                let e = tx
+                    .evidence_row(&ex.project_id, id)
+                    .await?
+                    .ok_or_else(not_found)?;
+                let metadata: Value =
+                    serde_json::from_str(&e.metadata_json).map_err(|_| internal())?;
+                if e.execution_id.as_ref() != Some(&ex.id)
+                    || e.work_item_id != w.id
+                    || e.candidate_epoch != ex.candidate_epoch
+                    || e.candidate_sha != ex.candidate_sha
+                    || e.kind != "RECONCILIATION"
+                    || e.source != "MANUAL_ATTEST"
+                    || e.conclusion != "PASS"
+                    || metadata["manual_reconciliation_outcome"].as_str() != Some(expected.as_str())
+                    || !tx
+                        .principal(&e.created_by)
+                        .await?
+                        .is_some_and(|p| p.enabled)
+                    || !tx
+                        .roles(&ex.project_id, &e.created_by)
+                        .await?
+                        .iter()
+                        .any(|r| r == "OWNER")
+                {
+                    return Err(error(ErrorCode::EvidenceUnverified,"Explicit authorized evidence does not establish the named reconciliation outcome."));
+                }
+            }
+            if !tx.mark_execution_reconciled(&ex.project_id, &ex.id).await? {
+                return Err(error(
+                    ErrorCode::InvalidTransition,
+                    "Execution reconciliation changed.",
+                ));
+            }
+            ex.reconciliation_state = "RESOLVED".into();
+            tx.release_execution_resources(
+                &ex.project_id,
+                &ex.id,
+                context.now,
+                "INDEPENDENT_MANUAL_RECONCILIATION",
+            )
+            .await?;
+            if w.state == "BLOCKED"
+                && w.block_reason.as_deref() == Some("RECONCILIATION_REQUIRED")
+                && matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
+                && tx
+                    .pending_item_reconciliation(&ex.project_id, &w.id)
+                    .await?
+                    .is_empty()
+            {
+                let expect = w.revision;
+                w.revision += 1;
+                if ex.outcome_code.as_deref() == Some("FATAL_RECONCILIATION_REQUIRED") {
+                    w.block_reason = Some("FATAL_FAILURE".into());
+                } else {
+                    let frozen = policy_dto(
+                        &tx.policy(&ex.project_id, run.policy_version)
+                            .await?
+                            .ok_or_else(internal)?,
+                    )?
+                    .policy;
+                    let project = tx.project(&ex.project_id).await?.ok_or_else(not_found)?;
+                    let current = policy_dto(
+                        &tx.policy(&ex.project_id, project.policy_version)
+                            .await?
+                            .ok_or_else(internal)?,
+                    )?
+                    .policy;
+                    let delay =
+                        i64::from(frozen.retry.base_seconds.max(current.retry.base_seconds)) * 1000;
+                    w.state = "RETRY_WAIT".into();
+                    w.available_at_ms = context.now + delay;
+                    w.block_reason = Some("RETRY_AUTHORIZED".into());
+                    if ex.outcome_code.as_deref() == Some("CODE_DEFECT_RECONCILIATION_REQUIRED") {
+                        w.phase = "DEVELOP".into();
+                        if w.candidate_epoch > 0 {
+                            w.block_reason = Some("FIX_REQUIRED".into());
+                        }
+                    }
+                }
+                if !tx.set_work_control(&w, expect, context.now, None).await? {
+                    return Err(conflict(expect));
+                }
+            }
+            if run.state == "CANCELLING"
+                && tx
+                    .pending_run_reconciliation(&run.project_id, &run.id)
+                    .await?
+                    .is_empty()
+            {
+                let expect = run.revision;
+                run.revision += 1;
+                run.state = "CANCELLED".into();
+                run.ended_at_ms = Some(context.now);
+                if !tx.set_run_control(&run, expect, context.now).await? {
+                    return Err(conflict(expect));
+                }
+            }
+        } else if !ids.is_empty() {
+            // A caller may report uncertainty but cannot resolve external effects with arbitrary identifiers.
+            return Err(error(
+                ErrorCode::EvidenceUnverified,
+                "External effect evidence needs a configured trusted provider.",
+            ));
+        }
+        let result = ReconcileResult {
+            reconciliation_state: ex.reconciliation_state.clone(),
+            execution: execution_dto(&ex)?,
+            work_item: assemble_work(&mut *tx, &w).await?,
+            run: run_dto(&run)?,
+        };
+        let event=context.event(&ex.project_id,"EXECUTION",&ex.id,"EXECUTION_RECONCILIATION_RECORDED",json!({"outcome":input.outcome,"status":ex.reconciliation_state,"evidence_ids":input.evidence_ids,"reason":audit_reason(&input.reason)}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
     pub async fn project_list(
         &self,
         actor: &AuthContext,
@@ -4266,6 +4828,51 @@ fn role_name(role: ProjectRole) -> &'static str {
 }
 fn role_dto(role: &str) -> ControlResult<ProjectRole> {
     serde_json::from_value(Value::String(role.into())).map_err(|_| internal())
+}
+async fn assemble_work(tx: &mut dyn ControlTransaction, w: &WorkRow) -> ControlResult<WorkItem> {
+    let deps = tx
+        .dependency_outputs(&w.project_id, &w.run_id, &w.id)
+        .await?
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    let counts = attempt_counts(tx.attempt_facts(&w.project_id, &w.id).await?)?;
+    let active = tx
+        .live_executions(None, Some(&w.project_id))
+        .await?
+        .into_iter()
+        .find(|e| e.work_item_id == w.id)
+        .map(|e| e.id);
+    work_dto(w, deps, counts, active)
+}
+async fn cancel_work(
+    tx: &mut dyn ControlTransaction,
+    context: &WriteContext<'_>,
+    w: &mut WorkRow,
+) -> ControlResult<()> {
+    let expected = w.revision;
+    w.state = "CANCELLED".into();
+    w.paused_from = None;
+    w.block_reason = Some("CANCELLED_BY_OWNER".into());
+    w.revision += 1;
+    w.fence_seq += 1;
+    if !tx
+        .set_work_control(w, expected, context.now, Some(context.now))
+        .await?
+    {
+        return Err(conflict(expected));
+    }
+    tx.cancel_item_decisions(&w.project_id, &w.id, context.now)
+        .await?;
+    tx.insert_event(&context.event(
+        &w.project_id,
+        "WORK_ITEM",
+        &w.id,
+        "WORK_ITEM_CANCELLED",
+        json!({"state":w.state}),
+    ))
+    .await?;
+    Ok(())
 }
 async fn revoke_executions(
     tx: &mut dyn ControlTransaction,

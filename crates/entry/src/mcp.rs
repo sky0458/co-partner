@@ -114,6 +114,13 @@ fn tools() -> Vec<Tool> {
         tool::<EvidenceList,ListPage<Evidence>>("co_partner_evidence_list","读取所属项目证据历史及独立核验事实，签名分页。",true,false),
         tool::<DeliveryGet,ListPage<Delivery>>("co_partner_delivery_get","读取所属项目运行的真实交付授权历史，签名分页。",true,false),
         tool::<ProjectList,ListPage<Project>>("co_partner_project_list","仅列出当前认证成员项目，签名分页。",true,false),
+        tool::<WorkControl,WorkItem>("co_partner_work_item_cancel","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<WorkControl,WorkItem>("co_partner_work_item_resume","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<WorkControl,WorkItem>("co_partner_work_item_pause","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<RunControl,RunCancelResult>("co_partner_requirement_cancel","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<RunControl,Run>("co_partner_requirement_resume","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<RunControl,Run>("co_partner_requirement_pause","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
+        tool::<ExecutionReconcile,ReconcileResult>("co_partner_execution_reconcile","独立对账，当前人工安全证据仅允许无外部待确认操作的STOPPED/NO_EFFECT；未知保持资源占用。",false,true),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -306,6 +313,41 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_execution_list" => match decode::<ExecutionList>(args) {
                 Ok(input) => read(&actor, self.service.execution_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_pause" => match decode::<RunControl>(args) {
+                Ok(input) => committed(&actor, self.service.requirement_pause(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_resume" => match decode::<RunControl>(args) {
+                Ok(input) => {
+                    committed(&actor, self.service.requirement_resume(&actor, input).await)
+                }
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_cancel" => match decode::<RunControl>(args) {
+                Ok(input) => {
+                    committed(&actor, self.service.requirement_cancel(&actor, input).await)
+                }
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_pause" => match decode::<WorkControl>(args) {
+                Ok(input) => committed(&actor, self.service.work_item_pause(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_resume" => match decode::<WorkControl>(args) {
+                Ok(input) => committed(&actor, self.service.work_item_resume(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_cancel" => match decode::<WorkControl>(args) {
+                Ok(input) => committed(&actor, self.service.work_item_cancel(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_execution_reconcile" => match decode::<ExecutionReconcile>(args) {
+                Ok(input) => committed(
+                    &actor,
+                    self.service.execution_reconcile(&actor, input).await,
+                ),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

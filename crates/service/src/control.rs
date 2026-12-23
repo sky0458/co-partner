@@ -174,6 +174,55 @@ impl ControlService {
     ) -> ControlResult<ListPage<Project>> {
         self.domain.project_list(actor, input).await
     }
+    pub async fn work_item_cancel(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_cancel(actor, input).await
+    }
+    pub async fn work_item_resume(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_resume(actor, input).await
+    }
+    pub async fn work_item_pause(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_pause(actor, input).await
+    }
+    pub async fn requirement_cancel(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<RunCancelResult>> {
+        self.domain.requirement_cancel(actor, input).await
+    }
+    pub async fn requirement_resume(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.domain.requirement_resume(actor, input).await
+    }
+    pub async fn requirement_pause(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.domain.requirement_pause(actor, input).await
+    }
+    pub async fn execution_reconcile(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionReconcile,
+    ) -> ControlResult<ApiSuccess<ReconcileResult>> {
+        self.domain.execution_reconcile(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

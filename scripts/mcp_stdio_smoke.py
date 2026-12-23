@@ -19,7 +19,7 @@ REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile"}
 
 class Client:
     validators = {}
@@ -283,6 +283,29 @@ def main():
             assert stale["error"]["code"]=="STALE_FENCE"
             busy=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(16)})
             assert busy["ok"] and not busy["result"]["claimed"]
+        with Client(binary,db,OWNER) as owner:
+            run=assignment["run"]["id"]
+            pc={"project_id":project,"idempotency_key":key(110),"expected_revision":assignment["run"]["revision"],"run_id":run,"reason":"maintenance"}
+            paused=owner.tool("co_partner_requirement_pause",pc)
+            assert paused["ok"] and paused["result"]["state"]=="PAUSED",paused
+            assert owner.tool("co_partner_requirement_pause",pc)==paused
+            with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+                assert worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(111),"heartbeat_seq":"2"})["ok"]
+                denied=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(112)})
+                assert denied["ok"] and not denied["result"]["claimed"]
+            assert not owner.tool("co_partner_work_item_pause",{"project_id":project,"idempotency_key":key(113),"expected_revision":assignment["work_item"]["revision"],"work_item_id":assignment["work_item"]["id"],"reason":"maintenance"})["ok"]
+            resumed=owner.tool("co_partner_requirement_resume",{**pc,"expected_revision":paused["result"]["revision"],"idempotency_key":key(114)})
+            assert resumed["ok"] and resumed["result"]["state"]=="ACTIVE",resumed
+            wi=activated["result"]["work_items"][0]
+            wc={"project_id":project,"idempotency_key":key(115),"expected_revision":wi["revision"],"work_item_id":wi["id"],"reason":"maintenance"}
+            held=owner.tool("co_partner_work_item_pause",wc)
+            assert held["ok"] and held["result"]["state"]=="PAUSED",held
+            resumed_item=owner.tool("co_partner_work_item_resume",{**wc,"idempotency_key":key(116),"expected_revision":held["result"]["revision"]})
+            assert resumed_item["ok"] and resumed_item["result"]["state"]=="QUEUED",resumed_item
+            cancelled_item=owner.tool("co_partner_work_item_cancel",{**wc,"idempotency_key":key(117),"expected_revision":resumed_item["result"]["revision"]})
+            assert cancelled_item["ok"] and cancelled_item["result"]["state"]=="CANCELLED",cancelled_item
+            cancelled_run=owner.tool("co_partner_requirement_cancel",{"project_id":project,"idempotency_key":key(118),"expected_revision":activated["result"]["run"]["revision"],"run_id":activated["result"]["run"]["id"],"reason":"maintenance"})
+            assert cancelled_run["ok"] and cancelled_run["result"]["run"]["state"]=="CANCELLED" and not cancelled_run["result"]["outstanding_reconciliation_ids"],cancelled_run
         # Another independent item proves successful real candidate report without losing
         # the first item's live lease used by the revocation test.
         with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
@@ -579,10 +602,23 @@ def main():
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"15","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
+            cancelled=owner.tool("co_partner_requirement_cancel",{"project_id":project,"idempotency_key":key(119),"expected_revision":resumed["result"]["revision"],"run_id":assignment["run"]["id"],"reason":"maintenance"})
+            assert cancelled["ok"] and cancelled["result"]["run"]["state"]=="CANCELLING" and assignment["execution"]["id"] in cancelled["result"]["outstanding_reconciliation_ids"],cancelled
+            rec={"project_id":project,"idempotency_key":key(120),"execution_id":assignment["execution"]["id"],"outcome":"UNKNOWN","evidence_ids":[],"reason":"maintenance"}
+            unknown=owner.tool("co_partner_execution_reconcile",rec)
+            assert unknown["ok"] and unknown["result"]["run"]["state"]=="CANCELLING" and unknown["result"]["reconciliation_state"]=="PENDING",unknown
+            assert not owner.tool("co_partner_execution_reconcile",{**rec,"idempotency_key":key(121),"outcome":"STOPPED"})["ok"]
+            attested=owner.tool("co_partner_evidence_attest",{"project_id":project,"idempotency_key":key(122),"run_id":assignment["run"]["id"],"work_item_id":assignment["work_item"]["id"],"execution_id":assignment["execution"]["id"],"candidate_epoch":"0","kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
+            assert attested["ok"] and attested["result"]["verification"]=="REPORTED",attested
+            rec={**rec,"idempotency_key":key(123),"outcome":"STOPPED","evidence_ids":[attested["result"]["id"]]}
+            assert not owner.tool("co_partner_execution_reconcile",{**rec,"outcome":"NO_EFFECT"})["ok"]
+            reconciled=owner.tool("co_partner_execution_reconcile",rec)
+            assert reconciled["ok"] and reconciled["result"]["run"]["state"]=="CANCELLED" and reconciled["result"]["reconciliation_state"]=="RESOLVED" and reconciled["result"]["work_item"]["state"]=="CANCELLED",reconciled
+            assert owner.tool("co_partner_execution_reconcile",rec)==reconciled
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 23 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 30 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()
