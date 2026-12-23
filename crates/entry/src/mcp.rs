@@ -98,6 +98,7 @@ fn tools() -> Vec<Tool> {
         tool::<ProjectSetEnabled,Project>("co_partner_project_set_enabled","启用或禁用项目的新调度资格；仅所有者。",false,true),
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
+        tool::<RequirementActivate,ActivationResult>("co_partner_requirement_activate","原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",false,false),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -218,6 +219,13 @@ impl ServerHandler for McpHandler {
                 Ok(input) => {
                     committed(&actor, self.service.requirement_update(&actor, input).await)
                 }
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_activate" => match decode::<RequirementActivate>(args) {
+                Ok(input) => committed(
+                    &actor,
+                    self.service.requirement_activate(&actor, input).await,
+                ),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

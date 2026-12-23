@@ -450,6 +450,8 @@ pub struct Run {
     pub policy_version: String,
     pub policy_digest: String,
     pub base_sha: String,
+    /// 基准 OID 仅通过格式校验、尚未由可信 Git manager 核验时为 UNVERIFIED。
+    pub base_verification: BaseVerification,
     pub state: RunState,
     pub revision: String,
     pub delivery_item_id: String,
@@ -457,6 +459,108 @@ pub struct Run {
     pub ended_at: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BaseVerification {
+    Unverified,
+    Verified,
+}
+
+/// 原子冻结完整需求版本和执行计划。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementActivate {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub expected_revision: String,
+    pub requirement_id: String,
+    pub version: String,
+    /// 完整 Git 基准对象标识，目前在实际工作区打开前仍需可信 Git 核验。
+    #[schemars(regex(pattern = r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))]
+    pub base_sha: String,
+    pub plan: Option<PlanInput>,
+    pub rerun_from: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanInput {
+    #[schemars(length(min = 1, max = 100))]
+    pub items: Vec<PlanItemInput>,
+    pub delivery_key: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanItemInput {
+    pub key: String,
+    pub title: String,
+    pub instructions: String,
+    pub criterion_ids: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub required_capabilities: Vec<String>,
+    pub allowed_paths: Vec<String>,
+    pub resource_keys: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkRole {
+    Change,
+    Anchor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkPhase {
+    Develop,
+    Validate,
+    Review,
+    Deliver,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkState {
+    Queued,
+    Running,
+    RetryWait,
+    Paused,
+    Blocked,
+    NeedsInput,
+    Approved,
+    Cancelled,
+    Done,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItem {
+    pub id: String,
+    pub project_id: String,
+    pub run_id: String,
+    pub plan_key: String,
+    pub title: String,
+    pub instructions: String,
+    pub criterion_ids: Vec<String>,
+    pub dependency_ids: Vec<String>,
+    pub allowed_paths: Vec<String>,
+    pub required_capabilities: Vec<String>,
+    pub resource_keys: Vec<String>,
+    pub role: WorkRole,
+    pub phase: WorkPhase,
+    pub state: WorkState,
+    pub blocked_reason: Option<String>,
+    pub paused_from: Option<WorkState>,
+    pub priority: u8,
+    pub attempt_counts: BTreeMap<String, u64>,
+    pub candidate_sha: Option<String>,
+    pub candidate_epoch: String,
+    pub revision: String,
+    pub available_at: String,
+    pub active_execution_id: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActivationResult {
+    pub requirement: Requirement,
+    pub run: Run,
+    pub work_items: Vec<WorkItem>,
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;

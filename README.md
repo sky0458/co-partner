@@ -2,7 +2,11 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. Real local MCP stdio with SQLite is available for seven of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+> Early development. Real local MCP stdio with SQLite is available for eight of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+
+## 0.1.3 冻结运行开发切片 — 2026-12-24
+- 真正持久化 Run/DAG 及默认 anchor，项目禁用、版本 CAS、路径/依赖限制；基准 OID 尚未通过可信 Git 来源验证，明确 UNVERIFIED。
+- 尚未完成领取、执行、审查、交付和远程认证。
 
 ## 0.1.3 后续开发切片 — 2026-12-24
 - 项目策略追加、项目启停新增两项真实 MCP 工具。
@@ -74,4 +78,4 @@ CO_PARTNER_LOCAL_STDIO=1 CO_PARTNER_PRINCIPAL_ID=12345678-1234-4234-8234-1234567
 python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
 ```
 
-Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented seven tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `requirement_create`, `requirement_update` and `requirement_get`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).
+Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented eight tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `requirement_create`, `requirement_update` `requirement_get` and `requirement_activate`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).

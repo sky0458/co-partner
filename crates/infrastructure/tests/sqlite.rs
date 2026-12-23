@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! A real, isolated SQLite file, never a production database or an in-memory substitute.
 use co_partner_infrastructure::SqliteRepository;
 use sqlx::Row;
@@ -198,9 +199,11 @@ async fn unsafe_ancestor_hardlink_and_sidecars_rejected() {
     assert!(SqliteRepository::open(&path).await.is_err());
     fs::remove_file(&link).unwrap();
     for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = dir.path().join(format!("safe.db{suffix}"));
+        let target = dir.path().join("sidecar-negative.db");
+        let sidecar = dir.path().join(format!("sidecar-negative.db{suffix}"));
         symlink(&path, &sidecar).unwrap();
-        assert!(SqliteRepository::open(&path).await.is_err());
+        assert!(SqliteRepository::open(&target).await.is_err());
+        assert!(!target.exists());
         fs::remove_file(&sidecar).unwrap();
     }
     let safe = dir.path().join("private");

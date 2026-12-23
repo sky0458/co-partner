@@ -45,7 +45,7 @@ outputSchema 对 success/error 做互斥约束；result 为表中定义的 DTO�
 | Requirement | id, external_ref?, head_version, priority, revision, derived_status, latest_run_id?, created_at, updated_at |
 | RequirementVersion | requirement_id, version, title, body_markdown, acceptance_criteria[{id,text}], references[{label,uri,sha256?}], content_sha256, created_by, created_at |
 | PlanInput | items[{key,title,instructions,criterion_ids[],depends_on[],required_capabilities[],allowed_paths[],resource_keys[]}], delivery_key；见工作流；省略时生成一个主任务 |
-| Run | id, requirement_id, requirement_version, run_no, policy_version, policy_digest, base_sha, state, revision, delivery_item_id, created_at, ended_at? |
+| Run | id, requirement_id, requirement_version, run_no, policy_version, policy_digest, base_sha, base_verification (UNVERIFIED/VERIFIED，由可信 Git 核验状态决定，尚未接通 manager 时为 UNVERIFIED), state, revision, delivery_item_id, created_at, ended_at? |
 | WorkItem | id, run_id, plan_key, title, instructions, criterion_ids[], dependency_ids[], allowed_paths[], required_capabilities[], resource_keys[], role (CHANGE/ANCHOR), phase, state, blocked_reason?, paused_from?, priority, attempt_counts, candidate_sha?, candidate_epoch, revision, available_at, active_execution_id? |
 | Execution | id, work_item_id, phase, attempt_no, fence, actor_id, engine?, model_label?, state, leased_at, lease_expires_at, heartbeat_seq, last_heartbeat_at?, candidate_epoch?, candidate_sha?, external_ref?, outcome_code?, summary?, ended_at? |
 | Assignment | project, policy（冻结版本）, requirement_version, run, work_item, dependency_outputs[{work_item_id,sha}], unresolved_findings[], resolved_decisions[], execution, workspace_spec{repository_url,target_ref,base_sha,work_ref,allowed_paths}, lease_expires_at；不返回凭据 |

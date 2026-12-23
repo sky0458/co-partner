@@ -14,7 +14,7 @@ STRANGER = "00000000-0000-4000-8000-000000000003"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate"}
 
 class Client:
     validators = {}
@@ -181,10 +181,28 @@ def main():
             readback=owner.tool("co_partner_project_get",{"project_id":project})
             assert readback["result"]["project"]["enabled"] is False
             assert readback["result"]["policy"]["version"]=="2"
+        activation={"project_id":project,"idempotency_key":key(7),"expected_revision":"2",
+                    "requirement_id":req,"version":"2","base_sha":"a"*40}
+        with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_requirement_activate",activation)["error"]["code"]=="PROJECT_DISABLED"
+            enabled=owner.tool("co_partner_project_set_enabled",{"project_id":project,"idempotency_key":key(8),
+                         "expected_revision":"3","enabled":True,"reason":"maintenance complete"})
+            assert enabled["ok"],enabled
+            activated=owner.tool("co_partner_requirement_activate",activation)
+            assert activated["ok"],activated
+            assert activated["result"]["requirement"]["derived_status"]=="READY"
+            assert activated["result"]["run"]["policy_version"]=="2"
+            assert activated["result"]["run"]["base_verification"]=="UNVERIFIED"
+            assert len(activated["result"]["work_items"])==1
+            assert activated["result"]["work_items"][0]["role"]=="ANCHOR"
+        with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_requirement_activate",activation)==activated
+            seen=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
+            assert seen["result"]["run"]==activated["result"]["run"]
         with Client(binary,db,STRANGER) as stranger:
             denied=stranger.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
             assert denied["error"]["code"]=="NOT_FOUND"
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 7 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 8 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

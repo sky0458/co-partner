@@ -3,7 +3,7 @@
 //! (authorization, versioning, lifecycle and idempotency) are made in Domain.
 
 use async_trait::async_trait;
-use co_partner_contracts::v1::{records::*, ControlError, ControlResult, ErrorCode};
+use co_partner_contracts::v1::{records::*, ControlError, ControlResult, ErrorCode, WorkItem};
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, Transaction};
 
 use crate::SqliteRepository;
@@ -62,6 +62,20 @@ pub trait ControlTransaction: Send {
         requirement: &str,
         id: &str,
     ) -> ControlResult<Option<RunRow>>;
+    async fn insert_run(
+        &mut self,
+        row: &RunRow,
+        actor: &str,
+        rerun_from: Option<&str>,
+    ) -> ControlResult<()>;
+    async fn insert_plan_item(&mut self, item: &WorkItem, now: i64) -> ControlResult<()>;
+    async fn insert_plan_dependency(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+        predecessor: &str,
+    ) -> ControlResult<()>;
     async fn insert_requirement(&mut self, row: &RequirementRow) -> ControlResult<()>;
     async fn insert_version(&mut self, row: &VersionRow) -> ControlResult<()>;
     async fn replace_requirement_head(
@@ -431,6 +445,47 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)?
             .map(run_row)
             .transpose()
+    }
+    async fn insert_run(
+        &mut self,
+        r: &RunRow,
+        actor: &str,
+        rerun_from: Option<&str>,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO requirement_runs(id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,delivery_item_id,state,revision,activated_by,rerun_from_id,created_at_ms,updated_at_ms,ended_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&r.id).bind(&r.project_id).bind(&r.requirement_id).bind(r.requirement_version).bind(r.run_no).bind(r.policy_version).bind(&r.base_sha).bind(&r.delivery_item_id).bind(&r.state).bind(r.revision).bind(actor).bind(rerun_from).bind(r.created_at_ms).bind(r.created_at_ms).bind(r.ended_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_plan_item(&mut self, item: &WorkItem, now: i64) -> ControlResult<()> {
+        // Store typed domain facts; initialization invariants are determined by Domain.
+        use co_partner_contracts::v1::WorkRole;
+        let role = match item.role {
+            WorkRole::Anchor => "ANCHOR",
+            WorkRole::Change => "CHANGE",
+        };
+        let encode = |v: &Vec<String>| {
+            serde_json::to_string(v).map_err(|_| ControlError {
+                code: ErrorCode::InternalError,
+                message: "Encoding plan failed.".into(),
+                retryable: false,
+                details: Default::default(),
+            })
+        };
+        sqlx::query("INSERT INTO work_items(id,project_id,run_id,plan_key,role,title,instructions,criterion_ids_json,allowed_paths_json,required_capabilities_json,resource_keys_json,priority,phase,state,revision,available_at_ms,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'DEVELOP','QUEUED',1,?,?,?)")
+            .bind(&item.id).bind(&item.project_id).bind(&item.run_id).bind(&item.plan_key).bind(role).bind(&item.title).bind(&item.instructions)
+            .bind(encode(&item.criterion_ids)?).bind(encode(&item.allowed_paths)?).bind(encode(&item.required_capabilities)?).bind(encode(&item.resource_keys)?)
+            .bind(i64::from(item.priority)).bind(now).bind(now).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn insert_plan_dependency(
+        &mut self,
+        project: &str,
+        run: &str,
+        item: &str,
+        predecessor: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO work_item_dependencies(project_id,run_id,work_item_id,depends_on_id) VALUES (?,?,?,?)").bind(project).bind(run).bind(item).bind(predecessor).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
     }
     async fn insert_requirement(&mut self, r: &RequirementRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO requirements(id,project_id,external_ref,head_version,revision,created_by,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?)")
