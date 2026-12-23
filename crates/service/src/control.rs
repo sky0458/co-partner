@@ -237,6 +237,69 @@ impl ControlService {
     ) -> ControlResult<ListPage<Decision>> {
         self.domain.decision_list(actor, input).await
     }
+    pub async fn audit_list(
+        &self,
+        actor: &AuthContext,
+        input: AuditList,
+    ) -> ControlResult<ListPage<AuditEvent>> {
+        self.domain.audit_list(actor, input).await
+    }
+    pub async fn finding_list(
+        &self,
+        actor: &AuthContext,
+        input: FindingList,
+    ) -> ControlResult<ListPage<Finding>> {
+        self.domain.finding_list(actor, input).await
+    }
+    pub async fn review_list(
+        &self,
+        actor: &AuthContext,
+        input: ReviewList,
+    ) -> ControlResult<ListPage<Review>> {
+        self.domain.review_list(actor, input).await
+    }
+    pub async fn execution_get(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionGet,
+    ) -> ControlResult<ExecutionDetails> {
+        self.domain.execution_get(actor, input).await
+    }
+    pub async fn work_item_get(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemGet,
+    ) -> ControlResult<WorkItemDetails> {
+        self.domain.work_item_get(actor, input).await
+    }
+    pub async fn work_item_list(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemList,
+    ) -> ControlResult<ListPage<WorkItem>> {
+        self.domain.work_item_list(actor, input).await
+    }
+    pub async fn requirement_history(
+        &self,
+        actor: &AuthContext,
+        input: RequirementHistory,
+    ) -> ControlResult<HistoryPage> {
+        self.domain.requirement_history(actor, input).await
+    }
+    pub async fn requirement_list(
+        &self,
+        actor: &AuthContext,
+        input: RequirementList,
+    ) -> ControlResult<ListPage<Requirement>> {
+        self.domain.requirement_list(actor, input).await
+    }
+    pub async fn executor_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorList,
+    ) -> ControlResult<ListPage<PrincipalProfile>> {
+        self.domain.executor_list(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

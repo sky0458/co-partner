@@ -123,6 +123,15 @@ fn tools() -> Vec<Tool> {
         tool::<ExecutionReconcile,ReconcileResult>("co_partner_execution_reconcile","独立对账，当前人工安全证据仅允许无外部待确认操作的STOPPED/NO_EFFECT；未知保持资源占用。",false,true),
         tool::<DecisionResolve,DecisionResult>("co_partner_decision_resolve","OWNER解析真实人工决策，恢复原阶段，不越过领取门禁。",false,true),
         tool::<DecisionList,ListPage<Decision>>("co_partner_decision_list","当前项目决策分页与结果。",true,false),
+        tool::<AuditList,ListPage<AuditEvent>>("co_partner_audit_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<FindingList,ListPage<Finding>>("co_partner_finding_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<ReviewList,ListPage<Review>>("co_partner_review_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<ExecutionGet,ExecutionDetails>("co_partner_execution_get","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<WorkItemGet,WorkItemDetails>("co_partner_work_item_get","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<WorkItemList,ListPage<WorkItem>>("co_partner_work_item_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<RequirementHistory,HistoryPage>("co_partner_requirement_history","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<RequirementList,ListPage<Requirement>>("co_partner_requirement_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
+        tool::<ExecutorList,ListPage<PrincipalProfile>>("co_partner_executor_list","授权项目实际数据读取；列表采用签名keyset分页。",true,false),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -358,6 +367,45 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_decision_list" => match decode::<DecisionList>(args) {
                 Ok(input) => read(&actor, self.service.decision_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_executor_list" => match decode::<ExecutorList>(args) {
+                Ok(input) => read(&actor, self.service.executor_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_list" => match decode::<RequirementList>(args) {
+                Ok(input) => read(&actor, self.service.requirement_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_requirement_history" => match decode::<RequirementHistory>(args) {
+                Ok(input) => read(
+                    &actor,
+                    self.service.requirement_history(&actor, input).await,
+                ),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_list" => match decode::<WorkItemList>(args) {
+                Ok(input) => read(&actor, self.service.work_item_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_work_item_get" => match decode::<WorkItemGet>(args) {
+                Ok(input) => read(&actor, self.service.work_item_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_execution_get" => match decode::<ExecutionGet>(args) {
+                Ok(input) => read(&actor, self.service.execution_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_review_list" => match decode::<ReviewList>(args) {
+                Ok(input) => read(&actor, self.service.review_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_finding_list" => match decode::<FindingList>(args) {
+                Ok(input) => read(&actor, self.service.finding_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_audit_list" => match decode::<AuditList>(args) {
+                Ok(input) => read(&actor, self.service.audit_list(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

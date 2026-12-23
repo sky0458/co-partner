@@ -19,7 +19,7 @@ REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile","co_partner_decision_resolve","co_partner_decision_list"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile","co_partner_decision_resolve","co_partner_decision_list","co_partner_executor_list","co_partner_requirement_list","co_partner_requirement_history","co_partner_work_item_list","co_partner_work_item_get","co_partner_execution_get","co_partner_review_list","co_partner_finding_list","co_partner_audit_list"}
 
 class Client:
     validators = {}
@@ -597,10 +597,40 @@ def main():
                 assert len(seen)>=2
             projects=owner.tool("co_partner_project_list",{"enabled":True})
             assert projects["ok"] and project in [p["id"] for p in projects["result"]["items"]]
+            executors=owner.tool("co_partner_executor_list",{"project_id":project,"phase":"REVIEW","enabled":True})
+            assert executors["ok"] and len(executors["result"]["items"])>=2,executors
+            done=owner.tool("co_partner_requirement_list",{"project_id":project,"status":"DONE"})
+            assert done["ok"] and any(r["id"]==third["result"]["requirement"]["id"] for r in done["result"]["items"]),done
+            assert all(r["derived_status"]=="DONE" for r in done["result"]["items"])
+            history={"project_id":project,"requirement_id":req,"kind":"VERSIONS","limit":1}
+            first_version=owner.tool("co_partner_requirement_history",history)
+            assert first_version["ok"] and first_version["result"]["kind"]=="VERSIONS" and first_version["result"]["items"][0]["version"]=="1",first_version
+            assert owner.tool("co_partner_requirement_history",{**history,"cursor":first_version["result"]["next_cursor"]})["result"]["items"][0]["version"]=="2"
+            runs=owner.tool("co_partner_requirement_history",{**history,"kind":"RUNS"})
+            assert runs["ok"] and runs["result"]["kind"]=="RUNS" and runs["result"]["items"][0]["state"]=="CANCELLED",runs
+            done_items=owner.tool("co_partner_work_item_list",{"project_id":project,"run_id":run_id,"state":"DONE"})
+            assert done_items["ok"] and len(done_items["result"]["items"])==1
+            work=owner.tool("co_partner_work_item_get",{"project_id":project,"work_item_id":val2["work_item"]["id"]})
+            assert work["ok"] and work["result"]["work_item"]["state"]=="DONE" and work["result"]["latest_execution"],work
+            details=owner.tool("co_partner_execution_get",{"project_id":project,"execution_id":work["result"]["latest_execution"]["id"]})
+            assert details["ok"] and details["result"]["execution"]["work_item_id"]==val2["work_item"]["id"],details
+            reviews=owner.tool("co_partner_review_list",{"project_id":project,"work_item_id":val2["work_item"]["id"],"target_sha":fixed_candidate})
+            assert reviews["ok"] and len(reviews["result"]["items"])>=4,reviews
+            findings=owner.tool("co_partner_finding_list",{"project_id":project,"work_item_id":val2["work_item"]["id"],"status":"RESOLVED","severity":"HIGH"})
+            assert findings["ok"] and findings["result"]["items"][0]["id"]==finding,findings
+            audit=owner.tool("co_partner_audit_list",{"project_id":project,"aggregate_type":"DELIVERY","limit":1})
+            assert audit["ok"] and audit["result"]["items"] and audit["result"]["next_cursor"],audit
+            later=owner.tool("co_partner_audit_list",{"project_id":project,"aggregate_type":"DELIVERY","limit":1,"cursor":audit["result"]["next_cursor"]})
+            assert later["ok"] and int(later["result"]["items"][0]["seq"])>int(audit["result"]["items"][0]["seq"]),later
+            incremental=owner.tool("co_partner_audit_list",{"project_id":project,"aggregate_type":"DELIVERY","after_seq":audit["result"]["items"][0]["seq"],"limit":1})
+            assert incremental["ok"] and incremental["result"]["items"][0]==later["result"]["items"][0]
+
         with Client(binary,db,STRANGER) as another_member:
             assert another_member.tool("co_partner_delivery_get",{**filters,"cursor":cursor})["error"]["code"]=="CURSOR_INVALID"
         with Client(binary,db,ADMIN,admin=True) as admin:
             assert admin.tool("co_partner_project_list",{})["result"]["items"]==[]
+            for name,args in [("co_partner_requirement_list",{"project_id":project}),("co_partner_audit_list",{"project_id":project}),("co_partner_execution_get",{"project_id":project,"execution_id":details["result"]["execution"]["id"]}),("co_partner_executor_list",{"project_id":project})]:
+                assert admin.tool(name,args)["error"]["code"]=="NOT_FOUND"
         with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
             fresh=owner.tool("co_partner_requirement_create",{**content,"idempotency_key":key(125),"external_ref":"wire-decision"})
             assert fresh["ok"],fresh
@@ -682,7 +712,7 @@ def main():
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 32 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 41 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

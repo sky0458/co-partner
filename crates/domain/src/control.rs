@@ -4609,12 +4609,19 @@ impl ControlDomain {
                     let jitter =
                         i64::from(u16::from_be_bytes([random[0], random[1]])) % (scaled / 5 + 1);
                     let delay = scaled.saturating_add(jitter).min(cap);
-                    w.state = "RETRY_WAIT".into();
+                    w.state = if base > cap { "BLOCKED" } else { "RETRY_WAIT" }.into();
                     w.available_at_ms = context.now + delay;
-                    w.block_reason = Some("RETRY_AUTHORIZED".into());
+                    w.block_reason = Some(
+                        if base > cap {
+                            "RETRY_POLICY_CONFLICT"
+                        } else {
+                            "RETRY_AUTHORIZED"
+                        }
+                        .into(),
+                    );
                     if ex.outcome_code.as_deref() == Some("CODE_DEFECT_RECONCILIATION_REQUIRED") {
                         w.phase = "DEVELOP".into();
-                        if w.candidate_epoch > 0 {
+                        if w.candidate_epoch > 0 && base <= cap {
                             w.block_reason = Some("FIX_REQUIRED".into());
                         }
                     }
@@ -4774,6 +4781,538 @@ impl ControlDomain {
                 id: r.id.clone(),
             },
             decision_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn executor_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorList,
+    ) -> ControlResult<ListPage<PrincipalProfile>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "DISPATCHER"]).await?;
+        let role = match input.phase {
+            Some(WorkPhase::Develop) => Some("DEVELOPER"),
+            Some(WorkPhase::Validate) => Some("VALIDATOR"),
+            Some(WorkPhase::Review) => Some("REVIEWER"),
+            Some(WorkPhase::Deliver) => return Err(invalid("phase")),
+            None => None,
+        };
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "executor_list",
+            &(&input.project_id, &input.phase, &input.enabled),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .executor_page(&input, role, &cursor.position, cursor.limit + 1)
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.principal_id.clone(),
+            },
+            |r| {
+                Ok(PrincipalProfile {
+                    principal_id: r.principal_id.clone(),
+                    kind: "EXECUTOR".into(),
+                    display_name: r.display_name.clone(),
+                    engine: Some(r.engine.clone()),
+                    model_label: r.model_label.clone(),
+                    capabilities: serde_json::from_str(&r.capabilities_json)
+                        .map_err(|_| internal())?,
+                    enabled: r.enabled,
+                    revision: r.revision.to_string(),
+                })
+            },
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn requirement_list(
+        &self,
+        actor: &AuthContext,
+        input: RequirementList,
+    ) -> ControlResult<ListPage<Requirement>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        if input.priority.is_some_and(|p| p > 100) {
+            return Err(invalid("priority"));
+        }
+        let updated = input
+            .updated_since
+            .as_ref()
+            .map(|v| {
+                DateTime::parse_from_rfc3339(v)
+                    .map(|d| d.timestamp_millis())
+                    .map_err(|_| invalid("updated_since"))
+            })
+            .transpose()?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "requirement_list",
+            &(
+                &input.project_id,
+                &input.status,
+                &input.external_ref,
+                &input.priority,
+                updated,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .requirements_page(&input, updated, &cursor.position, cursor.limit + 1)
+            .await?;
+        let page = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            |r| Ok(r.clone()),
+        )?;
+        let mut items = Vec::new();
+        for r in page.items {
+            let head = tx
+                .version(&r.project_id, &r.id, r.head_version)
+                .await?
+                .ok_or_else(internal)?;
+            let run = tx
+                .latest_run(&r.project_id, &r.id, Some(r.head_version))
+                .await?;
+            let dto = requirement_result(&r, &head, &head, run.as_ref(), run.as_ref())?.requirement;
+            if input.status.is_none_or(|v| v == dto.derived_status) {
+                items.push(dto);
+            }
+        }
+        tx.commit().await?;
+        Ok(ListPage {
+            items,
+            next_cursor: page.next_cursor,
+        })
+    }
+    pub async fn requirement_history(
+        &self,
+        actor: &AuthContext,
+        input: RequirementHistory,
+    ) -> ControlResult<HistoryPage> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        tx.requirement(&input.project_id, &input.requirement_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "requirement_history",
+            &(&input.project_id, &input.requirement_id, &input.kind),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let page = match input.kind {
+            HistoryKind::Versions => {
+                let rows = tx
+                    .versions_page(
+                        &input.project_id,
+                        &input.requirement_id,
+                        &cursor.position,
+                        cursor.limit + 1,
+                    )
+                    .await?;
+                let p = cursor.finish(
+                    rows,
+                    |r| PagePosition {
+                        time: r.version,
+                        id: String::new(),
+                    },
+                    version_dto,
+                )?;
+                HistoryPage::Versions {
+                    items: p.items,
+                    next_cursor: p.next_cursor,
+                }
+            }
+            HistoryKind::Runs => {
+                let rows = tx
+                    .runs_page(
+                        &input.project_id,
+                        &input.requirement_id,
+                        &cursor.position,
+                        cursor.limit + 1,
+                    )
+                    .await?;
+                let p = cursor.finish(
+                    rows,
+                    |r| PagePosition {
+                        time: r.run_no,
+                        id: r.id.clone(),
+                    },
+                    run_dto,
+                )?;
+                HistoryPage::Runs {
+                    items: p.items,
+                    next_cursor: p.next_cursor,
+                }
+            }
+        };
+        tx.commit().await?;
+        Ok(page)
+    }
+    pub async fn work_item_list(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemList,
+    ) -> ControlResult<ListPage<WorkItem>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let phase = input.phase.map(enum_text).transpose()?;
+        let state = input.state.map(enum_text).transpose()?;
+        if let Some(caps) = &input.capabilities {
+            distinct_labels(caps, "capabilities")?;
+        }
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "work_item_list",
+            &(
+                &input.project_id,
+                &input.run_id,
+                &input.requirement_id,
+                &phase,
+                &state,
+                &input.eligible_only,
+                &input.capabilities,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .work_page(
+                &input,
+                phase.as_deref(),
+                state.as_deref(),
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let page = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            |r| Ok(r.clone()),
+        )?;
+        let profile = tx.executor_profile(&actor.principal_id).await?;
+        let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let policy = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let roles = tx.roles(&project.id, &actor.principal_id).await?;
+        let mut items = Vec::new();
+        for r in page.items {
+            let required: Vec<String> =
+                serde_json::from_str(&r.required_capabilities_json).map_err(|_| internal())?;
+            if input
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| required.iter().any(|v| !c.contains(v)))
+            {
+                continue;
+            }
+            if input.eligible_only == Some(true) {
+                if !project.enabled
+                    || !matches!(r.state.as_str(), "QUEUED" | "RETRY_WAIT")
+                    || r.available_at_ms > Utc::now().timestamp_millis()
+                    || !roles
+                        .iter()
+                        .any(|role| Some(role.as_str()) == phase_role(&r.phase))
+                {
+                    continue;
+                }
+                let Some(prof) = profile.as_ref().filter(|p| p.enabled) else {
+                    continue;
+                };
+                let run = tx
+                    .run_by_id(&r.project_id, &r.run_id)
+                    .await?
+                    .ok_or_else(internal)?;
+                if run.state != "ACTIVE"
+                    || !run.base_verified
+                    || tx
+                        .dependency_outputs(&r.project_id, &r.run_id, &r.id)
+                        .await?
+                        .iter()
+                        .any(|(_, sha, status)| sha.is_none() || status != "DONE")
+                {
+                    continue;
+                }
+                let frozen = policy_dto(
+                    &tx.policy(&r.project_id, run.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                let filter = WorkItemClaim {
+                    project_id: r.project_id.clone(),
+                    idempotency_key: String::new(),
+                    work_item_id: Some(r.id.clone()),
+                    phase: input.phase,
+                    capabilities: input.capabilities.clone(),
+                    lease_seconds: None,
+                };
+                if claim_security(&r, prof, &frozen, &policy, &filter)?.is_none() {
+                    continue;
+                }
+                if r.phase == "REVIEW"
+                    && tx
+                        .contributor_ids(&r.project_id, &r.run_id, &r.id)
+                        .await?
+                        .contains(&actor.principal_id)
+                {
+                    continue;
+                }
+            }
+            items.push(assemble_work(&mut *tx, &r).await?);
+        }
+        tx.commit().await?;
+        Ok(ListPage {
+            items,
+            next_cursor: page.next_cursor,
+        })
+    }
+    pub async fn work_item_get(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemGet,
+    ) -> ControlResult<WorkItemDetails> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let w = tx
+            .work_row(&input.project_id, &input.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let details = WorkItemDetails {
+            work_item: assemble_work(&mut *tx, &w).await?,
+            latest_execution: tx
+                .latest_execution(&w.project_id, &w.id)
+                .await?
+                .as_ref()
+                .map(execution_dto)
+                .transpose()?,
+            dependency_outputs: tx
+                .dependency_outputs(&w.project_id, &w.run_id, &w.id)
+                .await?
+                .into_iter()
+                .filter_map(|(id, sha, status)| {
+                    if status == "DONE" {
+                        sha.map(|sha| DependencyOutput {
+                            work_item_id: id,
+                            sha,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            findings: tx
+                .open_findings(&w.project_id, &w.id)
+                .await?
+                .iter()
+                .map(finding_dto)
+                .collect::<ControlResult<_>>()?,
+        };
+        tx.commit().await?;
+        Ok(details)
+    }
+    pub async fn execution_get(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionGet,
+    ) -> ControlResult<ExecutionDetails> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let ex = tx
+            .execution_row(&input.project_id, &input.execution_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let summary = tx
+            .execution_evidence_summary(&ex.project_id, &ex.id)
+            .await?
+            .into_iter()
+            .map(|(k, v)| Ok((k, u64::try_from(v).map_err(|_| internal())?)))
+            .collect::<ControlResult<_>>()?;
+        let details = ExecutionDetails {
+            execution: execution_dto(&ex)?,
+            reconciliation_state: ex.reconciliation_state,
+            evidence_summary: summary,
+        };
+        tx.commit().await?;
+        Ok(details)
+    }
+    pub async fn review_list(
+        &self,
+        actor: &AuthContext,
+        input: ReviewList,
+    ) -> ControlResult<ListPage<Review>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "review_list",
+            &(&input.project_id, &input.work_item_id, &input.target_sha),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .reviews_page(&input, &cursor.position, cursor.limit + 1)
+            .await?;
+        let page = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            |r| Ok(r.clone()),
+        )?;
+        let mut items = Vec::new();
+        for r in page.items {
+            items.push(Review {
+                id: r.id.clone(),
+                project_id: r.project_id.clone(),
+                execution_id: r.execution_id,
+                work_item_id: r.work_item_id,
+                candidate_epoch: r.candidate_epoch.to_string(),
+                target_sha: r.target_sha,
+                reviewer_id: r.reviewer_id,
+                verdict: serde_json::from_value(Value::String(r.verdict))
+                    .map_err(|_| internal())?,
+                summary: r.summary,
+                criterion_results: serde_json::from_str(&r.criterion_results_json)
+                    .map_err(|_| internal())?,
+                finding_ids: tx
+                    .review_finding_ids(&r.project_id, &r.id, "REPORTED")
+                    .await?,
+                resolved_finding_ids: tx
+                    .review_finding_ids(&r.project_id, &r.id, "RESOLVED")
+                    .await?,
+                created_at: dt(r.created_at_ms)?,
+            });
+        }
+        tx.commit().await?;
+        Ok(ListPage {
+            items,
+            next_cursor: page.next_cursor,
+        })
+    }
+    pub async fn finding_list(
+        &self,
+        actor: &AuthContext,
+        input: FindingList,
+    ) -> ControlResult<ListPage<Finding>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let state = input.status.map(enum_text).transpose()?;
+        let severity = input.severity.map(enum_text).transpose()?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "finding_list",
+            &(&input.project_id, &input.work_item_id, &state, &severity),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .findings_page(
+                &input,
+                state.as_deref(),
+                severity.as_deref(),
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            finding_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn audit_list(
+        &self,
+        actor: &AuthContext,
+        input: AuditList,
+    ) -> ControlResult<ListPage<AuditEvent>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let after = input
+            .after_seq
+            .as_ref()
+            .map(|v| {
+                let n = v.parse::<i64>().map_err(|_| invalid("after_seq"))?;
+                if n < 0 || n.to_string() != *v {
+                    return Err(invalid("after_seq"));
+                }
+                Ok(n)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "audit_list",
+            &(
+                &input.project_id,
+                &input.aggregate_type,
+                &input.aggregate_id,
+                after,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .audit_page(&input, after.max(cursor.position.time), cursor.limit + 1)
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.seq,
+                id: String::new(),
+            },
+            |r| {
+                Ok(AuditEvent {
+                    seq: r.seq.to_string(),
+                    project_id: r.project_id.clone(),
+                    aggregate_type: r.aggregate_type.clone(),
+                    aggregate_id: r.aggregate_id.clone(),
+                    event_type: r.event_type.clone(),
+                    actor_id: r.actor_id.clone(),
+                    request_id: r.request_id.clone(),
+                    occurred_at: dt(r.occurred_at_ms)?,
+                    payload: serde_json::from_str(&r.payload_json).map_err(|_| internal())?,
+                })
+            },
         )?;
         tx.commit().await?;
         Ok(result)
@@ -6684,6 +7223,20 @@ fn run_dto(r: &RunRow) -> ControlResult<Run> {
         delivery_item_id: r.delivery_item_id.clone(),
         created_at: dt(r.created_at_ms)?,
         ended_at: r.ended_at_ms.map(dt).transpose()?,
+    })
+}
+fn version_dto(r: &VersionRow) -> ControlResult<RequirementVersion> {
+    Ok(RequirementVersion {
+        project_id: r.project_id.clone(),
+        requirement_id: r.requirement_id.clone(),
+        version: r.version.to_string(),
+        title: r.title.clone(),
+        body_markdown: r.body_markdown.clone(),
+        acceptance_criteria: serde_json::from_str(&r.acceptance_json).map_err(|_| internal())?,
+        references: serde_json::from_str(&r.references_json).map_err(|_| internal())?,
+        content_sha256: r.content_sha256.clone(),
+        created_by: r.created_by.clone(),
+        created_at: dt(r.created_at_ms)?,
     })
 }
 fn requirement_result(

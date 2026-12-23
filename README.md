@@ -2,7 +2,7 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. Real local MCP stdio with SQLite is available for thirty-two of 41 v1 tools. Durable task leases, candidate validation, independent review and manual owner acceptance are available in the isolated local trusted deployment. No live external execution-tool invocation, remote authenticated HTTP, verified merge/release adapter or automated delivery is available. Not ready for production deployment.
+> Early development. Real local MCP stdio with SQLite is available for all 41 v1 tool names (local implementation; external adapter-dependent modes are deliberately unavailable). Durable task leases, candidate validation, independent review and manual owner acceptance are available in the isolated local trusted deployment. No live external execution-tool invocation, remote authenticated HTTP, verified merge/release adapter or automated delivery is available. Not ready for production deployment.
 
 ## 0.1.3 独立审查与整改闭环 — 2026-12-24
 - 独立审查发现→后继开发者领取缺陷和前候选→真实修复commit必须继承前候选→重新验证→累计贡献者排除→独立复审关闭阻断项→多人批准才DELIVER/APPROVED。
@@ -111,3 +111,7 @@ python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
 To enable actual local Git base verification, the trusted deployment may also set `CO_PARTNER_TRUSTED_GIT_URL` to the exact registered repository URL and `CO_PARTNER_TRUSTED_GIT_CHECKOUT` to an explicit canonical dedicated 0700 trusted local checkout (Linux, no external executor write access, no shared alternate object directory). No tool may configure this mapping. The local Git executable must be installed at /usr/bin/git; no network, fetch or push is performed.
 
 Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented sixteen tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `project_member_set`, `executor_register`, `requirement_create`, `requirement_update` `requirement_get`, `requirement_activate`, `work_item_claim` `execution_heartbeat` `execution_report`, `evidence_add` `evidence_verify` and `review_submit`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).
+
+### Read pagination and decision privacy
+
+Keyset cursors are ten-minute signed continuations of live reads, not a frozen snapshot; state or membership can change between pages. The eligible-only view is a hint; only claim establishes authorization and a lease. A filtered page may be sparse and still have a continuation. Decision questions/answers are bounded project business content, readable only by authorized project members; never place key material, credentials, or bearer tokens in them. An answer does not grant new system permissions; claims still recheck all policy and role boundaries.

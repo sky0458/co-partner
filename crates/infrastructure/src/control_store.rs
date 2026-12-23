@@ -22,6 +22,78 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn executor_page(
+        &mut self,
+        f: &co_partner_contracts::v1::ExecutorList,
+        role: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutorListRow>>;
+    async fn requirements_page(
+        &mut self,
+        f: &co_partner_contracts::v1::RequirementList,
+        updated_since: Option<i64>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<RequirementRow>>;
+    async fn versions_page(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<VersionRow>>;
+    async fn runs_page(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<RunRow>>;
+    async fn work_page(
+        &mut self,
+        f: &co_partner_contracts::v1::WorkItemList,
+        phase: Option<&str>,
+        state: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<WorkRow>>;
+    async fn latest_execution(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Option<ExecutionRow>>;
+    async fn execution_evidence_summary(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Vec<(String, i64)>>;
+    async fn reviews_page(
+        &mut self,
+        f: &co_partner_contracts::v1::ReviewList,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ReviewRow>>;
+    async fn review_finding_ids(
+        &mut self,
+        project: &str,
+        review: &str,
+        relation: &str,
+    ) -> ControlResult<Vec<String>>;
+    async fn findings_page(
+        &mut self,
+        f: &co_partner_contracts::v1::FindingList,
+        state: Option<&str>,
+        severity: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<FindingRow>>;
+    async fn audit_page(
+        &mut self,
+        f: &co_partner_contracts::v1::AuditList,
+        after: i64,
+        limit: i64,
+    ) -> ControlResult<Vec<AuditRow>>;
     async fn insert_decision(&mut self, d: &DecisionRow) -> ControlResult<()>;
     async fn decision(&mut self, project: &str, id: &str) -> ControlResult<Option<DecisionRow>>;
     async fn resolve_decision(&mut self, d: &DecisionRow, expected: i64) -> ControlResult<bool>;
@@ -819,6 +891,100 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn executor_page(
+        &mut self,
+        f: &co_partner_contracts::v1::ExecutorList,
+        role: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutorListRow>> {
+        sqlx::query("SELECT p.id AS principal_id,p.display_name,e.engine,e.model_label,e.capabilities_json,(p.enabled AND e.enabled) AS enabled,e.revision,p.created_at_ms FROM principals p JOIN executor_profiles e ON e.principal_id=p.id WHERE p.kind='EXECUTOR' AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.principal_id=p.id AND m.revoked_at_ms IS NULL AND m.role IN ('DEVELOPER','VALIDATOR','REVIEWER') AND (? IS NULL OR m.role=?)) AND (? IS NULL OR (p.enabled AND e.enabled)=?) AND (p.created_at_ms,p.id)>(?,?) ORDER BY p.created_at_ms,p.id LIMIT ?").bind(&f.project_id).bind(role).bind(role).bind(f.enabled).bind(f.enabled).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,ExecutorListRow,principal_id,display_name,engine,model_label,capabilities_json,enabled,revision,created_at_ms)).collect()
+    }
+    async fn requirements_page(
+        &mut self,
+        f: &co_partner_contracts::v1::RequirementList,
+        updated_since: Option<i64>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<RequirementRow>> {
+        sqlx::query("SELECT r.* FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version WHERE r.project_id=? AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR r.updated_at_ms>=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?").bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
+    }
+    async fn versions_page(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<VersionRow>> {
+        sqlx::query("SELECT * FROM requirement_versions WHERE project_id=? AND requirement_id=? AND version>? ORDER BY version LIMIT ?").bind(project).bind(requirement).bind(after.time).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(version_row).collect()
+    }
+    async fn runs_page(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<RunRow>> {
+        sqlx::query(&format!("{RUN_SELECT} WHERE r.project_id=? AND r.requirement_id=? AND r.run_no>? ORDER BY r.run_no LIMIT ?")).bind(project).bind(requirement).bind(after.time).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(run_row).collect()
+    }
+    async fn work_page(
+        &mut self,
+        f: &co_partner_contracts::v1::WorkItemList,
+        phase: Option<&str>,
+        state: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<WorkRow>> {
+        sqlx::query("SELECT w.* FROM work_items w JOIN requirement_runs r ON r.project_id=w.project_id AND r.id=w.run_id WHERE w.project_id=? AND (? IS NULL OR w.run_id=?) AND (? IS NULL OR r.requirement_id=?) AND (? IS NULL OR w.phase=?) AND (? IS NULL OR w.state=?) AND (w.created_at_ms,w.id)>(?,?) ORDER BY w.created_at_ms,w.id LIMIT ?").bind(&f.project_id).bind(&f.run_id).bind(&f.run_id).bind(&f.requirement_id).bind(&f.requirement_id).bind(phase).bind(phase).bind(state).bind(state).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(work_record).collect()
+    }
+    async fn latest_execution(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Option<ExecutionRow>> {
+        sqlx::query("SELECT * FROM executions WHERE project_id=? AND work_item_id=? ORDER BY leased_at_ms DESC,fence DESC LIMIT 1").bind(project).bind(item).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(execution_record).transpose()
+    }
+    async fn execution_evidence_summary(
+        &mut self,
+        project: &str,
+        id: &str,
+    ) -> ControlResult<Vec<(String, i64)>> {
+        sqlx::query_as("SELECT verification,COUNT(*) FROM evidence WHERE project_id=? AND execution_id=? GROUP BY verification").bind(project).bind(id).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn reviews_page(
+        &mut self,
+        f: &co_partner_contracts::v1::ReviewList,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ReviewRow>> {
+        sqlx::query("SELECT * FROM reviews WHERE project_id=? AND (? IS NULL OR work_item_id=?) AND (? IS NULL OR target_sha=?) AND (created_at_ms,id)>(?,?) ORDER BY created_at_ms,id LIMIT ?").bind(&f.project_id).bind(&f.work_item_id).bind(&f.work_item_id).bind(&f.target_sha).bind(&f.target_sha).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,ReviewRow,id,project_id,work_item_id,execution_id,candidate_epoch,target_sha,reviewer_id,verdict,summary,criterion_results_json,created_at_ms)).collect()
+    }
+    async fn review_finding_ids(
+        &mut self,
+        project: &str,
+        review: &str,
+        relation: &str,
+    ) -> ControlResult<Vec<String>> {
+        sqlx::query_scalar("SELECT finding_id FROM review_finding_links WHERE project_id=? AND review_id=? AND relation=? ORDER BY finding_id").bind(project).bind(review).bind(relation).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn findings_page(
+        &mut self,
+        f: &co_partner_contracts::v1::FindingList,
+        state: Option<&str>,
+        severity: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<FindingRow>> {
+        sqlx::query("SELECT f.*,r.candidate_epoch AS origin_epoch FROM findings f JOIN reviews r ON r.project_id=f.project_id AND r.id=f.origin_review_id WHERE f.project_id=? AND (? IS NULL OR f.work_item_id=?) AND (? IS NULL OR f.status=?) AND (? IS NULL OR f.severity=?) AND (f.created_at_ms,f.id)>(?,?) ORDER BY f.created_at_ms,f.id LIMIT ?").bind(&f.project_id).bind(&f.work_item_id).bind(&f.work_item_id).bind(state).bind(state).bind(severity).bind(severity).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(finding_record).collect()
+    }
+    async fn audit_page(
+        &mut self,
+        f: &co_partner_contracts::v1::AuditList,
+        after: i64,
+        limit: i64,
+    ) -> ControlResult<Vec<AuditRow>> {
+        sqlx::query("SELECT seq,project_id,aggregate_type,aggregate_id,event_type,actor_id,request_id,occurred_at_ms,payload_json FROM audit_events WHERE project_id=? AND (? IS NULL OR aggregate_type=?) AND (? IS NULL OR aggregate_id=?) AND seq>? ORDER BY seq LIMIT ?").bind(&f.project_id).bind(&f.aggregate_type).bind(&f.aggregate_type).bind(&f.aggregate_id).bind(&f.aggregate_id).bind(after).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,AuditRow,seq,project_id,aggregate_type,aggregate_id,event_type,actor_id,request_id,occurred_at_ms,payload_json)).collect()
+    }
     async fn insert_decision(&mut self, d: &DecisionRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO decisions(id,project_id,run_id,work_item_id,execution_id,question,options_json,allow_free_text,state,response_json,requested_by,resolved_by,revision,created_at_ms,resolved_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(&d.id).bind(&d.project_id).bind(&d.run_id).bind(&d.work_item_id).bind(&d.execution_id).bind(&d.question).bind(&d.options_json).bind(d.allow_free_text).bind(&d.state).bind(&d.response_json).bind(&d.requested_by).bind(&d.resolved_by).bind(d.revision).bind(d.created_at_ms).bind(d.resolved_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())

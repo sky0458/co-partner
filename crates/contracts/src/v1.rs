@@ -1187,6 +1187,144 @@ pub struct DecisionList {
     pub work_item_id: Option<String>,
     pub status: Option<DecisionStatus>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub phase: Option<WorkPhase>,
+    pub enabled: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub status: Option<RequirementStatus>,
+    pub external_ref: Option<String>,
+    #[schemars(range(min = 0, max = 100))]
+    pub priority: Option<u8>,
+    pub updated_since: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HistoryKind {
+    Versions,
+    Runs,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementHistory {
+    pub project_id: String,
+    pub requirement_id: String,
+    pub kind: HistoryKind,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub enum HistoryPage {
+    Versions {
+        items: Vec<RequirementVersion>,
+        next_cursor: Option<String>,
+    },
+    Runs {
+        items: Vec<Run>,
+        next_cursor: Option<String>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItemList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub run_id: Option<String>,
+    pub requirement_id: Option<String>,
+    pub phase: Option<WorkPhase>,
+    pub state: Option<WorkState>,
+    pub eligible_only: Option<bool>,
+    pub capabilities: Option<Vec<String>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItemGet {
+    pub project_id: String,
+    pub work_item_id: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItemDetails {
+    pub work_item: WorkItem,
+    pub latest_execution: Option<Execution>,
+    pub dependency_outputs: Vec<DependencyOutput>,
+    pub findings: Vec<Finding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionGet {
+    pub project_id: String,
+    pub execution_id: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionDetails {
+    pub execution: Execution,
+    pub reconciliation_state: String,
+    pub evidence_summary: BTreeMap<String, u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub work_item_id: Option<String>,
+    pub target_sha: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindingList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub work_item_id: Option<String>,
+    pub status: Option<FindingStatus>,
+    pub severity: Option<Severity>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub aggregate_type: Option<String>,
+    pub aggregate_id: Option<String>,
+    pub after_seq: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditEvent {
+    pub seq: String,
+    pub project_id: String,
+    pub aggregate_type: String,
+    pub aggregate_id: String,
+    pub event_type: String,
+    pub actor_id: String,
+    pub request_id: String,
+    pub occurred_at: String,
+    pub payload: Value,
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;
@@ -1212,6 +1350,29 @@ pub mod records {
         pub revision: i64,
         pub created_at_ms: i64,
         pub resolved_at_ms: Option<i64>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ExecutorListRow {
+        pub principal_id: String,
+        pub display_name: String,
+        pub engine: String,
+        pub model_label: Option<String>,
+        pub capabilities_json: String,
+        pub enabled: bool,
+        pub revision: i64,
+        pub created_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AuditRow {
+        pub seq: i64,
+        pub project_id: String,
+        pub aggregate_type: String,
+        pub aggregate_id: String,
+        pub event_type: String,
+        pub actor_id: String,
+        pub request_id: String,
+        pub occurred_at_ms: i64,
+        pub payload_json: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct DeliveryRow {
