@@ -17,6 +17,8 @@ const SCHEMA_SHA256: &str = include_str!("../../../migrations/sqlite/schema.sha2
 pub enum SqliteOpenError {
     /// A non-file/invalid database path.
     InvalidPath,
+    /// Unsafe storage directory, file, link, permissions, or unsupported OS ACL profile.
+    UnsafeStorage,
     /// Native connection/settings failure.
     Database(sqlx::Error),
     /// SQLx versioned schema migration failure.
@@ -58,15 +60,81 @@ pub struct SqliteRepository {
     pub(crate) pool: SqlitePool,
 }
 
+// Trust boundary for the local process profile; an administrator must create a private
+// directory. SQLite can create WAL/SHM sidecars only inside that owned directory.
+#[cfg(unix)]
+fn private_database_path(path: &Path) -> Result<std::path::PathBuf, SqliteOpenError> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::ErrorKind,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let reject = |_| SqliteOpenError::UnsafeStorage;
+    if !path.is_absolute() {
+        return Err(SqliteOpenError::UnsafeStorage);
+    }
+    let parent = path
+        .parent()
+        .ok_or(SqliteOpenError::UnsafeStorage)?
+        .canonicalize()
+        .map_err(reject)?;
+    let name = path.file_name().ok_or(SqliteOpenError::UnsafeStorage)?;
+    let path = parent.join(name);
+    let uid = rustix::process::geteuid().as_raw();
+    let directory = fs::metadata(&parent).map_err(reject)?;
+    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o077 != 0 {
+        return Err(SqliteOpenError::UnsafeStorage);
+    }
+    let check = |file: &Path, required: bool| -> Result<(), SqliteOpenError> {
+        match fs::symlink_metadata(file) {
+            Ok(m) if m.is_file() && m.uid() == uid && m.mode() & 0o077 == 0 && m.nlink() == 1 => {
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && !required => Ok(()),
+            _ => Err(SqliteOpenError::UnsafeStorage),
+        }
+    };
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        check(Path::new(&sidecar), false)?;
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(SqliteOpenError::UnsafeStorage),
+            }
+        }
+        Err(_) => return Err(SqliteOpenError::UnsafeStorage),
+    }
+    check(&path, true)?;
+    Ok(path)
+}
+
+#[cfg(not(unix))]
+fn private_database_path(_: &Path) -> Result<std::path::PathBuf, SqliteOpenError> {
+    // Until this platform has an equivalent owner/ACL check, do not silently run insecurely.
+    Err(SqliteOpenError::UnsafeStorage)
+}
+
 impl SqliteRepository {
     /// Open a real local database file, run versioned migrations and refuse unhealthy settings.
     pub async fn open(path: &Path) -> Result<Self, SqliteOpenError> {
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(SqliteOpenError::InvalidPath);
         }
+        let path = private_database_path(path)?;
         let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
+            .filename(&path)
+            .create_if_missing(false)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)

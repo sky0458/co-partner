@@ -1,11 +1,23 @@
 //! A real, isolated SQLite file, never a production database or an in-memory substitute.
 use co_partner_infrastructure::SqliteRepository;
 use sqlx::Row;
-use tempfile::tempdir;
+
+fn private_test_dir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir().unwrap()
+}
 
 #[tokio::test]
 async fn migrates_file_and_reopens() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     let health = store.health().await.unwrap();
@@ -30,7 +42,7 @@ async fn schema_rejects_orphan_rows() {
         sqlite::{SqliteConnectOptions, SqliteConnection},
         Connection,
     };
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     let mut other = SqliteConnection::connect_with(
@@ -68,7 +80,7 @@ async fn reopened_file_rejects_missing_unique_index() {
         sqlite::{SqliteConnectOptions, SqliteConnection},
         Connection,
     };
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     store.close().await;
@@ -92,7 +104,7 @@ async fn reopened_file_rejects_changed_index_predicate() {
         sqlite::{SqliteConnectOptions, SqliteConnection},
         Connection,
     };
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     store.close().await;
@@ -117,7 +129,7 @@ async fn reopened_file_rejects_lookalike_system_trigger() {
         sqlite::{SqliteConnectOptions, SqliteConnection},
         Connection,
     };
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     store.close().await;
@@ -131,4 +143,32 @@ async fn reopened_file_rejects_lookalike_system_trigger() {
         SqliteRepository::open(&path).await,
         Err(co_partner_infrastructure::SqliteOpenError::Unhealthy)
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn database_requires_private_directory_and_file() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let dir = private_test_dir();
+    let unsafe_dir = dir.path().join("shared");
+    fs::create_dir(&unsafe_dir).unwrap();
+    fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let shared_path = unsafe_dir.join("co-partner.db");
+    assert!(SqliteRepository::open(&shared_path).await.is_err());
+    assert!(!shared_path.exists());
+    let path = dir.path().join("co-partner.db");
+    let store = SqliteRepository::open(&path).await.unwrap();
+    store.close().await;
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let alias = dir.path().join("alias.db");
+    symlink(&path, &alias).unwrap();
+    assert!(SqliteRepository::open(&alias).await.is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(SqliteRepository::open(&path).await.is_err());
 }

@@ -94,6 +94,8 @@ fn tools() -> Vec<Tool> {
     vec![
         tool::<ProjectRegister,ProjectResult>("co_partner_project_register","Register a project and its initial policy with a preprovisioned owner. Requires trusted global administrator.",false,false),
         tool::<ProjectGet,ProjectDetails>("co_partner_project_get","Read an authorized project, current policy and persisted status summary.",true,false),
+        tool::<ProjectPolicyUpdate,ProjectResult>("co_partner_project_policy_update","追加不可变的项目策略版本；仅所有者。",false,false),
+        tool::<ProjectSetEnabled,Project>("co_partner_project_set_enabled","启用或禁用项目的新调度资格；仅所有者。",false,true),
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
@@ -190,6 +192,20 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_project_get" => match decode::<ProjectGet>(args) {
                 Ok(input) => read(&actor, self.service.project_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_project_policy_update" => match decode::<ProjectPolicyUpdate>(args) {
+                Ok(input) => committed(
+                    &actor,
+                    self.service.project_policy_update(&actor, input).await,
+                ),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_project_set_enabled" => match decode::<ProjectSetEnabled>(args) {
+                Ok(input) => committed(
+                    &actor,
+                    self.service.project_set_enabled(&actor, input).await,
+                ),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_create" => match decode::<RequirementCreate>(args) {

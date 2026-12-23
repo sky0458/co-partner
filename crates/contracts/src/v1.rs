@@ -161,20 +161,74 @@ pub struct ResourcePolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRegister {
+    /// 幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
     pub idempotency_key: String,
+    /// 短标识：小写 ASCII、数字、连字符，最多 128。
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[a-z0-9-]+$"))]
     pub slug: String,
+    /// 项目名称：非空且最多 1024 UTF-8 字节。
+    #[schemars(length(min = 1, max = 1024))]
     pub name: String,
     pub repository_url: String,
     pub target_ref: String,
+    /// 已预配且启用的人类主体 UUID。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub owner_principal_id: String,
     pub policy: Policy,
+}
+/// 所有者追加不可变策略版本，运行中的轮次保留原快照。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPolicyUpdate {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
+    pub project_id: String,
+    /// 幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
+    pub idempotency_key: String,
+    /// 正整数版本字符串，服务端以 i64 CAS 比较。
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
+    pub expected_revision: String,
+    pub policy: Policy,
+    /// 修改原因，非空且最多 4096 UTF-8 字节。
+    #[schemars(length(min = 1, max = 4096))]
+    pub reason: String,
+}
+/// 所有者启用或禁用项目；不是强制终止既有执行的接口。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSetEnabled {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
+    pub project_id: String,
+    /// 幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
+    pub idempotency_key: String,
+    /// 正整数版本字符串，服务端以 i64 CAS 比较。
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
+    pub expected_revision: String,
+    pub enabled: bool,
+    /// 修改原因，非空且最多 4096 UTF-8 字节。
+    #[schemars(length(min = 1, max = 4096))]
+    pub reason: String,
 }
 /// Project snapshot in MCP v1 (integers represented as canonical strings).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub id: String,
+    /// 短标识：小写 ASCII、数字、连字符，最多 128。
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[a-z0-9-]+$"))]
     pub slug: String,
+    /// 项目名称：非空且最多 1024 UTF-8 字节。
+    #[schemars(length(min = 1, max = 1024))]
     pub name: String,
     pub repository_url: String,
     pub target_ref: String,
@@ -200,6 +254,10 @@ pub struct ProjectResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectGet {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub project_id: String,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -223,7 +281,11 @@ pub struct ProjectDetails {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceCriterion {
+    /// 验收项稳定 ID，最多 256 UTF-8 字节。
+    #[schemars(length(min = 1, max = 256))]
     pub id: String,
+    /// 验收项文本，最多 4096 UTF-8 字节。
+    #[schemars(length(max = 4096))]
     pub text: String,
 }
 /// A reference, not an instruction to fetch an arbitrary resource.
@@ -238,36 +300,84 @@ pub struct RequirementReference {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementCreate {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub project_id: String,
+    /// 幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
     pub idempotency_key: String,
     pub external_ref: Option<String>,
+    /// 标题非空，最多 4096 UTF-8 字节；服务端校验字节数。
+    #[schemars(length(min = 1, max = 4096))]
     pub title: String,
+    /// Markdown 原文，最多 262144 UTF-8 字节（不是字符数）。
+    #[schemars(length(max = 262144))]
     pub body_markdown: String,
+    /// 最多 100 条，ID 必须唯一；未修改内容应保留 ID。
+    #[schemars(length(max = 100))]
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
+    /// 最多 100 个引用，引用不自动访问。
+    #[schemars(length(max = 100))]
     pub references: Vec<RequirementReference>,
+    /// 优先级 0–100；新增默认值由服务端应用。
+    #[schemars(range(min = 0, max = 100))]
     pub priority: Option<u8>,
 }
 /// Update creates a new immutable content version, never changes a frozen run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementUpdate {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub project_id: String,
+    /// 幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
     pub idempotency_key: String,
+    /// 正整数版本字符串，服务端以 i64 CAS 比较。
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
     pub expected_revision: String,
+    /// 稳定需求 UUID。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub requirement_id: String,
+    /// 标题非空，最多 4096 UTF-8 字节；服务端校验字节数。
+    #[schemars(length(min = 1, max = 4096))]
     pub title: String,
+    /// Markdown 原文，最多 262144 UTF-8 字节（不是字符数）。
+    #[schemars(length(max = 262144))]
     pub body_markdown: String,
+    /// 最多 100 条，ID 必须唯一；未修改内容应保留 ID。
+    #[schemars(length(max = 100))]
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
     #[serde(default)]
+    /// 最多 100 个引用，引用不自动访问。
+    #[schemars(length(max = 100))]
     pub references: Vec<RequirementReference>,
+    /// 优先级 0–100；新增默认值由服务端应用。
+    #[schemars(range(min = 0, max = 100))]
     pub priority: Option<u8>,
+    /// 修改原因，非空且最多 4096 UTF-8 字节。
+    #[schemars(length(min = 1, max = 4096))]
     pub reason: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementGet {
+    /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub project_id: String,
+    /// 稳定需求 UUID。
+    #[schemars(regex(
+        pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    ))]
     pub requirement_id: String,
     pub version: Option<String>,
     pub run_id: Option<String>,
@@ -291,6 +401,7 @@ pub struct Requirement {
     pub project_id: String,
     pub external_ref: Option<String>,
     pub head_version: String,
+    #[schemars(range(min = 0, max = 100))]
     pub priority: u8,
     pub revision: String,
     pub derived_status: RequirementStatus,

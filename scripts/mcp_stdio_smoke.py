@@ -13,9 +13,11 @@ OWNER = "00000000-0000-4000-8000-000000000002"
 STRANGER = "00000000-0000-4000-8000-000000000003"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
-         "co_partner_requirement_update", "co_partner_requirement_get"}
+         "co_partner_requirement_update", "co_partner_requirement_get",
+         "co_partner_project_policy_update", "co_partner_project_set_enabled"}
 
 class Client:
+    validators = {}
     def __init__(self, binary, db, identity, admin=False):
         env = os.environ.copy()
         env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
@@ -59,6 +61,7 @@ class Client:
         assert result["isError"] != envelope["ok"]
         assert json.loads(result["content"][0]["text"])==envelope
         assert envelope["api_version"]=="1" and envelope["request_id"] and envelope["server_time"]
+        if name in self.validators: self.validators[name].validate(envelope)
         return envelope
     def close(self):
         self.process.stdin.close()
@@ -91,6 +94,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--write-snapshot",action="store_true")
+    parser.add_argument("--validate-schema",action="store_true")
     args=parser.parse_args()
     binary=str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
@@ -109,6 +113,16 @@ def main():
                 assert tool["inputSchema"]["additionalProperties"] is False
                 assert "outputSchema" in tool
                 assert tool["annotations"]["readOnlyHint"] is not None
+            if args.validate_schema:
+                from jsonschema import Draft202012Validator
+                for rule in tools:
+                    Draft202012Validator.check_schema(rule["inputSchema"])
+                    Draft202012Validator.check_schema(rule["outputSchema"])
+                    Client.validators[rule["name"]]=Draft202012Validator(rule["outputSchema"])
+            create_schema=next(rule["inputSchema"] for rule in tools if rule["name"]=="co_partner_requirement_create")
+            assert create_schema["properties"]["priority"]["maximum"]==100
+            assert create_schema["properties"]["idempotency_key"]["minLength"]==16
+            assert create_schema["properties"]["acceptance_criteria"]["maxItems"]==100
             snapshot=json.dumps(sorted(tools,key=lambda t:t["name"]),ensure_ascii=False,indent=2,sort_keys=True)+"\n"
             if args.write_snapshot: SNAPSHOT.write_text(snapshot)
             else: assert SNAPSHOT.read_text()==snapshot,"tool schema snapshot drift"
@@ -125,6 +139,8 @@ def main():
         content={"project_id":project,"idempotency_key":key(2),"external_ref":"wire-1",
             "title":"需求","body_markdown":"# 中文\n原文", "acceptance_criteria":[{"id":"c1","text":"不改原文"}]}
         with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_requirement_create",{**content,"priority":101})["error"]["code"]=="INVALID_ARGUMENT"
+            assert owner.tool("co_partner_requirement_create",{**content,"idempotency_key":"short"})["error"]["code"]=="INVALID_ARGUMENT"
             created=owner.tool("co_partner_requirement_create",content)
             assert created["ok"],created
             assert created["result"]["version"]["body_markdown"]=="# 中文\n原文"
@@ -148,10 +164,27 @@ def main():
             assert owner.tool("co_partner_requirement_update",update)==changed
             stale=owner.tool("co_partner_requirement_update",{**update,"idempotency_key":key(4)})
             assert stale["error"]["code"]=="REVISION_CONFLICT"
+        with Client(binary,db,OWNER) as owner:
+            edit_policy={"project_id":project,"idempotency_key":key(5),"expected_revision":"1",
+                         "reason":"policy test","policy":{**policy(),"max_parallel_executions":2}}
+            edited=owner.tool("co_partner_project_policy_update",edit_policy)
+            assert edited["ok"] and edited["result"]["policy"]["version"]=="2",edited
+            assert owner.tool("co_partner_project_policy_update",edit_policy)==edited
+            disable={"project_id":project,"idempotency_key":key(6),"expected_revision":"2",
+                     "enabled":False,"reason":"maintenance"}
+            disabled=owner.tool("co_partner_project_set_enabled",disable)
+            assert disabled["ok"] and disabled["result"]["enabled"] is False,disabled
+            assert disabled["result"]["revision"]=="3"
+            assert owner.tool("co_partner_project_set_enabled",disable)==disabled
+        with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_project_set_enabled",disable)==disabled
+            readback=owner.tool("co_partner_project_get",{"project_id":project})
+            assert readback["result"]["project"]["enabled"] is False
+            assert readback["result"]["policy"]["version"]=="2"
         with Client(binary,db,STRANGER) as stranger:
             denied=stranger.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
             assert denied["error"]["code"]=="NOT_FOUND"
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 5 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 7 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

@@ -178,6 +178,7 @@ dependencies = [
  "async-trait",
  "co-partner-contracts",
  "hex",
+ "rustix",
  "serde_json",
  "sha2",
  "sqlx",

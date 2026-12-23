@@ -26,6 +26,11 @@ pub trait ControlTransaction: Send {
     async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>>;
     async fn project(&mut self, id: &str) -> ControlResult<Option<ProjectRow>>;
     async fn policy(&mut self, project: &str, version: i64) -> ControlResult<Option<PolicyRow>>;
+    async fn replace_project_state(
+        &mut self,
+        row: &ProjectRow,
+        expected_revision: i64,
+    ) -> ControlResult<bool>;
     async fn insert_project(&mut self, row: &ProjectRow) -> ControlResult<()>;
     async fn insert_policy(&mut self, row: &PolicyRow) -> ControlResult<()>;
     async fn insert_owner(
@@ -335,6 +340,15 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)?
             .map(policy_row)
             .transpose()
+    }
+    async fn replace_project_state(
+        &mut self,
+        r: &ProjectRow,
+        expected_revision: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE projects SET enabled=?,policy_version=?,revision=?,updated_at_ms=? WHERE id=? AND revision=?")
+            .bind(r.enabled).bind(r.policy_version).bind(r.revision).bind(r.updated_at_ms).bind(&r.id).bind(expected_revision)
+            .execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn insert_project(&mut self, r: &ProjectRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO projects(id,slug,name,repository_url,target_ref,enabled,policy_version,revision,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)")

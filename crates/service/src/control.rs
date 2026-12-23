@@ -31,6 +31,20 @@ impl ControlService {
     ) -> ControlResult<ProjectDetails> {
         self.domain.project_get(actor, &input.project_id).await
     }
+    pub async fn project_policy_update(
+        &self,
+        actor: &AuthContext,
+        input: ProjectPolicyUpdate,
+    ) -> ControlResult<ApiSuccess<ProjectResult>> {
+        self.domain.project_policy_update(actor, input).await
+    }
+    pub async fn project_set_enabled(
+        &self,
+        actor: &AuthContext,
+        input: ProjectSetEnabled,
+    ) -> ControlResult<ApiSuccess<Project>> {
+        self.domain.project_set_enabled(actor, input).await
+    }
     pub async fn requirement_create(
         &self,
         actor: &AuthContext,

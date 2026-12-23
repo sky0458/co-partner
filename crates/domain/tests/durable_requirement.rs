@@ -6,6 +6,19 @@ use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+fn private_test_dir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir().unwrap()
+}
+
 const ADMIN: &str = "00000000-0000-4000-8000-000000000001";
 const OWNER: &str = "00000000-0000-4000-8000-000000000002";
 const STRANGER: &str = "00000000-0000-4000-8000-000000000003";
@@ -48,7 +61,7 @@ fn requirement_command(project_id: &str, number: u32) -> RequirementCreate {
     .unwrap()
 }
 async fn fixture() -> (TempDir, SqliteRepository, ControlDomain) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_test_dir();
     let store = SqliteRepository::open(&dir.path().join("test.db"))
         .await
         .unwrap();
@@ -348,4 +361,85 @@ async fn unchanged_criterion_id_cannot_change() {
             .code,
         ErrorCode::InvalidArgument
     );
+}
+
+#[tokio::test]
+async fn project_policy_and_enabled_cas_are_durable() {
+    let (_dir, _store, domain) = fixture().await;
+    let command = project_command(20);
+    let mut policy = command.policy.clone();
+    let project = domain
+        .project_register(&auth(ADMIN, true), command)
+        .await
+        .unwrap()
+        .result
+        .project;
+    policy.max_parallel_executions = 2;
+    let update = ProjectPolicyUpdate {
+        project_id: project.id.clone(),
+        idempotency_key: key(21),
+        expected_revision: "1".into(),
+        policy,
+        reason: "reduce concurrency".into(),
+    };
+    assert_eq!(
+        domain
+            .project_policy_update(&auth(STRANGER, false), update.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    let changed = domain
+        .project_policy_update(&auth(OWNER, false), update.clone())
+        .await
+        .unwrap();
+    assert_eq!(changed.result.project.revision, "2");
+    assert_eq!(changed.result.policy.version, "2");
+    assert_eq!(changed.result.policy.policy.max_parallel_executions, 2);
+    assert_eq!(
+        domain
+            .project_policy_update(&auth(OWNER, false), update.clone())
+            .await
+            .unwrap(),
+        changed
+    );
+    let stale = ProjectSetEnabled {
+        project_id: project.id.clone(),
+        idempotency_key: key(22),
+        expected_revision: "1".into(),
+        enabled: false,
+        reason: "maintenance".into(),
+    };
+    assert_eq!(
+        domain
+            .project_set_enabled(&auth(OWNER, false), stale.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::RevisionConflict
+    );
+    let disable = ProjectSetEnabled {
+        expected_revision: "2".into(),
+        ..stale
+    };
+    let disabled = domain
+        .project_set_enabled(&auth(OWNER, false), disable.clone())
+        .await
+        .unwrap();
+    assert!(!disabled.result.enabled);
+    assert_eq!(disabled.result.revision, "3");
+    assert_eq!(
+        domain
+            .project_set_enabled(&auth(OWNER, false), disable)
+            .await
+            .unwrap(),
+        disabled
+    );
+    let read = domain
+        .project_get(&auth(OWNER, false), &project.id)
+        .await
+        .unwrap();
+    assert!(!read.project.enabled);
+    assert_eq!(read.policy.version, "2");
 }

@@ -2,7 +2,12 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Early development. Real local MCP stdio with SQLite is available for five of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+> Early development. Real local MCP stdio with SQLite is available for seven of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
+
+## 0.1.3 后续开发切片 — 2026-12-24
+- 项目策略追加、项目启停新增两项真实 MCP 工具。
+- 本地 SQLite 强制 Unix 专用私有目录与当前账户私有文件，拒绝不安全模式及链接；其他平台 ACL 尚未实现，拒绝启动。
+- 独立 JSON Schema 2020-12 验证真实响应，补充字段限制；字节限制仍由 Domain 精确执行。
 
 ## Version 0.1.3 — 2026-12-24
 - RMCP 3.17.0 原生 JSON-RPC stdio 握手与五个真实工具，独立客户端跨进程验证 SQLite 幂等原始完整回执。
@@ -58,14 +63,15 @@ python3 scripts/data_dictionary.py --check
 
 ## Local development MCP stdio
 
-Use an absolute database path in a private OS-account directory. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Production remote authentication remains unimplemented.
+Use an absolute database path in a dedicated Unix OS-account directory (owner-only 0700). New database files are 0600; unsafe existing permissions or links are rejected. Other platforms require a future equivalent ACL implementation. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Production remote authentication remains unimplemented.
 
 ```sh
 cargo build --locked -p co-partner-bootstrap
+# Create /absolute/private as a dedicated owner-only directory (0700) first.
 # Local operator provisions an enabled principal; choose your own UUID.
 CO_PARTNER_LOCAL_OPERATOR=1 target/debug/co-partner provision-human /absolute/private/co-partner.sqlite 12345678-1234-4234-8234-123456789abc local operator Operator
 CO_PARTNER_LOCAL_STDIO=1 CO_PARTNER_PRINCIPAL_ID=12345678-1234-4234-8234-123456789abc CO_PARTNER_LOCAL_ADMIN=1 target/debug/co-partner serve-stdio /absolute/private/co-partner.sqlite
 python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
 ```
 
-Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented five tools are `project_register`, `project_get`, `requirement_create`, `requirement_update` and `requirement_get`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).
+Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented seven tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `requirement_create`, `requirement_update` and `requirement_get`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).

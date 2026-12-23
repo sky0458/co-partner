@@ -12,6 +12,8 @@
       "additionalProperties": false,
       "properties": {
         "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         }
       },
@@ -330,6 +332,9 @@
               "type": "string"
             },
             "name": {
+              "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+              "maxLength": 1024,
+              "minLength": 1,
               "type": "string"
             },
             "policy_version": {
@@ -342,6 +347,10 @@
               "type": "string"
             },
             "slug": {
+              "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-z0-9-]+$",
               "type": "string"
             },
             "target_ref": {
@@ -531,6 +540,817 @@
             "open_deliveries"
           ],
           "type": "object"
+        },
+        "ValidationPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "items": {
+                "$ref": "#/$defs/RequiredCheck"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "required"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "追加不可变的项目策略版本；仅所有者。",
+    "inputSchema": {
+      "$defs": {
+        "DeliveryMode": {
+          "enum": [
+            "MANUAL_ACCEPT",
+            "VERIFIED_MERGE",
+            "VERIFIED_RELEASE"
+          ],
+          "type": "string"
+        },
+        "DeliveryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_modes": {
+              "items": {
+                "$ref": "#/$defs/DeliveryMode"
+              },
+              "type": "array"
+            },
+            "require_owner_authorization": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "allowed_modes",
+            "require_owner_authorization"
+          ],
+          "type": "object"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        },
+        "LeasePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "default_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hard_deadline_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "default_seconds",
+            "min_seconds",
+            "max_seconds",
+            "hard_deadline_seconds"
+          ],
+          "type": "object"
+        },
+        "Policy": {
+          "additionalProperties": false,
+          "description": "Closed, typed project policy; all numerical limits and gate semantics validated by Domain.",
+          "properties": {
+            "allowed_capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_engines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "delivery": {
+              "$ref": "#/$defs/DeliveryPolicy"
+            },
+            "lease": {
+              "$ref": "#/$defs/LeasePolicy"
+            },
+            "max_attempts_per_phase": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_failed_attempts_per_item": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_parallel_executions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_policy": {
+              "$ref": "#/$defs/ResourcePolicy"
+            },
+            "retry": {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewPolicy"
+            },
+            "validation": {
+              "$ref": "#/$defs/ValidationPolicy"
+            }
+          },
+          "required": [
+            "allowed_engines",
+            "allowed_capabilities",
+            "allowed_paths",
+            "max_parallel_executions",
+            "max_attempts_per_phase",
+            "max_failed_attempts_per_item",
+            "lease",
+            "retry",
+            "validation",
+            "review",
+            "delivery",
+            "resource_policy"
+          ],
+          "type": "object"
+        },
+        "RequiredCheck": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_sources": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "check_key": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EvidenceKind"
+            }
+          },
+          "required": [
+            "check_key",
+            "kind",
+            "allowed_sources"
+          ],
+          "type": "object"
+        },
+        "ResourcePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "exclusive_keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "require_isolated_worktree": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "require_isolated_worktree",
+            "exclusive_keys"
+          ],
+          "type": "object"
+        },
+        "RetryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "base_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_reconciliation_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "base_seconds",
+            "max_seconds",
+            "max_reconciliation_seconds"
+          ],
+          "type": "object"
+        },
+        "ReviewPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "blocking_severities": {
+              "items": {
+                "$ref": "#/$defs/Severity"
+              },
+              "type": "array"
+            },
+            "independent": {
+              "type": "boolean"
+            },
+            "min_distinct_approvals": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "min_distinct_approvals",
+            "blocking_severities",
+            "independent"
+          ],
+          "type": "object"
+        },
+        "Severity": {
+          "enum": [
+            "BLOCKER",
+            "HIGH",
+            "MEDIUM",
+            "LOW",
+            "INFO"
+          ],
+          "type": "string"
+        },
+        "ValidationPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "required": {
+              "items": {
+                "$ref": "#/$defs/RequiredCheck"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "required"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "正整数版本字符串，服务端以 i64 CAS 比较。",
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "description": "幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。",
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        },
+        "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "reason": {
+          "description": "修改原因，非空且最多 4096 UTF-8 字节。",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key",
+        "expected_revision",
+        "policy",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_project_policy_update",
+    "outputSchema": {
+      "$defs": {
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/ProjectResult"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "DeliveryMode": {
+          "enum": [
+            "MANUAL_ACCEPT",
+            "VERIFIED_MERGE",
+            "VERIFIED_RELEASE"
+          ],
+          "type": "string"
+        },
+        "DeliveryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_modes": {
+              "items": {
+                "$ref": "#/$defs/DeliveryMode"
+              },
+              "type": "array"
+            },
+            "require_owner_authorization": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "allowed_modes",
+            "require_owner_authorization"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "EvidenceKind": {
+          "enum": [
+            "COMMIT",
+            "TEST",
+            "CI",
+            "LOG",
+            "BUILD",
+            "ARTIFACT",
+            "RECONCILIATION",
+            "DELIVERY"
+          ],
+          "type": "string"
+        },
+        "LeasePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "default_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hard_deadline_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "default_seconds",
+            "min_seconds",
+            "max_seconds",
+            "hard_deadline_seconds"
+          ],
+          "type": "object"
+        },
+        "Policy": {
+          "additionalProperties": false,
+          "description": "Closed, typed project policy; all numerical limits and gate semantics validated by Domain.",
+          "properties": {
+            "allowed_capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_engines": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "allowed_paths": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "delivery": {
+              "$ref": "#/$defs/DeliveryPolicy"
+            },
+            "lease": {
+              "$ref": "#/$defs/LeasePolicy"
+            },
+            "max_attempts_per_phase": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_failed_attempts_per_item": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_parallel_executions": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "resource_policy": {
+              "$ref": "#/$defs/ResourcePolicy"
+            },
+            "retry": {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewPolicy"
+            },
+            "validation": {
+              "$ref": "#/$defs/ValidationPolicy"
+            }
+          },
+          "required": [
+            "allowed_engines",
+            "allowed_capabilities",
+            "allowed_paths",
+            "max_parallel_executions",
+            "max_attempts_per_phase",
+            "max_failed_attempts_per_item",
+            "lease",
+            "retry",
+            "validation",
+            "review",
+            "delivery",
+            "resource_policy"
+          ],
+          "type": "object"
+        },
+        "PolicyVersion": {
+          "additionalProperties": false,
+          "properties": {
+            "digest": {
+              "type": "string"
+            },
+            "policy": {
+              "$ref": "#/$defs/Policy"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "version",
+            "digest",
+            "policy"
+          ],
+          "type": "object"
+        },
+        "Project": {
+          "additionalProperties": false,
+          "description": "Project snapshot in MCP v1 (integers represented as canonical strings).",
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "slug": {
+              "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-z0-9-]+$",
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "slug",
+            "name",
+            "repository_url",
+            "target_ref",
+            "enabled",
+            "policy_version",
+            "revision",
+            "created_at",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "ProjectResult": {
+          "additionalProperties": false,
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/PolicyVersion"
+            },
+            "project": {
+              "$ref": "#/$defs/Project"
+            }
+          },
+          "required": [
+            "project",
+            "policy"
+          ],
+          "type": "object"
+        },
+        "RequiredCheck": {
+          "additionalProperties": false,
+          "properties": {
+            "allowed_sources": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "check_key": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/EvidenceKind"
+            }
+          },
+          "required": [
+            "check_key",
+            "kind",
+            "allowed_sources"
+          ],
+          "type": "object"
+        },
+        "ResourcePolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "exclusive_keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "require_isolated_worktree": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "require_isolated_worktree",
+            "exclusive_keys"
+          ],
+          "type": "object"
+        },
+        "RetryPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "base_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_reconciliation_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "base_seconds",
+            "max_seconds",
+            "max_reconciliation_seconds"
+          ],
+          "type": "object"
+        },
+        "ReviewPolicy": {
+          "additionalProperties": false,
+          "properties": {
+            "blocking_severities": {
+              "items": {
+                "$ref": "#/$defs/Severity"
+              },
+              "type": "array"
+            },
+            "independent": {
+              "type": "boolean"
+            },
+            "min_distinct_approvals": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "min_distinct_approvals",
+            "blocking_severities",
+            "independent"
+          ],
+          "type": "object"
+        },
+        "Severity": {
+          "enum": [
+            "BLOCKER",
+            "HIGH",
+            "MEDIUM",
+            "LOW",
+            "INFO"
+          ],
+          "type": "string"
         },
         "ValidationPolicy": {
           "additionalProperties": false,
@@ -837,12 +1657,21 @@
       "additionalProperties": false,
       "properties": {
         "idempotency_key": {
+          "description": "幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。",
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
           "type": "string"
         },
         "name": {
+          "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+          "maxLength": 1024,
+          "minLength": 1,
           "type": "string"
         },
         "owner_principal_id": {
+          "description": "已预配且启用的人类主体 UUID。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "policy": {
@@ -852,6 +1681,10 @@
           "type": "string"
         },
         "slug": {
+          "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-z0-9-]+$",
           "type": "string"
         },
         "target_ref": {
@@ -1179,6 +2012,9 @@
               "type": "string"
             },
             "name": {
+              "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+              "maxLength": 1024,
+              "minLength": 1,
               "type": "string"
             },
             "policy_version": {
@@ -1191,6 +2027,10 @@
               "type": "string"
             },
             "slug": {
+              "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-z0-9-]+$",
               "type": "string"
             },
             "target_ref": {
@@ -1363,6 +2203,255 @@
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "启用或禁用项目的新调度资格；仅所有者。",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "expected_revision": {
+          "description": "正整数版本字符串，服务端以 i64 CAS 比较。",
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "description": "幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。",
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
+          "type": "string"
+        },
+        "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "reason": {
+          "description": "修改原因，非空且最多 4096 UTF-8 字节。",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "idempotency_key",
+        "expected_revision",
+        "enabled",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_project_set_enabled",
+    "outputSchema": {
+      "$defs": {
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/Project"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "Project": {
+          "additionalProperties": false,
+          "description": "Project snapshot in MCP v1 (integers represented as canonical strings).",
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "description": "项目名称：非空且最多 1024 UTF-8 字节。",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "slug": {
+              "description": "短标识：小写 ASCII、数字、连字符，最多 128。",
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[a-z0-9-]+$",
+              "type": "string"
+            },
+            "target_ref": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "slug",
+            "name",
+            "repository_url",
+            "target_ref",
+            "enabled",
+            "policy_version",
+            "revision",
+            "created_at",
+            "updated_at"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
@@ -1376,9 +2465,14 @@
           "description": "Stable criterion ID within an immutable requirement version.",
           "properties": {
             "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
               "type": "string"
             },
             "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -1416,12 +2510,16 @@
       "additionalProperties": false,
       "properties": {
         "acceptance_criteria": {
+          "description": "最多 100 条，ID 必须唯一；未修改内容应保留 ID。",
           "items": {
             "$ref": "#/$defs/AcceptanceCriterion"
           },
+          "maxItems": 100,
           "type": "array"
         },
         "body_markdown": {
+          "description": "Markdown 原文，最多 262144 UTF-8 字节（不是字符数）。",
+          "maxLength": 262144,
           "type": "string"
         },
         "external_ref": {
@@ -1431,11 +2529,16 @@
           ]
         },
         "idempotency_key": {
+          "description": "幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。",
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
           "type": "string"
         },
         "priority": {
+          "description": "优先级 0–100；新增默认值由服务端应用。",
           "format": "uint8",
-          "maximum": 255,
+          "maximum": 100,
           "minimum": 0,
           "type": [
             "integer",
@@ -1443,16 +2546,23 @@
           ]
         },
         "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "references": {
           "default": [],
+          "description": "最多 100 个引用，引用不自动访问。",
           "items": {
             "$ref": "#/$defs/RequirementReference"
           },
+          "maxItems": 100,
           "type": "array"
         },
         "title": {
+          "description": "标题非空，最多 4096 UTF-8 字节；服务端校验字节数。",
+          "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -1473,9 +2583,14 @@
           "description": "Stable criterion ID within an immutable requirement version.",
           "properties": {
             "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
               "type": "string"
             },
             "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -1643,7 +2758,7 @@
             },
             "priority": {
               "format": "uint8",
-              "maximum": 255,
+              "maximum": 100,
               "minimum": 0,
               "type": "integer"
             },
@@ -1888,9 +3003,13 @@
       "additionalProperties": false,
       "properties": {
         "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "requirement_id": {
+          "description": "稳定需求 UUID。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "run_id": {
@@ -1920,9 +3039,14 @@
           "description": "Stable criterion ID within an immutable requirement version.",
           "properties": {
             "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
               "type": "string"
             },
             "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -2090,7 +3214,7 @@
             },
             "priority": {
               "format": "uint8",
-              "maximum": 255,
+              "maximum": 100,
               "minimum": 0,
               "type": "integer"
             },
@@ -2337,9 +3461,14 @@
           "description": "Stable criterion ID within an immutable requirement version.",
           "properties": {
             "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
               "type": "string"
             },
             "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -2377,23 +3506,34 @@
       "additionalProperties": false,
       "properties": {
         "acceptance_criteria": {
+          "description": "最多 100 条，ID 必须唯一；未修改内容应保留 ID。",
           "items": {
             "$ref": "#/$defs/AcceptanceCriterion"
           },
+          "maxItems": 100,
           "type": "array"
         },
         "body_markdown": {
+          "description": "Markdown 原文，最多 262144 UTF-8 字节（不是字符数）。",
+          "maxLength": 262144,
           "type": "string"
         },
         "expected_revision": {
+          "description": "正整数版本字符串，服务端以 i64 CAS 比较。",
+          "pattern": "^[1-9][0-9]{0,18}$",
           "type": "string"
         },
         "idempotency_key": {
+          "description": "幂等键：16–128 个可打印非空白 ASCII 字符；同一意图重试保持相同。",
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
           "type": "string"
         },
         "priority": {
+          "description": "优先级 0–100；新增默认值由服务端应用。",
           "format": "uint8",
-          "maximum": 255,
+          "maximum": 100,
           "minimum": 0,
           "type": [
             "integer",
@@ -2401,22 +3541,34 @@
           ]
         },
         "project_id": {
+          "description": "所属项目的规范小写 UUID；身份和权限由服务端验证。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "reason": {
+          "description": "修改原因，非空且最多 4096 UTF-8 字节。",
+          "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         },
         "references": {
           "default": [],
+          "description": "最多 100 个引用，引用不自动访问。",
           "items": {
             "$ref": "#/$defs/RequirementReference"
           },
+          "maxItems": 100,
           "type": "array"
         },
         "requirement_id": {
+          "description": "稳定需求 UUID。",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "title": {
+          "description": "标题非空，最多 4096 UTF-8 字节；服务端校验字节数。",
+          "maxLength": 4096,
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -2440,9 +3592,14 @@
           "description": "Stable criterion ID within an immutable requirement version.",
           "properties": {
             "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
               "type": "string"
             },
             "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -2610,7 +3767,7 @@
             },
             "priority": {
               "format": "uint8",
-              "maximum": 255,
+              "maximum": 100,
               "minimum": 0,
               "type": "integer"
             },
