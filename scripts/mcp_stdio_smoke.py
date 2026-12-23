@@ -91,7 +91,7 @@ def key(n): return "wire-test-"+str(n).zfill(20)
 def policy():
     return {
         "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
-        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":3,
+        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":5,
         "max_failed_attempts_per_item":10,
         "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
         "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
@@ -428,7 +428,13 @@ def main():
                 assert healed_verify["ok"],healed_verify
             second_approve["criterion_results"]=[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[healed_verify["result"]["id"]]}]
             approved2=reviewer2.tool("co_partner_review_submit",second_approve)
-            assert approved2["ok"] and approved2["result"]["work_item"]["phase"]=="DELIVER" and approved2["result"]["work_item"]["state"]=="APPROVED",approved2
+            assert approved2["ok"] and approved2["result"]["work_item"]["phase"]=="REVIEW" and approved2["result"]["work_item"]["state"]=="QUEUED",approved2
+        with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as worker:
+            refreshed=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(67),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+            assert refreshed["ok"] and refreshed["result"]["claimed"],refreshed
+            ex=refreshed["result"]["assignment"]["execution"]
+            updated=worker.tool("co_partner_review_submit",{**second_approve,"idempotency_key":key(68),"execution_id":ex["id"],"fence":ex["fence"]})
+            assert updated["ok"] and updated["result"]["work_item"]["phase"]=="DELIVER" and updated["result"]["work_item"]["state"]=="APPROVED",updated
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"10","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked

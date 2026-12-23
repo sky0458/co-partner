@@ -365,15 +365,23 @@ impl TrustedGit for LocalGitManager {
                     .await?;
             }
             let changes = self.tree_changes(base, candidate).await?;
+            let mut paths: std::collections::BTreeSet<_> = changes.keys().cloned().collect();
             let mut inherited = std::collections::BTreeSet::new();
+            let mut conflicts = std::collections::BTreeSet::new();
             for predecessor in dependencies {
                 for (path, result) in self.tree_changes(base, predecessor).await? {
+                    paths.insert(path.clone());
                     if changes.get(&path) == Some(&result) {
                         inherited.insert(path);
+                    } else {
+                        conflicts.insert(path);
                     }
                 }
             }
-            let paths = changes.into_keys().collect();
+            // A restored base entry is a real change relative to a dependency.
+            // Contradictory dependency entries require an explicitly authorized edit.
+            inherited.retain(|p| !conflicts.contains(p));
+            let paths = paths.into_iter().collect();
             if self
                 .git(&["show-ref", "--verify", "--hash", work_ref])
                 .await?

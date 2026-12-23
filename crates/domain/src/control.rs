@@ -1042,15 +1042,7 @@ impl ControlDomain {
                         && (page_tx
                             .contributor_ids(project_id, &run.id, &candidate.id)
                             .await?
-                            .contains(&actor.principal_id)
-                            || page_tx
-                                .reviewer_already_approved(
-                                    project_id,
-                                    &candidate.id,
-                                    candidate.candidate_epoch,
-                                    &actor.principal_id,
-                                )
-                                .await?)
+                            .contains(&actor.principal_id))
                     {
                         continue;
                     }
@@ -1244,15 +1236,7 @@ impl ControlDomain {
             && (tx
                 .contributor_ids(project_id, &run.id, &item.id)
                 .await?
-                .contains(&actor.principal_id)
-                || tx
-                    .reviewer_already_approved(
-                        project_id,
-                        &item.id,
-                        item.candidate_epoch,
-                        &actor.principal_id,
-                    )
-                    .await?)
+                .contains(&actor.principal_id))
         {
             return Err(error(
                 ErrorCode::ReviewIndependenceRequired,
@@ -1297,6 +1281,17 @@ impl ControlDomain {
                 .await?;
             if evidence_gate(&rows, &frozen_policy.policy, authority, &heads).is_err() {
                 return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
+            }
+            if tx
+                .reviewer_already_approved(
+                    project_id,
+                    &item.id,
+                    item.candidate_epoch,
+                    &actor.principal_id,
+                )
+                .await?
+            {
+                return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
             }
         }
 
@@ -2973,6 +2968,14 @@ impl ControlDomain {
             }
             cited.extend(criterion.evidence_ids.iter().cloned());
         }
+        if input.verdict == ReviewVerdict::Approve {
+            cited.extend(
+                evidence
+                    .iter()
+                    .filter(|r| r.verification == "VERIFIED" && head_matches(r, &heads))
+                    .map(|r| r.id.clone()),
+            );
+        }
         if cited.len() > 1000 {
             return Err(limit("evidence_ids"));
         }
@@ -3627,6 +3630,7 @@ fn validate_policy(p: &Policy) -> ControlResult<()> {
         || p.retry.max_reconciliation_seconds == 0
         || !p.review.independent
         || p.review.min_distinct_approvals == 0
+        || p.review.min_distinct_approvals > p.max_attempts_per_phase
         || !p.review.blocking_severities.contains(&Severity::Blocker)
         || !p.delivery.require_owner_authorization
         || p.delivery.allowed_modes.is_empty()

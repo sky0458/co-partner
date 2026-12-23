@@ -336,9 +336,39 @@ async fn approved_dependency_entries_are_inherited_only_when_exactly_unchanged()
             &base,
             work_ref,
             &candidate,
-            &[dependency],
+            std::slice::from_ref(&dependency),
         )
         .await
         .unwrap();
     assert!(proof.inherited_paths.is_empty());
+    // A descendant that restores the base (deletes dependency output) must not
+    // disappear from changed_paths merely because base-to-anchor diff is empty.
+    git(path, &["rm", "dependency.txt"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "restore base",
+        ],
+    );
+    let reverted = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["update-ref", work_ref, &reverted]);
+    let proof = manager
+        .verify_candidate(
+            url,
+            "refs/heads/main",
+            &base,
+            work_ref,
+            &reverted,
+            &[dependency],
+        )
+        .await
+        .unwrap();
+    assert!(proof.changed_paths.contains(&"dependency.txt".to_owned()));
+    assert!(!proof.inherited_paths.contains(&"dependency.txt".to_owned()));
 }
