@@ -4,6 +4,10 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Early development. Real local MCP stdio with SQLite is available for ten of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
 
+## 0.1.3 本地可信 Git 基准开发切片 — 2026-12-24
+- 可选可信本地映射实际核验仓库 origin/完整 Git commit/目标引用祖先，0002迁移保存核验事实，未配置仍 UNVERIFIED。
+- 仅本地明确配置的受信 checkout，不抓取远端、不保证远端当前ref；执行领取仍须重新核验。
+
 ## 0.1.3 身份与成员开发切片 — 2026-12-24
 - 受信本地 operator 可预配 EXECUTOR 主体，管理员登记执行档案；所有者设置成员角色并保护最后一位 OWNER。安全撤权将受影响的在途执行原子置为 REVOKED、工作项 BLOCKED，待独立对账前不释放资源；实际领取尚未实现。
 - DAG 单节点说明64KiB、最多1000边；策略排他资源为节点不可省略的强制集合，默认 anchor 仅引用完整冻结需求。
@@ -81,5 +85,7 @@ CO_PARTNER_LOCAL_OPERATOR=1 target/debug/co-partner provision-human /absolute/pr
 CO_PARTNER_LOCAL_STDIO=1 CO_PARTNER_PRINCIPAL_ID=12345678-1234-4234-8234-123456789abc CO_PARTNER_LOCAL_ADMIN=1 target/debug/co-partner serve-stdio /absolute/private/co-partner.sqlite
 python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
 ```
+
+To enable actual local Git base verification, the trusted deployment may also set `CO_PARTNER_TRUSTED_GIT_URL` to the exact registered repository URL and `CO_PARTNER_TRUSTED_GIT_CHECKOUT` to an explicit canonical trusted local checkout. No tool may configure this mapping. The local Git executable must be installed at /usr/bin/git; no network, fetch or push is performed.
 
 Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. The implemented ten tools are `project_register`, `project_get`, `project_policy_update`, `project_set_enabled`, `project_member_set`, `executor_register`, `requirement_create`, `requirement_update` `requirement_get` and `requirement_activate`. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).

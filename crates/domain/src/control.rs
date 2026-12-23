@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use co_partner_contracts::v1::{records::*, *};
-use co_partner_infrastructure::{ControlStore, ControlTransaction, SummaryFacts};
+use co_partner_infrastructure::{ControlStore, ControlTransaction, SummaryFacts, TrustedGit};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,11 +20,17 @@ const UPDATE: &str = "co_partner_requirement_update";
 #[derive(Clone)]
 pub struct ControlDomain {
     store: Arc<dyn ControlStore>,
+    git: Option<Arc<dyn TrustedGit>>,
 }
 impl ControlDomain {
     /// Construct the domain independently of the concrete database implementation.
     pub fn new(store: Arc<dyn ControlStore>) -> Self {
-        Self { store }
+        Self { store, git: None }
+    }
+
+    pub fn with_trusted_git(mut self, git: Arc<dyn TrustedGit>) -> Self {
+        self.git = Some(git);
+        self
     }
 
     /// Trusted local deployment bootstrap, never registered as an MCP tool.
@@ -218,7 +224,8 @@ impl ControlDomain {
         } else {
             BTreeSet::new()
         };
-        if old.contains("OWNER")
+        if principal.enabled
+            && old.contains("OWNER")
             && !new.contains("OWNER")
             && tx.count_enabled_owners(&project.id).await? <= 1
         {
@@ -650,6 +657,38 @@ impl ControlDomain {
         actor: &AuthContext,
         input: RequirementActivate,
     ) -> ControlResult<ApiSuccess<ActivationResult>> {
+        // Observe trusted local Git outside the write transaction, after initial authorization.
+        // A committed replay keeps its original proof/envelope even if the local ref later moves.
+        let proof = if let Some(git) = &self.git {
+            let mut pre = self.store.begin_read().await?;
+            authorize(&mut *pre, actor, &input.project_id, &["OWNER"]).await?;
+            key(&input.idempotency_key)?;
+            let context = WriteContext::new(
+                actor,
+                Some(&input.project_id),
+                "co_partner_requirement_activate",
+                &input.idempotency_key,
+                &input,
+            )?;
+            if let Some(result) = context.replay(&mut *pre).await? {
+                pre.commit().await?;
+                return Ok(result);
+            }
+            let p = pre
+                .project(&input.project_id)
+                .await?
+                .ok_or_else(not_found)?;
+            if !p.enabled {
+                return Err(error(ErrorCode::ProjectDisabled, "Project is disabled."));
+            }
+            pre.commit().await?;
+            Some(
+                git.verify_base(&p.repository_url, &p.target_ref, &input.base_sha)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut tx = self.store.begin_write().await?;
         // Explicit EDITOR activation delegation is not in the current deployed policy model.
         // Until such a delegation exists, only an OWNER can authorize activation.
@@ -774,6 +813,7 @@ impl ControlDomain {
             created_at_ms: context.now,
             ended_at_ms: None,
             has_execution: false,
+            base_verified: proof.is_some(),
             policy_digest: policy_record.digest,
         };
         let resources: Vec<String> = policy
@@ -820,6 +860,16 @@ impl ControlDomain {
         }
         tx.insert_run(&run, &actor.principal_id, input.rerun_from.as_deref())
             .await?;
+        if let Some(proof) = proof.as_ref() {
+            tx.record_run_base_proof(
+                &run.project_id,
+                &run.id,
+                &proof.base_sha,
+                &proof.target_sha,
+                context.now,
+            )
+            .await?;
+        }
         for item in &items {
             tx.insert_plan_item(item, context.now).await?;
         }
@@ -841,7 +891,7 @@ impl ControlDomain {
             run: run_dto(&run)?,
             work_items: items,
         };
-        let event=context.event(&project.id,"RUN",&run.id,"REQUIREMENT_ACTIVATED",json!({"requirement_id":requirement.id,"version":version.to_string(),"policy_version":project.policy_version.to_string(),"base_sha_verification":"UNVERIFIED","work_item_count":result.work_items.len()}));
+        let event=context.event(&project.id,"RUN",&run.id,"REQUIREMENT_ACTIVATED",json!({"requirement_id":requirement.id,"version":version.to_string(),"policy_version":project.policy_version.to_string(),"base_sha_verification":if run.base_verified{"VERIFIED"}else{"UNVERIFIED"},"observed_target_sha":proof.as_ref().map(|p|&p.target_sha),"work_item_count":result.work_items.len()}));
         let response = context.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
         Ok(response)
@@ -1628,7 +1678,11 @@ fn run_dto(r: &RunRow) -> ControlResult<Run> {
         policy_version: r.policy_version.to_string(),
         policy_digest: r.policy_digest.clone(),
         base_sha: r.base_sha.clone(),
-        base_verification: BaseVerification::Unverified,
+        base_verification: if r.base_verified {
+            BaseVerification::Verified
+        } else {
+            BaseVerification::Unverified
+        },
         state,
         revision: r.revision.to_string(),
         delivery_item_id: r.delivery_item_id.clone(),

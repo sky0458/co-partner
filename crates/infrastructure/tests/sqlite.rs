@@ -22,7 +22,7 @@ async fn migrates_file_and_reopens() {
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     let health = store.health().await.unwrap();
-    assert_eq!(health.table_count, 24);
+    assert_eq!(health.table_count, 25);
     assert_eq!(health.journal_mode, "wal");
     assert_eq!(health.synchronous, 2);
     assert!(health.foreign_keys);
@@ -214,4 +214,44 @@ async fn unsafe_ancestor_hardlink_and_sidecars_rejected() {
     assert!(SqliteRepository::open(&alias.join("test.db"))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn upgrades_initial_migration_without_rewriting_history() {
+    let dir = private_test_dir();
+    let migrations = dir.path().join("historical");
+    std::fs::create_dir(&migrations).unwrap();
+    std::fs::write(
+        migrations.join("0001_initial_schema.sql"),
+        include_str!("../../../migrations/sqlite/0001_initial_schema.sql"),
+    )
+    .unwrap();
+    let path = dir.path().join("upgrade.db");
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let old =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+    sqlx::migrate::Migrator::new(migrations)
+        .await
+        .unwrap()
+        .run(&old)
+        .await
+        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name='run_base_proofs'")
+            .fetch_one(&old)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    old.close().await;
+    let upgraded = SqliteRepository::open(&path).await.unwrap();
+    assert_eq!(upgraded.health().await.unwrap().table_count, 25);
+    upgraded.close().await;
 }

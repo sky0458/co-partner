@@ -47,6 +47,7 @@ actor + project scope + tool + key -- idempotency_receipt
 | requirements | 稳定需求 ID、可选 external_ref、head_version、revision、时间；不重复存储派生 lifecycle |
 | requirement_versions | (project,requirement,version) 不可变 title、正文、验收条目、有界引用、priority、内容摘要、作者 |
 | requirement_runs | UUID、requirement/version、run_no、frozen policy_version、base_sha、delivery_item_id、state、revision、rerun_from |
+| run_base_proofs | 每轮实际可信 Git 核验的基准与当时目标 SHA、核验时间；领取必须重新确认，不将历史证明当实时授权。 |
 | work_items | DAG 节点：run、plan_key、role、指令/criterion_ids、路径范围、能力、资源键、priority；phase/state、candidate_epoch/sha、fence_seq、revision、available_at、阻塞/暂停原因 |
 | work_item_dependencies | 同 run 内有向边 (item,depends_on)，主键去重、反向索引；无环与 anchor 可达性由 plan domain 验证 |
 | executions | 一次阶段尝试：item、phase、attempt_no、fence、认证 principal、能力标签快照、lease start/expiry/hard deadline、heartbeat seq、候选快照、工作分支、结果、对账状态 |

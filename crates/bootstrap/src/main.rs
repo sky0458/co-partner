@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use co_partner_domain::ControlDomain;
 use co_partner_entry::{parse_local_invocation, run_local};
-use co_partner_infrastructure::SqliteRepository;
+use co_partner_infrastructure::{LocalGitManager, SqliteRepository};
 use co_partner_service::ControlService;
 use std::sync::Arc;
 
@@ -18,7 +18,14 @@ async fn start() -> Result<(), String> {
     let repository = SqliteRepository::open(&invocation.database_path)
         .await
         .map_err(|_| "SQLite startup/migration/health failed.")?;
-    let service = ControlService::new(ControlDomain::new(Arc::new(repository.clone())));
+    let mut domain = ControlDomain::new(Arc::new(repository.clone()));
+    if let Some((url, checkout)) = invocation.trusted_git.as_ref() {
+        domain = domain.with_trusted_git(Arc::new(
+            LocalGitManager::new(url.clone(), checkout.clone())
+                .map_err(|_| "Trusted Git setup rejected.")?,
+        ));
+    }
+    let service = ControlService::new(domain);
     let result = run_local(invocation, service).await;
     repository.close().await;
     result

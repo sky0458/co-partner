@@ -377,6 +377,41 @@ CREATE TABLE requirement_runs (
 - `uq_active_requirement_run`：同一需求最多一个非终态运行。
   `CREATE UNIQUE INDEX uq_active_requirement_run ON requirement_runs(project_id,requirement_id) WHERE state IN ('ACTIVE','PAUSED','CANCELLING')`
 
+## `run_base_proofs`
+
+运行基准证明：可信 Git manager 实际核验的仓库基准及当时目标提交；每次领取重新核验。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | 2 | 冻结运行轮次 UUID。 |
+| `base_sha` | TEXT | 否 | — | — | 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。 |
+| `observed_target_sha` | TEXT | 否 | — | — | 可信 manager 核验时观察到的完整目标引用提交 OID。 |
+| `verified_at_ms` | INTEGER | 否 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE run_base_proofs (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：base_sha — 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。
+    base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64)),
+    -- 字典：observed_target_sha — 可信 manager 核验时观察到的完整目标引用提交 OID。
+    observed_target_sha TEXT NOT NULL CHECK (length(observed_target_sha) IN (40,64)),
+    -- 字典：verified_at_ms — 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    verified_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id,run_id),
+    FOREIGN KEY (project_id,run_id) REFERENCES requirement_runs(project_id,id),
+    CHECK (length(base_sha)=length(observed_target_sha))
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_run_base_proofs_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
 ## `work_items`
 
 计划节点：冻结 DAG 的执行粒度，阶段和运行状态独立维护。

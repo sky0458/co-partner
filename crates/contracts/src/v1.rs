@@ -716,6 +716,7 @@ pub mod records {
         pub created_at_ms: i64,
         pub ended_at_ms: Option<i64>,
         pub has_execution: bool,
+        pub base_verified: bool,
         pub policy_digest: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]

@@ -19,10 +19,14 @@ TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_re
 
 class Client:
     validators = {}
-    def __init__(self, binary, db, identity, admin=False):
+    def __init__(self, binary, db, identity, admin=False, git_config=None):
         env = os.environ.copy()
         env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
                    CO_PARTNER_LOCAL_ADMIN="1" if admin else "0")
+        if git_config: env.update(CO_PARTNER_TRUSTED_GIT_URL=git_config[0],CO_PARTNER_TRUSTED_GIT_CHECKOUT=git_config[1])
+        else:
+            env.pop("CO_PARTNER_TRUSTED_GIT_URL",None)
+            env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
         self.process = subprocess.Popen([binary, "serve-stdio", db], env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, encoding="utf-8")
@@ -222,6 +226,30 @@ def main():
         with Client(binary,db,STRANGER) as stranger:
             denied=stranger.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
             assert denied["error"]["code"]=="NOT_FOUND"
+        # Actual local Git proof from trusted launch configuration, not a tool argument.
+        repo=Path(temp)/"git-proof"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(["git","-C",str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
+        git("init","--initial-branch=main")
+        git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","proof")
+        base=git("rev-parse","HEAD")
+        git("remote","add","origin",registration["repository_url"])
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
+            draft={**content,"idempotency_key":key(12),"external_ref":"wire-proof"}
+            new=owner.tool("co_partner_requirement_create",draft)
+            req2=new["result"]["requirement"]["id"]
+            proof_command={"project_id":project,"idempotency_key":key(13),"expected_revision":"1","requirement_id":req2,"version":"1","base_sha":base}
+            wrong=owner.tool("co_partner_requirement_activate",{**proof_command,"base_sha":"f"*40})
+            assert wrong["error"]["code"]=="EVIDENCE_UNVERIFIED",wrong
+            verified=owner.tool("co_partner_requirement_activate",proof_command)
+            assert verified["ok"],verified
+            assert verified["result"]["run"]["base_verification"]=="VERIFIED"
+        with Client(binary,db,OWNER) as owner:
+            # Historical proof survives server restart; new claims must still reverify.
+            assert owner.tool("co_partner_requirement_activate",proof_command)==verified
+            observed=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req2})
+            assert observed["result"]["run"]["base_verification"]=="VERIFIED"
         print("MCP stdio 2025-11-25 initialize/tools/list/call: 10 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":

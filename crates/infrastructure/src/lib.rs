@@ -24,3 +24,6 @@ pub use sqlite::{SqliteHealth, SqliteOpenError, SqliteRepository};
 
 mod control_store;
 pub use control_store::{ControlStore, ControlTransaction, SummaryFacts};
+
+mod git_manager;
+pub use git_manager::{BaseProof, LocalGitManager, TrustedGit};

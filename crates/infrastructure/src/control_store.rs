@@ -98,6 +98,14 @@ pub trait ControlTransaction: Send {
         requirement: &str,
         id: &str,
     ) -> ControlResult<Option<RunRow>>;
+    async fn record_run_base_proof(
+        &mut self,
+        project: &str,
+        run: &str,
+        base: &str,
+        target: &str,
+        now: i64,
+    ) -> ControlResult<()>;
     async fn insert_run(
         &mut self,
         row: &RunRow,
@@ -365,6 +373,7 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
         created_at_ms,
         ended_at_ms,
         has_execution,
+        base_verified,
         policy_digest
     )
 }
@@ -383,7 +392,7 @@ fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
     )
 }
 
-const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
+const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution, EXISTS(SELECT 1 FROM run_base_proofs b WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.base_sha=r.base_sha) AS base_verified FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
@@ -586,6 +595,17 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)?
             .map(run_row)
             .transpose()
+    }
+    async fn record_run_base_proof(
+        &mut self,
+        project: &str,
+        run: &str,
+        base: &str,
+        target: &str,
+        now: i64,
+    ) -> ControlResult<()> {
+        sqlx::query("INSERT INTO run_base_proofs(project_id,run_id,base_sha,observed_target_sha,verified_at_ms) VALUES (?,?,?,?,?) ON CONFLICT(project_id,run_id) DO UPDATE SET base_sha=excluded.base_sha,observed_target_sha=excluded.observed_target_sha,verified_at_ms=excluded.verified_at_ms").bind(project).bind(run).bind(base).bind(target).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
     }
     async fn insert_run(
         &mut self,
