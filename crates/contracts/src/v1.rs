@@ -219,6 +219,67 @@ pub struct ProjectSetEnabled {
     #[schemars(length(min = 1, max = 4096))]
     pub reason: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProjectRole {
+    Owner,
+    Editor,
+    Dispatcher,
+    Developer,
+    Validator,
+    Reviewer,
+    Verifier,
+    Reader,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemberSet {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub expected_revision: String,
+    pub principal_id: String,
+    /// 启用时替换该成员的角色集合；禁用时撤销全部成员资格。
+    pub roles: Vec<ProjectRole>,
+    pub enabled: bool,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Membership {
+    pub principal_id: String,
+    pub roles: Vec<ProjectRole>,
+    pub enabled: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipResult {
+    pub project: Project,
+    pub membership: Membership,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorRegister {
+    pub principal_id: String,
+    pub idempotency_key: String,
+    pub engine: String,
+    pub model_label: Option<String>,
+    pub capabilities: Vec<String>,
+    pub enabled: bool,
+    pub expected_revision: Option<String>,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalProfile {
+    pub principal_id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub engine: Option<String>,
+    pub model_label: Option<String>,
+    pub capabilities: Vec<String>,
+    pub enabled: bool,
+    pub revision: String,
+}
 /// Project snapshot in MCP v1 (integers represented as canonical strings).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -491,10 +552,15 @@ pub struct PlanInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanItemInput {
+    #[schemars(length(min = 1, max = 128))]
     pub key: String,
+    #[schemars(length(min = 1, max = 4096))]
     pub title: String,
+    /// 单项说明最多 65536 UTF-8 字节；总边最多 1000。
+    #[schemars(length(min = 1, max = 65536))]
     pub instructions: String,
     pub criterion_ids: Vec<String>,
+    #[schemars(length(max = 100))]
     pub depends_on: Vec<String>,
     pub required_capabilities: Vec<String>,
     pub allowed_paths: Vec<String>,
@@ -568,7 +634,25 @@ pub mod records {
     pub struct Principal {
         pub id: String,
         pub kind: String,
+        pub display_name: String,
         pub enabled: bool,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ExecutorProfileRow {
+        pub principal_id: String,
+        pub engine: String,
+        pub model_label: Option<String>,
+        pub capabilities_json: String,
+        pub enabled: bool,
+        pub revision: i64,
+        pub updated_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct LiveExecutionRow {
+        pub id: String,
+        pub project_id: String,
+        pub work_item_id: String,
+        pub phase: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ProjectRow {
@@ -647,7 +731,7 @@ pub mod records {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct EventRow {
-        pub project_id: String,
+        pub project_id: Option<String>,
         pub aggregate_type: String,
         pub aggregate_id: String,
         pub event_type: String,
@@ -697,6 +781,15 @@ fn false_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 /// Local, trusted deployment provisioning only. Not deserializable from MCP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalHuman {
+    pub id: String,
+    pub issuer: String,
+    pub subject: String,
+    pub display_name: String,
+}
+
+/// Trusted local provisioning for an executor (not a tool or self-registration).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalExecutor {
     pub id: String,
     pub issuer: String,
     pub subject: String,

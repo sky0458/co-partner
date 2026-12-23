@@ -14,6 +14,23 @@ impl ControlService {
     pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
         self.domain.provision_local_human(human).await
     }
+    pub async fn provision_local_executor(&self, executor: LocalExecutor) -> ControlResult<()> {
+        self.domain.provision_local_executor(executor).await
+    }
+    pub async fn executor_register(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorRegister,
+    ) -> ControlResult<ApiSuccess<PrincipalProfile>> {
+        self.domain.executor_register(actor, input).await
+    }
+    pub async fn project_member_set(
+        &self,
+        actor: &AuthContext,
+        input: ProjectMemberSet,
+    ) -> ControlResult<ApiSuccess<MembershipResult>> {
+        self.domain.project_member_set(actor, input).await
+    }
     pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
         self.domain.check_local_identity(actor).await
     }

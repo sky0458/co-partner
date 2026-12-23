@@ -24,6 +24,42 @@ pub struct SummaryFacts {
 pub trait ControlTransaction: Send {
     async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>>;
     async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>>;
+    async fn executor_profile(
+        &mut self,
+        principal: &str,
+    ) -> ControlResult<Option<ExecutorProfileRow>>;
+    async fn insert_executor_profile(&mut self, row: &ExecutorProfileRow) -> ControlResult<()>;
+    async fn replace_executor_profile(
+        &mut self,
+        row: &ExecutorProfileRow,
+        expected: i64,
+    ) -> ControlResult<bool>;
+    async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64>;
+    async fn set_member_roles(
+        &mut self,
+        project: &str,
+        principal: &str,
+        removed: &[String],
+        added: &[String],
+        now: i64,
+    ) -> ControlResult<()>;
+    async fn live_executions(
+        &mut self,
+        principal: Option<&str>,
+        project: Option<&str>,
+    ) -> ControlResult<Vec<LiveExecutionRow>>;
+    async fn mark_execution_revoked(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn mark_item_reconciliation_blocked(
+        &mut self,
+        project: &str,
+        item: &str,
+        now: i64,
+    ) -> ControlResult<bool>;
     async fn project(&mut self, id: &str) -> ControlResult<Option<ProjectRow>>;
     async fn policy(&mut self, project: &str, version: i64) -> ControlResult<Option<PolicyRow>>;
     async fn replace_project_state(
@@ -107,6 +143,13 @@ pub trait ControlStore: Send + Sync {
         subject: &str,
         display: &str,
     ) -> ControlResult<()>;
+    async fn provision_executor(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+    ) -> ControlResult<()>;
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>>;
     async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>>;
 }
@@ -171,6 +214,16 @@ impl ControlStore for SqliteRepository {
         SqliteRepository::provision_human(self, id, issuer, subject, display).await
     }
 
+    async fn provision_executor(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+    ) -> ControlResult<()> {
+        self.provision_principal(id, issuer, subject, display, "EXECUTOR")
+            .await
+    }
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
         Ok(Box::new(SqliteControlTransaction {
             tx: self.pool.begin().await.map_err(storage)?,
@@ -199,6 +252,17 @@ impl SqliteRepository {
         subject: &str,
         display: &str,
     ) -> ControlResult<()> {
+        self.provision_principal(id, issuer, subject, display, "HUMAN")
+            .await
+    }
+    async fn provision_principal(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+        display: &str,
+        kind: &str,
+    ) -> ControlResult<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -209,8 +273,8 @@ impl SqliteRepository {
                 retryable: false,
                 details: Default::default(),
             })?;
-        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,'HUMAN',?,1,?)")
-            .bind(id).bind(issuer).bind(subject).bind(display).bind(now)
+        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,?,?,1,?)")
+            .bind(id).bind(issuer).bind(subject).bind(kind).bind(display).bind(now)
             .execute(&self.pool).await.map_err(storage)?;
         Ok(())
     }
@@ -223,7 +287,7 @@ macro_rules! record {
     };
 }
 fn principal_row(row: SqliteRow) -> ControlResult<Principal> {
-    record!(row, Principal, id, kind, enabled)
+    record!(row, Principal, id, kind, display_name, enabled)
 }
 fn project_row(row: SqliteRow) -> ControlResult<ProjectRow> {
     record!(
@@ -324,7 +388,7 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
     async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>> {
-        sqlx::query("SELECT id,kind,enabled FROM principals WHERE id=?")
+        sqlx::query("SELECT id,kind,display_name,enabled FROM principals WHERE id=?")
             .bind(id)
             .fetch_optional(&mut *self.tx)
             .await
@@ -335,6 +399,83 @@ impl ControlTransaction for SqliteControlTransaction {
     async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>> {
         sqlx::query_scalar("SELECT role FROM project_members WHERE project_id=? AND principal_id=? AND revoked_at_ms IS NULL ORDER BY role")
             .bind(project).bind(principal).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn executor_profile(
+        &mut self,
+        principal: &str,
+    ) -> ControlResult<Option<ExecutorProfileRow>> {
+        sqlx::query("SELECT * FROM executor_profiles WHERE principal_id=?")
+            .bind(principal)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(|row| {
+                record!(
+                    row,
+                    ExecutorProfileRow,
+                    principal_id,
+                    engine,
+                    model_label,
+                    capabilities_json,
+                    enabled,
+                    revision,
+                    updated_at_ms
+                )
+            })
+            .transpose()
+    }
+    async fn insert_executor_profile(&mut self, r: &ExecutorProfileRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO executor_profiles(principal_id,engine,model_label,capabilities_json,enabled,revision,updated_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.principal_id).bind(&r.engine).bind(&r.model_label).bind(&r.capabilities_json).bind(r.enabled).bind(r.revision).bind(r.updated_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn replace_executor_profile(
+        &mut self,
+        r: &ExecutorProfileRow,
+        expected: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executor_profiles SET engine=?,model_label=?,capabilities_json=?,enabled=?,revision=?,updated_at_ms=? WHERE principal_id=? AND revision=?").bind(&r.engine).bind(&r.model_label).bind(&r.capabilities_json).bind(r.enabled).bind(r.revision).bind(r.updated_at_ms).bind(&r.principal_id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN'").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn set_member_roles(
+        &mut self,
+        project: &str,
+        principal: &str,
+        removed: &[String],
+        added: &[String],
+        now: i64,
+    ) -> ControlResult<()> {
+        for role in removed {
+            sqlx::query("UPDATE project_members SET revoked_at_ms=? WHERE project_id=? AND principal_id=? AND role=? AND revoked_at_ms IS NULL").bind(now).bind(project).bind(principal).bind(role).execute(&mut *self.tx).await.map_err(storage)?;
+        }
+        for role in added {
+            sqlx::query("INSERT INTO project_members(project_id,principal_id,role,created_at_ms) VALUES (?,?,?,?) ON CONFLICT(project_id,principal_id,role) DO UPDATE SET revoked_at_ms=NULL").bind(project).bind(principal).bind(role).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
+        }
+        Ok(())
+    }
+    async fn live_executions(
+        &mut self,
+        principal: Option<&str>,
+        project: Option<&str>,
+    ) -> ControlResult<Vec<LiveExecutionRow>> {
+        sqlx::query("SELECT id,project_id,work_item_id,phase FROM executions WHERE (? IS NULL OR principal_id=?) AND (? IS NULL OR project_id=?) AND state IN ('LEASED','RUNNING')").bind(principal).bind(principal).bind(project).bind(project).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,LiveExecutionRow,id,project_id,work_item_id,phase)).collect()
+    }
+    async fn mark_execution_revoked(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executions SET state='REVOKED',ended_at_ms=?,reconciliation_state='PENDING',outcome_code='AUTHORIZATION_REVOKED' WHERE project_id=? AND id=? AND state IN ('LEASED','RUNNING')").bind(now).bind(project).bind(execution).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn mark_item_reconciliation_blocked(
+        &mut self,
+        project: &str,
+        item: &str,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE work_items SET state='BLOCKED',block_reason='RECONCILIATION_REQUIRED',paused_from=NULL,fence_seq=fence_seq+1,revision=revision+1,updated_at_ms=? WHERE project_id=? AND id=? AND state='RUNNING'").bind(now).bind(project).bind(item).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn project(&mut self, id: &str) -> ControlResult<Option<ProjectRow>> {
         sqlx::query("SELECT * FROM projects WHERE id=?")

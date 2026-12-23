@@ -11,10 +11,11 @@ import threading
 ADMIN = "00000000-0000-4000-8000-000000000001"
 OWNER = "00000000-0000-4000-8000-000000000002"
 STRANGER = "00000000-0000-4000-8000-000000000003"
+EXECUTOR = "00000000-0000-4000-8000-000000000005"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set"}
 
 class Client:
     validators = {}
@@ -103,6 +104,7 @@ def main():
         env["CO_PARTNER_LOCAL_OPERATOR"]="1"
         for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger")]:
             subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
+        subprocess.run([binary,"provision-executor",db,EXECUTOR,"local-test-issuer","worker","worker"],env=env,check=True,capture_output=True)
         registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
             "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
             "owner_principal_id":OWNER,"policy":policy()}
@@ -199,10 +201,28 @@ def main():
             assert owner.tool("co_partner_requirement_activate",activation)==activated
             seen=owner.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
             assert seen["result"]["run"]==activated["result"]["run"]
+        executor={"principal_id":EXECUTOR,"idempotency_key":key(9),"engine":"test-engine",
+                  "capabilities":["develop"],"enabled":True,"reason":"maintenance"}
+        with Client(binary,db,OWNER) as owner:
+            assert owner.tool("co_partner_executor_register",executor)["error"]["code"]=="FORBIDDEN"
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            registered_executor=admin.tool("co_partner_executor_register",executor)
+            assert registered_executor["ok"],registered_executor
+            assert admin.tool("co_partner_executor_register",executor)==registered_executor
+        with Client(binary,db,OWNER) as owner:
+            member={"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(10),
+                    "expected_revision":"4","roles":["DEVELOPER"],"enabled":True,"reason":"maintenance"}
+            membership=owner.tool("co_partner_project_member_set",member)
+            assert membership["ok"],membership
+            assert owner.tool("co_partner_project_member_set",member)==membership
+            remove_last={**member,"idempotency_key":key(11),"expected_revision":"5","principal_id":OWNER,"roles":["OWNER"],"enabled":False}
+            assert owner.tool("co_partner_project_member_set",remove_last)["error"]["code"]=="INVALID_TRANSITION"
+        with Client(binary,db,EXECUTOR) as worker:
+            assert worker.tool("co_partner_project_get",{"project_id":project})["ok"]
         with Client(binary,db,STRANGER) as stranger:
             denied=stranger.tool("co_partner_requirement_get",{"project_id":project,"requirement_id":req})
             assert denied["error"]["code"]=="NOT_FOUND"
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 8 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 10 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

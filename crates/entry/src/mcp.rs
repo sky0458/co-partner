@@ -96,6 +96,8 @@ fn tools() -> Vec<Tool> {
         tool::<ProjectGet,ProjectDetails>("co_partner_project_get","Read an authorized project, current policy and persisted status summary.",true,false),
         tool::<ProjectPolicyUpdate,ProjectResult>("co_partner_project_policy_update","追加不可变的项目策略版本；仅所有者。",false,false),
         tool::<ProjectSetEnabled,Project>("co_partner_project_set_enabled","启用或禁用项目的新调度资格；仅所有者。",false,true),
+        tool::<ExecutorRegister,PrincipalProfile>("co_partner_executor_register","登记或更新受信预配执行主体，模型标签不是身份。",false,true),
+        tool::<ProjectMemberSet,MembershipResult>("co_partner_project_member_set","设置项目成员角色；撤权废止相关租约并等待对账。",false,true),
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
         tool::<RequirementActivate,ActivationResult>("co_partner_requirement_activate","原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",false,false),
@@ -207,6 +209,16 @@ impl ServerHandler for McpHandler {
                     &actor,
                     self.service.project_set_enabled(&actor, input).await,
                 ),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_executor_register" => match decode::<ExecutorRegister>(args) {
+                Ok(input) => committed(&actor, self.service.executor_register(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_project_member_set" => match decode::<ProjectMemberSet>(args) {
+                Ok(input) => {
+                    committed(&actor, self.service.project_member_set(&actor, input).await)
+                }
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_create" => match decode::<RequirementCreate>(args) {

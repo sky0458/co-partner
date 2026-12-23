@@ -71,7 +71,7 @@ Acceptance criterion ID 在一个 RequirementVersion 内稳定唯一；变更版
 | project_get | P | Project, Policy, status_summary{requirements_by_status,items_by_phase_state,live_executions,open_decisions,open_deliveries} | READER及其他成员 |
 | project_policy_update | P,K,R,policy,reason | Project, Policy；创建不可变策略版本；运行中 run 使用旧快照，安全撤权立即生效 | OWNER |
 | project_set_enabled | P,K,R,enabled,reason | Project；disabled 禁止新激活/领取/交付授权，不撤销正在运行的 lease；紧急撤权由成员/身份操作处理 | OWNER |
-| project_member_set | P,K,R,principal_id,roles[],enabled,reason | Project, membership; 不允许取消最后 OWNER；撤权本事务废止其未完成的相应执行 | OWNER |
+| project_member_set | P,K,R,principal_id,roles[],enabled,reason | Project, membership; enabled=true 替换角色集合，false 撤销该成员全部角色；不允许取消最后 OWNER；撤权本事务废止其未完成的相应执行 | OWNER |
 | executor_register | K, principal_id, engine,model_label?,capabilities[],enabled,expected_revision?,reason | PrincipalProfile；principal 必须由安全环境预配，不能自注册提权；更新必须带 expected_revision | ADMIN |
 | executor_list | P,L,phase?,enabled? | List<PrincipalProfile>（只返回项目授权执行者） | OWNER/DISPATCHER |
 

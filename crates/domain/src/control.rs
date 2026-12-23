@@ -45,10 +45,242 @@ impl ControlDomain {
             .await
     }
 
+    /// Trusted local operator provisions an executor identity; no tool can self-provision.
+    pub async fn provision_local_executor(&self, executor: LocalExecutor) -> ControlResult<()> {
+        if !canonical_uuid(&executor.id) {
+            return Err(invalid("principal_id"));
+        }
+        bounded_nonempty(&executor.issuer, 1024, "issuer")?;
+        bounded_nonempty(&executor.subject, 1024, "subject")?;
+        bounded_nonempty(&executor.display_name, 1024, "display_name")?;
+        self.store
+            .provision_executor(
+                &executor.id,
+                &executor.issuer,
+                &executor.subject,
+                &executor.display_name,
+            )
+            .await
+    }
+
+    /// Register or revise a preprovisioned executor. Global admin cannot grant themselves project roles.
+    pub async fn executor_register(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorRegister,
+    ) -> ControlResult<ApiSuccess<PrincipalProfile>> {
+        let mut tx = self.store.begin_write().await?;
+        authenticate(&mut *tx, actor).await?;
+        if !actor.global_admin
+            || !tx
+                .principal(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.kind == "HUMAN")
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Global executor registration requires a human administrator.",
+            ));
+        }
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            None,
+            "co_partner_executor_register",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        let principal = tx
+            .principal(&input.principal_id)
+            .await?
+            .filter(|p| p.enabled && p.kind == "EXECUTOR")
+            .ok_or_else(|| invalid("principal_id"))?;
+        bounded_nonempty(&input.engine, 256, "engine")?;
+        if let Some(label) = &input.model_label {
+            bounded_nonempty(label, 256, "model_label")?;
+        }
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        if input.capabilities.len() > 100 {
+            return Err(limit("capabilities"));
+        }
+        distinct_labels(&input.capabilities, "capabilities")?;
+        let before = tx.executor_profile(&input.principal_id).await?;
+        let expected = input
+            .expected_revision
+            .as_deref()
+            .map(|r| positive_integer(r, "expected_revision"))
+            .transpose()?;
+        let revision = match (&before, expected) {
+            (None, None) => 1,
+            (None, Some(_)) => return Err(not_found()),
+            (Some(prior), Some(r)) if prior.revision == r => {
+                r.checked_add(1).ok_or_else(internal)?
+            }
+            (Some(prior), _) => return Err(conflict(prior.revision)),
+        };
+        let mut capabilities = input.capabilities.clone();
+        capabilities.sort();
+        let row = ExecutorProfileRow {
+            principal_id: principal.id.clone(),
+            engine: input.engine,
+            model_label: input.model_label,
+            capabilities_json: canonical(&capabilities)?,
+            enabled: input.enabled,
+            revision,
+            updated_at_ms: context.now,
+        };
+        if let Some(prior) = before {
+            // Security-profile changes revoke all potentially affected live attempts,
+            // conservatively retaining resource reservations until independent reconciliation.
+            if !row.enabled
+                || prior.engine != row.engine
+                || prior.capabilities_json != row.capabilities_json
+            {
+                let executions = tx.live_executions(Some(&principal.id), None).await?;
+                revoke_executions(&mut *tx, &context, executions).await?;
+            }
+            if !tx.replace_executor_profile(&row, prior.revision).await? {
+                return Err(conflict(prior.revision));
+            }
+        } else {
+            tx.insert_executor_profile(&row).await?;
+        }
+        let result = PrincipalProfile {
+            principal_id: principal.id.clone(),
+            kind: principal.kind,
+            display_name: principal.display_name,
+            engine: Some(row.engine),
+            model_label: row.model_label,
+            capabilities,
+            enabled: row.enabled,
+            revision: row.revision.to_string(),
+        };
+        let mut event=context.event("","PRINCIPAL",&principal.id,"EXECUTOR_PROFILE_CHANGED",json!({"enabled":row.enabled,"revision":row.revision.to_string(),"reason":audit_reason(&input.reason)}));
+        event.project_id = None;
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    /// Replace one project's member roles; safely revoke affected in-flight authorization.
+    pub async fn project_member_set(
+        &self,
+        actor: &AuthContext,
+        input: ProjectMemberSet,
+    ) -> ControlResult<ApiSuccess<MembershipResult>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        key(&input.idempotency_key)?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_project_member_set",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(result) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(result);
+        }
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        let mut project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        if project.revision != expected {
+            return Err(conflict(project.revision));
+        }
+        let principal = tx
+            .principal(&input.principal_id)
+            .await?
+            .filter(|p| p.enabled || !input.enabled)
+            .ok_or_else(|| invalid("principal_id"))?;
+        let requested: BTreeSet<String> = input
+            .roles
+            .iter()
+            .map(|r| role_name(*r).to_owned())
+            .collect();
+        if requested.len() != input.roles.len() || input.enabled && requested.is_empty() {
+            return Err(invalid("roles"));
+        }
+        if input.enabled && requested.contains("OWNER") && principal.kind != "HUMAN" {
+            return Err(invalid("roles"));
+        }
+        let old: BTreeSet<String> = tx
+            .roles(&project.id, &principal.id)
+            .await?
+            .into_iter()
+            .collect();
+        let new = if input.enabled {
+            requested
+        } else {
+            BTreeSet::new()
+        };
+        if old.contains("OWNER")
+            && !new.contains("OWNER")
+            && tx.count_enabled_owners(&project.id).await? <= 1
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "The last enabled OWNER cannot be removed.",
+            ));
+        }
+        let removed: Vec<_> = old.difference(&new).cloned().collect();
+        let added: Vec<_> = new.difference(&old).cloned().collect();
+        let live = tx
+            .live_executions(Some(&principal.id), Some(&project.id))
+            .await?;
+        let affected = live
+            .into_iter()
+            .filter(|e| match e.phase.as_str() {
+                "DEVELOP" => !new.contains("DEVELOPER"),
+                "VALIDATE" => !new.contains("VALIDATOR"),
+                "REVIEW" => !new.contains("REVIEWER"),
+                _ => true,
+            })
+            .collect();
+        revoke_executions(&mut *tx, &context, affected).await?;
+        tx.set_member_roles(&project.id, &principal.id, &removed, &added, context.now)
+            .await?;
+        project.revision = project.revision.checked_add(1).ok_or_else(internal)?;
+        project.updated_at_ms = context.now;
+        if !tx.replace_project_state(&project, expected).await? {
+            return Err(conflict(expected));
+        }
+        let result = MembershipResult {
+            project: project_dto(&project)?,
+            membership: Membership {
+                principal_id: principal.id.clone(),
+                roles: new
+                    .iter()
+                    .map(|r| role_dto(r))
+                    .collect::<ControlResult<_>>()?,
+                enabled: input.enabled,
+            },
+        };
+        let event=context.event(&project.id,"PROJECT",&project.id,"PROJECT_MEMBERSHIP_CHANGED",json!({"principal_id":principal.id,"roles":new,"enabled":input.enabled,"reason":audit_reason(&input.reason)}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
     /// Verify a locally supplied, already-provisioned principal before accepting protocol traffic.
     pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
         let mut tx = self.store.begin_read().await?;
         authenticate(&mut *tx, actor).await?;
+        if actor.global_admin
+            && !tx
+                .principal(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.kind == "HUMAN")
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Global administrator profile requires a human principal.",
+            ));
+        }
         tx.commit().await
     }
 
@@ -60,10 +292,15 @@ impl ControlDomain {
     ) -> ControlResult<ApiSuccess<ProjectResult>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
-        if !actor.global_admin {
+        if !actor.global_admin
+            || !tx
+                .principal(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.kind == "HUMAN")
+        {
             return Err(error(
                 ErrorCode::Forbidden,
-                "Global project registration is not permitted.",
+                "Global project registration requires a human administrator.",
             ));
         }
         key(&input.idempotency_key)?;
@@ -177,6 +414,31 @@ impl ControlDomain {
             return Err(conflict(row.revision));
         }
         validate_policy(&input.policy)?;
+        let previous = tx
+            .policy(&row.id, row.policy_version)
+            .await?
+            .ok_or_else(internal)?;
+        let old = policy_dto(&previous)?.policy;
+        // A frozen quality policy is immutable, but removal of currently allowed security
+        // scope cannot remain effective on a live attempt. Conservatively revoke when
+        // an engine/capability/path rule is removed or the required resource set changes.
+        if old
+            .allowed_engines
+            .iter()
+            .any(|v| !input.policy.allowed_engines.contains(v))
+            || old
+                .allowed_capabilities
+                .iter()
+                .any(|v| !input.policy.allowed_capabilities.contains(v))
+            || old
+                .allowed_paths
+                .iter()
+                .any(|v| !input.policy.allowed_paths.contains(v))
+            || old.resource_policy != input.policy.resource_policy
+        {
+            let live = tx.live_executions(None, Some(&row.id)).await?;
+            revoke_executions(&mut *tx, &context, live).await?;
+        }
         let policy_json = canonical(&input.policy)?;
         row.policy_version = row.policy_version.checked_add(1).ok_or_else(internal)?;
         row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
@@ -481,7 +743,7 @@ impl ControlDomain {
             items: vec![PlanItemInput {
                 key: "main".into(),
                 title: content.title.clone(),
-                instructions: content.body_markdown.clone(),
+                instructions: "Implement, validate and integrate the complete frozen requirement version and its acceptance criteria, supplied separately in the assignment.".into(),
                 criterion_ids: criteria.iter().map(|c| c.id.clone()).collect(),
                 depends_on: vec![],
                 required_capabilities: Vec::new(),
@@ -514,6 +776,12 @@ impl ControlDomain {
             has_execution: false,
             policy_digest: policy_record.digest,
         };
+        let resources: Vec<String> = policy
+            .resource_policy
+            .exclusive_keys
+            .iter()
+            .map(|key| canonical_resource(&project.id, key))
+            .collect::<ControlResult<_>>()?;
         let mut items = Vec::with_capacity(plan.items.len());
         for item in plan.items {
             items.push(WorkItem {
@@ -532,7 +800,7 @@ impl ControlDomain {
                 dependency_ids: item.depends_on.iter().map(|key| ids[key].clone()).collect(),
                 allowed_paths: item.allowed_paths,
                 required_capabilities: item.required_capabilities,
-                resource_keys: item.resource_keys,
+                resource_keys: resources.clone(),
                 phase: WorkPhase::Develop,
                 state: WorkState::Queued,
                 blocked_reason: None,
@@ -712,6 +980,44 @@ fn key(value: &str) -> ControlResult<()> {
 // Arbitrary free-form text can contain credentials without a recognizable prefix.
 // Emit only a known operational category and summary, never arbitrary input substrings.
 // The normalized digest binds the exact explanation for subsequent operator comparison.
+fn role_name(role: ProjectRole) -> &'static str {
+    match role {
+        ProjectRole::Owner => "OWNER",
+        ProjectRole::Editor => "EDITOR",
+        ProjectRole::Dispatcher => "DISPATCHER",
+        ProjectRole::Developer => "DEVELOPER",
+        ProjectRole::Validator => "VALIDATOR",
+        ProjectRole::Reviewer => "REVIEWER",
+        ProjectRole::Verifier => "VERIFIER",
+        ProjectRole::Reader => "READER",
+    }
+}
+fn role_dto(role: &str) -> ControlResult<ProjectRole> {
+    serde_json::from_value(Value::String(role.into())).map_err(|_| internal())
+}
+async fn revoke_executions(
+    tx: &mut dyn ControlTransaction,
+    context: &WriteContext<'_>,
+    executions: Vec<LiveExecutionRow>,
+) -> ControlResult<()> {
+    for execution in executions {
+        if !tx
+            .mark_execution_revoked(&execution.project_id, &execution.id, context.now)
+            .await?
+            || !tx
+                .mark_item_reconciliation_blocked(
+                    &execution.project_id,
+                    &execution.work_item_id,
+                    context.now,
+                )
+                .await?
+        {
+            return Err(internal());
+        }
+        tx.insert_event(&context.event(&execution.project_id,"EXECUTION",&execution.id,"EXECUTION_REVOKED",json!({"work_item_id":execution.work_item_id,"reason":"AUTHORIZATION_REVOKED","reconciliation":"PENDING"}))).await?;
+    }
+    Ok(())
+}
 fn audit_reason(reason: &str) -> Value {
     let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalized.to_ascii_lowercase();
@@ -842,7 +1148,7 @@ impl<'a> WriteContext<'a> {
     }
     fn event(&self, project: &str, kind: &str, id: &str, event: &str, payload: Value) -> EventRow {
         EventRow {
-            project_id: project.into(),
+            project_id: Some(project.into()),
             aggregate_type: kind.into(),
             aggregate_id: id.into(),
             event_type: event.into(),
@@ -979,6 +1285,15 @@ fn validate_policy(p: &Policy) -> ControlResult<()> {
     if p.validation.required.is_empty() {
         return Err(invalid("validation.required"));
     }
+    if p.resource_policy.exclusive_keys.len() > 100
+        || has_duplicates(&p.resource_policy.exclusive_keys)
+        || p.resource_policy
+            .exclusive_keys
+            .iter()
+            .any(|key| !valid_resource_label(key))
+    {
+        return Err(invalid("resource_policy.exclusive_keys"));
+    }
     let mut checks = BTreeSet::new();
     for check in &p.validation.required {
         bounded_nonempty(&check.check_key, 256, "check_key")?;
@@ -1003,6 +1318,31 @@ fn validate_policy(p: &Policy) -> ControlResult<()> {
 // For each unchanged text, retain the IDs of the corresponding unchanged criteria.
 // The multiset approach permits a genuinely added/removed duplicate text while
 // rejecting silent renaming or swapping the IDs of otherwise unchanged entries.
+// Policy-owned labels are canonicalized into mandatory resource identities, never
+// added from client-supplied names. The future trusted manager must prove that any
+// global label identifies the real common resource before a claim is granted.
+fn valid_resource_label(key: &str) -> bool {
+    let Some((scope, id)) = key.split_once(':') else {
+        return false;
+    };
+    matches!(scope, "project" | "global")
+        && !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b':')
+        })
+}
+fn canonical_resource(project: &str, key: &str) -> ControlResult<String> {
+    if !valid_resource_label(key) {
+        return Err(invalid("resource_policy.exclusive_keys"));
+    }
+    let (scope, id) = key.split_once(':').ok_or_else(internal)?;
+    Ok(if scope == "project" {
+        format!("project:{project}:{id}")
+    } else {
+        key.to_owned()
+    })
+}
 fn plan_invalid() -> ControlError {
     error(
         ErrorCode::PlanInvalid,
@@ -1014,7 +1354,10 @@ fn validate_plan(
     criteria: &[AcceptanceCriterion],
     policy: &Policy,
 ) -> ControlResult<()> {
-    if plan.items.is_empty() || plan.items.len() > 100 {
+    if plan.items.is_empty()
+        || plan.items.len() > 100
+        || plan.items.iter().map(|i| i.depends_on.len()).sum::<usize>() > 1000
+    {
         return Err(plan_invalid());
     }
     let keys: BTreeSet<_> = plan.items.iter().map(|i| i.key.as_str()).collect();
@@ -1027,7 +1370,7 @@ fn validate_plan(
     for item in &plan.items {
         bounded_nonempty(&item.key, 128, "plan.key")?;
         bounded_nonempty(&item.title, 4096, "plan.title")?;
-        bounded_nonempty(&item.instructions, 262144, "plan.instructions")?;
+        bounded_nonempty(&item.instructions, 65536, "plan.instructions")?;
         let item_criteria: BTreeSet<_> = item.criterion_ids.iter().map(String::as_str).collect();
         let dependencies: BTreeSet<_> = item.depends_on.iter().map(String::as_str).collect();
         if item_criteria.len() != item.criterion_ids.len()
