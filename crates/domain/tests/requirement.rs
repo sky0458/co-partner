@@ -117,7 +117,10 @@ fn activate_is_idempotent() {
 
 #[test]
 fn activate_reports_missing_requirement() {
-    assert_eq!(domain().activate("missing"), Err(RequirementError::NotFound));
+    assert_eq!(
+        domain().activate("missing"),
+        Err(RequirementError::NotFound)
+    );
 }
 
 #[test]
