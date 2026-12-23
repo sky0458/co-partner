@@ -161,6 +161,8 @@ impl ControlDomain {
             {
                 let executions = tx.live_executions(Some(&principal.id), None).await?;
                 revoke_executions(&mut *tx, &context, executions).await?;
+                invalidate_manual_authorizations(&mut *tx, &context, None, Some(&principal.id))
+                    .await?;
             }
             if !tx.replace_executor_profile(&row, prior.revision).await? {
                 return Err(conflict(prior.revision));
@@ -264,6 +266,18 @@ impl ControlDomain {
         revoke_executions(&mut *tx, &context, affected).await?;
         tx.set_member_roles(&project.id, &principal.id, &removed, &added, context.now)
             .await?;
+        if removed
+            .iter()
+            .any(|r| matches!(r.as_str(), "OWNER" | "REVIEWER" | "VERIFIER"))
+        {
+            invalidate_manual_authorizations(
+                &mut *tx,
+                &context,
+                Some(&project.id),
+                Some(&principal.id),
+            )
+            .await?;
+        }
         project.revision = project.revision.checked_add(1).ok_or_else(internal)?;
         project.updated_at_ms = context.now;
         if !tx.replace_project_state(&project, expected).await? {
@@ -459,6 +473,9 @@ impl ControlDomain {
             let live = tx.live_executions(None, Some(&row.id)).await?;
             revoke_executions(&mut *tx, &context, live).await?;
         }
+        if old != input.policy {
+            invalidate_manual_authorizations(&mut *tx, &context, Some(&row.id), None).await?;
+        }
         let policy_json = canonical(&input.policy)?;
         row.policy_version = row.policy_version.checked_add(1).ok_or_else(internal)?;
         row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
@@ -510,6 +527,9 @@ impl ControlDomain {
         let mut row = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
         if row.revision != expected {
             return Err(conflict(row.revision));
+        }
+        if !input.enabled {
+            invalidate_manual_authorizations(&mut *tx, &context, Some(&row.id), None).await?;
         }
         row.enabled = input.enabled;
         row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
@@ -2705,6 +2725,303 @@ impl ControlDomain {
         Ok(response)
     }
 
+    /// Independent external evidence observation outside any executor lease.
+    pub async fn evidence_attest(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAttest,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        bounded_nonempty(&input.source_check_ref, 512, "source_check_ref")?;
+        let manual = input.source == "MANUAL_ATTEST";
+        let roles = if manual { ["OWNER"] } else { ["VERIFIER"] };
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_evidence_attest",
+            &input.idempotency_key,
+            &input,
+        )?;
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &roles).await?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let run = tx
+            .run_by_id(&input.project_id, &input.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let item = tx
+            .work_row(&input.project_id, &input.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        if item.run_id != run.id
+            || item.candidate_epoch.to_string() != input.candidate_epoch
+            || item.candidate_sha != input.candidate_sha
+        {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Attestation must match the exact current candidate.",
+            ));
+        }
+        if let Some(id) = &input.execution_id {
+            let e = tx
+                .execution_row(&project.id, id)
+                .await?
+                .ok_or_else(not_found)?;
+            if e.work_item_id != item.id
+                || e.candidate_epoch != item.candidate_epoch
+                || e.candidate_sha != item.candidate_sha
+            {
+                return Err(error(
+                    ErrorCode::CandidateMismatch,
+                    "Attestation execution mismatch.",
+                ));
+            }
+            if !manual && e.principal_id == actor.principal_id {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Independent verification required.",
+                ));
+            }
+        }
+        let frozen = policy_dto(
+            &tx.policy(&project.id, run.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let current = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        tx.commit().await?;
+        if input.sha256.as_ref().is_some_and(|sha| {
+            sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }) {
+            return Err(invalid("sha256"));
+        }
+        if input.external_ref.as_ref().is_some_and(|r| r.len() > 4096)
+            || input.uri.as_ref().is_some_and(|r| r.len() > 4096)
+        {
+            return Err(limit("external_ref"));
+        }
+        let proof = if manual {
+            if !matches!(
+                input.kind,
+                EvidenceKind::Reconciliation | EvidenceKind::Delivery
+            ) || input.check_key.is_some()
+            {
+                return Err(invalid("kind"));
+            }
+            None
+        } else {
+            if !matches!(input.kind, EvidenceKind::Test | EvidenceKind::Ci) {
+                return Err(error(
+                    ErrorCode::EvidenceUnverified,
+                    "No trusted external reconciliation/delivery provider configured.",
+                ));
+            }
+            if !frozen
+                .validation
+                .required
+                .iter()
+                .chain(&current.validation.required)
+                .any(|r| {
+                    r.kind == input.kind
+                        && Some(&r.check_key) == input.check_key.as_ref()
+                        && r.allowed_sources.contains(&input.source)
+                })
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Provider check not in project policy.",
+                ));
+            }
+            let expected = co_partner_infrastructure::EvidenceExpectation {
+                repository_url: project.repository_url.clone(),
+                project_id: project.id.clone(),
+                work_item_id: item.id.clone(),
+                candidate_sha: item
+                    .candidate_sha
+                    .clone()
+                    .ok_or_else(|| invalid("candidate_sha"))?,
+                candidate_epoch: item.candidate_epoch,
+                kind: enum_text(input.kind)?,
+                source: input.source.clone(),
+                check_key: input
+                    .check_key
+                    .clone()
+                    .ok_or_else(|| invalid("check_key"))?,
+                conclusion: enum_text(input.conclusion)?,
+                sha256: input.sha256.clone(),
+            };
+            let manager = self.evidence_manager.as_ref().ok_or_else(|| {
+                error(
+                    ErrorCode::EvidenceUnverified,
+                    "Trusted evidence manager required.",
+                )
+            })?;
+            let proof = manager.verify(&input.source_check_ref, &expected).await?;
+            if proof.expectation != expected
+                || proof.provider_revision <= 0
+                || proof.provider_subject.is_empty()
+                || proof.provider_subject.len() > 4096
+                || proof.source_check_ref.is_empty()
+                || proof.source_check_ref.len() > 4096
+            {
+                return Err(error(
+                    ErrorCode::EvidenceUnverified,
+                    "Trusted evidence proof mismatch.",
+                ));
+            }
+            self.refresh_authority(actor, &project, &item, &frozen)
+                .await?;
+            if current != frozen {
+                self.refresh_authority(actor, &project, &item, &current)
+                    .await?;
+            }
+            Some(proof)
+        };
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &roles).await?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_evidence_attest",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if tx.project(&project.id).await?.as_ref() != Some(&project)
+            || tx.run_by_id(&project.id, &run.id).await?.as_ref() != Some(&run)
+            || tx.work_row(&project.id, &item.id).await?.as_ref() != Some(&item)
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "State changed during attestation.",
+            ));
+        }
+        let mut row = EvidenceRow {
+            id: new_id(),
+            project_id: project.id.clone(),
+            work_item_id: item.id.clone(),
+            execution_id: input.execution_id,
+            candidate_epoch: item.candidate_epoch,
+            candidate_sha: item.candidate_sha.clone(),
+            kind: enum_text(input.kind)?,
+            source: input.source,
+            check_key: input.check_key,
+            external_ref: input
+                .external_ref
+                .as_ref()
+                .map(|v| format!("unverified-sha256:{}", digest(v.as_bytes()))),
+            uri: None,
+            sha256: input.sha256,
+            conclusion: enum_text(input.conclusion)?,
+            metadata_json: canonical(
+                &json!({"manual_attestation":manual,"reason":audit_reason(&input.reason),"reported_uri_sha256":input.uri.as_ref().map(|v|digest(v.as_bytes()))}),
+            )?,
+            verification: "REPORTED".into(),
+            source_check_ref: None,
+            provider_subject: None,
+            provider_revision: None,
+            verified_by: None,
+            verified_at_ms: None,
+            created_by: actor.principal_id.clone(),
+            created_at_ms: context.now,
+        };
+        if let Some(proof) = proof {
+            row.verification = "VERIFIED".into();
+            row.source_check_ref = Some(format!(
+                "trusted-proof-sha256:{}",
+                digest(proof.source_check_ref.as_bytes())
+            ));
+            row.provider_subject = Some(format!(
+                "trusted-provider-sha256:{}",
+                digest(proof.provider_subject.as_bytes())
+            ));
+            row.provider_revision = Some(proof.provider_revision);
+            row.verified_by = Some(actor.principal_id.clone());
+            row.verified_at_ms = Some(context.now);
+        }
+        tx.insert_evidence(&row).await?;
+        // A late authoritative observation must not strand an already approved manual anchor.
+        // Cancel only an unexecuted MANUAL_ACCEPT intent when the current evidence quorum is obsolete.
+        if !manual
+            && run.state == "ACTIVE"
+            && item.role == "ANCHOR"
+            && item.phase == "DELIVER"
+            && item.state == "APPROVED"
+        {
+            let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
+            let heads = tx
+                .provider_heads(&project.id, &item.id, item.candidate_epoch, sha)
+                .await?;
+            let count = tx
+                .approved_reviewers(&project.id, &item.id, item.candidate_epoch, sha)
+                .await?
+                .len();
+            if heads.iter().any(|h| h.conclusion != "PASS")
+                || count
+                    < (frozen
+                        .review
+                        .min_distinct_approvals
+                        .max(current.review.min_distinct_approvals) as usize)
+            {
+                let open = tx.open_delivery(&project.id, &run.id).await?;
+                let can_reopen = open
+                    .as_ref()
+                    .is_none_or(|d| d.state == "AUTHORIZED" && d.mode == "MANUAL_ACCEPT");
+                if can_reopen {
+                    if let Some(mut d) = open {
+                        let rev = d.revision;
+                        d.state = "CANCELLED".into();
+                        d.revision += 1;
+                        d.updated_at_ms = context.now;
+                        d.ended_at_ms = Some(context.now);
+                        d.reason = canonical(
+                            &json!({"category":"EVIDENCE_REFRESH","summary":"authorization invalidated"}),
+                        )?;
+                        if !tx.settle_delivery(&d, rev).await? {
+                            return Err(delivery_gate_error("Authorization changed."));
+                        }
+                    }
+                    if !tx
+                        .reopen_approved_review(&project.id, &item.id, item.revision, context.now)
+                        .await?
+                    {
+                        return Err(delivery_gate_error("Anchor changed before reopening."));
+                    }
+                    tx.insert_event(&context.event(
+                        &project.id,
+                        "WORK_ITEM",
+                        &item.id,
+                        "REVIEW_REOPENED_FOR_EVIDENCE",
+                        json!({"candidate_epoch":item.candidate_epoch}),
+                    ))
+                    .await?;
+                }
+            }
+        }
+        let result = evidence_dto(&row)?;
+        let event=context.event(&project.id,"EVIDENCE",&row.id,"EVIDENCE_ATTESTED",json!({"verification":row.verification,"kind":row.kind,"provider_revision":row.provider_revision,"manual":manual}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
     /// Independent REVIEW settlement; immutable verdict, criterion evidence and findings.
     pub async fn review_submit(
         &self,
@@ -3141,16 +3458,8 @@ impl ControlDomain {
             let mut count = 0;
             for reviewer in reviewers {
                 if !contributors.contains(&reviewer)
-                    && tx.principal(&reviewer).await?.is_some_and(|p| p.enabled)
-                    && tx
-                        .executor_profile(&reviewer)
+                    && reviewer_eligible(&mut *tx, &project.id, &item, &frozen, &current, &reviewer)
                         .await?
-                        .is_some_and(|p| p.enabled)
-                    && tx
-                        .roles(&project.id, &reviewer)
-                        .await?
-                        .iter()
-                        .any(|r| r == "REVIEWER")
                 {
                     count += 1;
                 }
@@ -3334,6 +3643,9 @@ impl ControlDomain {
         )?;
         key(&input.idempotency_key)?;
         bounded_nonempty(&input.reason, 4096, "reason")?;
+        if input.outcome == DeliveryOutcome::Unknown {
+            return Err(delivery_gate_error("MANUAL_ACCEPT cannot produce unknown external side effects; use FAILED or ACCEPTED."));
+        }
         if input.external_ref.is_some() {
             return Err(delivery_gate_error(
                 "Unverified external references are not accepted for manual delivery.",
@@ -4211,6 +4523,57 @@ struct DeliveryProof {
     current_authority: Vec<co_partner_infrastructure::EvidenceProof>,
     deps: Vec<String>,
 }
+async fn invalidate_manual_authorizations(
+    tx: &mut dyn ControlTransaction,
+    ctx: &WriteContext<'_>,
+    project: Option<&str>,
+    principal: Option<&str>,
+) -> ControlResult<()> {
+    for (p, d) in tx
+        .invalidate_manual_authorizations(project, principal, ctx.now)
+        .await?
+    {
+        tx.insert_event(&ctx.event(
+            &p,
+            "DELIVERY",
+            &d,
+            "DELIVERY_AUTHORIZATION_REVOKED",
+            json!({"reason":"SECURITY_POLICY_CHANGED"}),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+async fn reviewer_eligible(
+    tx: &mut dyn ControlTransaction,
+    project: &str,
+    item: &WorkRow,
+    frozen: &Policy,
+    current: &Policy,
+    reviewer: &str,
+) -> ControlResult<bool> {
+    let Some(profile) = tx.executor_profile(reviewer).await?.filter(|p| p.enabled) else {
+        return Ok(false);
+    };
+    if !tx.principal(reviewer).await?.is_some_and(|p| p.enabled)
+        || !tx
+            .roles(project, reviewer)
+            .await?
+            .iter()
+            .any(|r| r == "REVIEWER")
+    {
+        return Ok(false);
+    }
+    let input = WorkItemClaim {
+        project_id: project.into(),
+        idempotency_key: String::new(),
+        work_item_id: Some(item.id.clone()),
+        phase: None,
+        capabilities: None,
+        lease_seconds: None,
+    };
+    Ok(claim_security(item, &profile, frozen, current, &input)?.is_some())
+}
 fn delivery_gate_error(message: &str) -> ControlError {
     error(ErrorCode::DeliveryGateFailed, message)
 }
@@ -4281,17 +4644,8 @@ async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> Co
         .approved_reviewers(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
         .await?
     {
-        let profile = tx.executor_profile(&reviewer).await?;
         if !contributors.contains(&reviewer)
-            && tx.principal(&reviewer).await?.is_some_and(|p| p.enabled)
-            && profile
-                .as_ref()
-                .is_some_and(|q| q.enabled && p.current.allowed_engines.contains(&q.engine))
-            && tx
-                .roles(&project.id, &reviewer)
-                .await?
-                .iter()
-                .any(|r| r == "REVIEWER")
+            && reviewer_eligible(tx, &project.id, &item, &p.frozen, &p.current, &reviewer).await?
         {
             count += 1;
         }

@@ -822,6 +822,27 @@ pub struct EvidenceAdd {
     pub metadata: Option<Value>,
     pub candidate_sha: Option<String>,
 }
+/// 无需执行租约的独立证据入库；只能由VERIFIER核对可信记录，或OWNER明确人工声明。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceAttest {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub run_id: String,
+    pub work_item_id: String,
+    pub execution_id: Option<String>,
+    pub candidate_epoch: String,
+    pub candidate_sha: Option<String>,
+    pub kind: EvidenceKind,
+    pub source: String,
+    pub check_key: Option<String>,
+    pub external_ref: Option<String>,
+    pub uri: Option<String>,
+    pub sha256: Option<String>,
+    pub conclusion: EvidenceConclusion,
+    pub source_check_ref: String,
+    pub reason: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceVerify {

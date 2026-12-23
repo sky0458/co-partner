@@ -98,6 +98,19 @@ pub trait ControlTransaction: Send {
         requirement: &str,
         id: &str,
     ) -> ControlResult<Option<RunRow>>;
+    async fn invalidate_manual_authorizations(
+        &mut self,
+        project: Option<&str>,
+        principal: Option<&str>,
+        now: i64,
+    ) -> ControlResult<Vec<(String, String)>>;
+    async fn reopen_approved_review(
+        &mut self,
+        project: &str,
+        item: &str,
+        revision: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
     async fn delivery(&mut self, project: &str, id: &str) -> ControlResult<Option<DeliveryRow>>;
     async fn open_delivery(
         &mut self,
@@ -899,6 +912,23 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)?
             .map(run_row)
             .transpose()
+    }
+    async fn invalidate_manual_authorizations(
+        &mut self,
+        project: Option<&str>,
+        principal: Option<&str>,
+        now: i64,
+    ) -> ControlResult<Vec<(String, String)>> {
+        sqlx::query_as("UPDATE deliveries SET state='CANCELLED',revision=revision+1,updated_at_ms=?,ended_at_ms=? WHERE mode='MANUAL_ACCEPT' AND state='AUTHORIZED' AND (? IS NULL OR project_id=?) AND (? IS NULL OR authorized_by=? OR EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=deliveries.project_id AND r.work_item_id=deliveries.work_item_id AND r.candidate_epoch=deliveries.candidate_epoch AND r.reviewer_id=?)) RETURNING project_id,id").bind(now).bind(now).bind(project).bind(project).bind(principal).bind(principal).bind(principal).fetch_all(&mut *self.tx).await.map_err(storage)
+    }
+    async fn reopen_approved_review(
+        &mut self,
+        project: &str,
+        item: &str,
+        revision: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE work_items SET phase='REVIEW',state='QUEUED',block_reason='EVIDENCE_REFRESH_REQUIRED',revision=revision+1,available_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND phase='DELIVER' AND state='APPROVED'").bind(now).bind(now).bind(project).bind(item).bind(revision).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn delivery(&mut self, project: &str, id: &str) -> ControlResult<Option<DeliveryRow>> {
         sqlx::query("SELECT * FROM deliveries WHERE project_id=? AND id=?")

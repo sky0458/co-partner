@@ -106,6 +106,7 @@ fn tools() -> Vec<Tool> {
         tool::<ExecutionReport,ExecutionReportResult>("co_partner_execution_report","开发报告核验候选和路径；验证报告必须满足最新独立可信证据；未知外部副作用保留待对账。",false,true),
         tool::<EvidenceAdd,Evidence>("co_partner_evidence_add","当前有效执行报告证据，始终先标记REPORTED，不自动可信。",false,false),
         tool::<EvidenceVerify,Evidence>("co_partner_evidence_verify","独立VERIFIER及受信证据manager核验精确候选和提供方版本。",false,true),
+        tool::<EvidenceAttest,Evidence>("co_partner_evidence_attest","独立VERIFIER无租约核验可信TEST/CI；OWNER人工声明仅记录并不伪装为外部核验证据。",false,true),
         tool::<ReviewSubmit,ReviewResult>("co_partner_review_submit","独立审查提交结构化发现、判定及验收证据；当前候选与可信最新检查须符合门禁。",false,true),
         tool::<DeliveryPrepare,Delivery>("co_partner_delivery_prepare","OWNER精确候选授权，仅MANUAL_ACCEPT，不自动合并/发布。",false,true),
         tool::<DeliveryConfirm,DeliveryResult>("co_partner_delivery_confirm","人工认可精确候选，重核当前证据/审批及目标引用；不宣称合并发布。",false,true),
@@ -269,6 +270,10 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_evidence_verify" => match decode::<EvidenceVerify>(args) {
                 Ok(input) => committed(&actor, self.service.evidence_verify(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_evidence_attest" => match decode::<EvidenceAttest>(args) {
+                Ok(input) => committed(&actor, self.service.evidence_attest(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_review_submit" => match decode::<ReviewSubmit>(args) {

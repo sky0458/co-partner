@@ -118,6 +118,13 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<Evidence>> {
         self.domain.evidence_verify(actor, input).await
     }
+    pub async fn evidence_attest(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAttest,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_attest(actor, input).await
+    }
     pub async fn review_submit(
         &self,
         actor: &AuthContext,
