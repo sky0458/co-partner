@@ -1,0 +1,6 @@
+# Phase 30 — actual external fact crash, confirmation race and pending cancellation
+Executed independently against real temporary SQLite/Git and the native stdio MCP entry:
+- --external-crash-after-fact: separately monitored actual SQLite operation SUCCEEDED while delivery AUTHORIZED, then killed the actual confirmation process (nonzero killed process, no timestamp modification or production failpoint); separately restarted MCP, using same key, recovered persisted fact and accepted once; exact response replays, EXTERNAL_FACT_RECORDED count=1.
+- --external-concurrent-confirm: two independent processes barrier-started confirmation using same key, both returned identical original success envelope; one factual operation/audit record and single accepted delivery.
+- --external-cancel-pending: actual prior Git effect + newer CI FAIL -> UNKNOWN; recovery PASS opened REVIEW, a real leased reviewer was revoked by run cancellation. Trusted external fact closure set delivery CANCELLED, operation SUCCEEDED, aggregate remained CANCELLING until pending execution's explicit STOPPED reconciliation; then CANCELLED, not DONE. Same reconciliation key replayed exactly.
+All three scenarios passed. Local test uses isolated synthetic provider records, no user repository or live external GitHub/IdP.

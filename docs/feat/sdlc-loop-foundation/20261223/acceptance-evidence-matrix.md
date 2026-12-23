@@ -19,6 +19,6 @@
 | T15 | 本地通过 | 真实SQLite WAL/FK/busy、reopen/rollback、实际唯一约束及完整schema指纹 |
 | T16 | 部分 | native stdio真实41工具+82 schema、HMAC游标；实际HTTP多客户端隔离、限额及Origin/Host/body否决；真实远程部署待验 |
 | T17 | 未通过生产 | 真实原生Dot两独立主体通过真实MCP完成合成需求领取、Rust TDD开发、独立验证和review、隔离Git交付（见phase-27）；真实外部GitHub CI/Release、生产IdP/TLS与实际用户仓库尚未验收 |
-| T18 | 部分 | 本地事务rollback/实际进程崩溃及真实DB重开；外部durable intent在全部服务关闭后真实隔离Git目标更新、新进程确认；实际外部网络操作故障对账待验 |
+| T18 | 部分 | 本地事务rollback/实际进程崩溃及真实DB重开；外部durable intent在全部服务关闭后真实隔离Git目标更新、新进程确认；实际独立确认进程在fact commit/settle之间被杀、跨进程重启恢复; 双并发同key精确回执/一次事实；取消时pending执行对账后终止。真正外部网络操作故障对账待验 |
 
 任何未通过项不得以mock、fixture或编译绿冒充生产验收。远端PR仍保持原版本，当前本地候选不合并、不正式发布。

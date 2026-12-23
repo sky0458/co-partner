@@ -112,8 +112,11 @@ def main():
     parser.add_argument("--verified-local-merge",action="store_true")
     parser.add_argument("--external-gate-failure",action="store_true")
     parser.add_argument("--external-cancel-effect",action="store_true")
+    parser.add_argument("--external-cancel-pending",action="store_true")
+    parser.add_argument("--external-crash-after-fact",action="store_true")
+    parser.add_argument("--external-concurrent-confirm",action="store_true")
     args=parser.parse_args()
-    Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect
+    Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect or args.external_cancel_pending or args.external_crash_after_fact or args.external_concurrent_confirm
     binary=str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
         db=str(Path(temp)/"mcp-test.db")
@@ -591,6 +594,59 @@ def main():
                 git("update-ref","refs/heads/main",base,fixed_candidate)
                 assert not owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(923),"outcome":"FAILED","observed_sha":None,"evidence_ids":[]})["ok"]
                 git("update-ref","refs/heads/main",fixed_candidate,base)
+                if args.external_crash_after_fact:
+                    # Actual process kill during immutable fact -> current gate -> settlement.
+                    # Many unrelated valid provider records make the current independent scan
+                    # long enough for a separate SQLite observer to deterministically see the committed fact.
+                    import sqlite3,time
+                    for i in range(2500):
+                        unrelated=json.loads((trusted_records/"latest-pass.json").read_text())
+                        unrelated["project_id"]="unrelated-"+str(i)
+                        f=trusted_records/f"crash-window-{i}.json";f.write_text(json.dumps(unrelated));f.chmod(0o600)
+                    victim=Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records)
+                    failure=[]
+                    def send_confirm():
+                        try: victim.tool("co_partner_delivery_confirm",confirm)
+                        except BaseException as exc: failure.append(type(exc).__name__)
+                    waiter=threading.Thread(target=send_confirm,daemon=True);waiter.start()
+                    observed_window=False
+                    with sqlite3.connect(db,timeout=5,isolation_level=None) as observer:
+                        deadline=time.monotonic()+15
+                        while time.monotonic()<deadline:
+                            fact=observer.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()
+                            delivery=observer.execute("SELECT state FROM deliveries WHERE id=?",(confirm["delivery_id"],)).fetchone()
+                            if fact==("SUCCEEDED",) and delivery==("AUTHORIZED",):
+                                victim.process.kill();victim.process.wait(timeout=5);observed_window=True;break
+                            if delivery==("ACCEPTED",): break
+                            time.sleep(.001)
+                        assert observed_window,"Did not catch actual post-fact pre-settlement window"
+                        assert observer.execute("SELECT state FROM deliveries WHERE id=?",(confirm["delivery_id"],)).fetchone()==("AUTHORIZED",)
+                        assert observer.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()==("SUCCEEDED",)
+                    waiter.join(timeout=5)
+                    assert failure and victim.process.returncode!=0
+                    for f in trusted_records.glob("crash-window-*.json"):f.unlink()
+                    with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as restarted:
+                        accepted=restarted.tool("co_partner_delivery_confirm",confirm)
+                        assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE",accepted
+                    with sqlite3.connect(db) as observer:
+                        assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_FACT_RECORDED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                    assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
+                    print("Actual confirm process killed after independent fact commit but before settlement; persistent fact recovered, accepted once, original receipt replayed.")
+                    return
+                if args.external_concurrent_confirm:
+                    from concurrent.futures import ThreadPoolExecutor
+                    import sqlite3
+                    barrier=threading.Barrier(2,timeout=10)
+                    def concurrent(_):
+                        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as c:
+                            barrier.wait()
+                            return c.tool("co_partner_delivery_confirm",confirm)
+                    with ThreadPoolExecutor(max_workers=2) as pool: both=list(pool.map(concurrent,range(2)))
+                    assert both[0]==both[1] and both[0]["ok"] and both[0]["result"]["run"]["state"]=="DONE",both
+                    with sqlite3.connect(db) as observer:
+                        assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_FACT_RECORDED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                    print("Two independent MCP confirm processes raced same key; both returned exact original receipt, one external fact and one accepted delivery.")
+                    return
                 if args.external_cancel_effect:
                     cancelled=owner.tool("co_partner_requirement_cancel",{"project_id":project,"run_id":run_id,"idempotency_key":key(930),"expected_revision":"1","reason":"maintenance"})
                     assert cancelled["ok"] and cancelled["result"]["run"]["state"]=="CANCELLING",cancelled
@@ -605,7 +661,7 @@ def main():
                     assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(932),"mode":"VERIFIED_MERGE"})["ok"]
                     print("Observed actual external effect after cancellation: factual SUCCEEDED, delivery/run CANCELLED, no DONE/repeated action.")
                     return
-                if args.external_gate_failure:
+                if args.external_gate_failure or args.external_cancel_pending:
                     import sqlite3
                     # Faithful newer authoritative provider record: independent CI failure.
                     latest=json.loads((trusted_records/"latest-pass.json").read_text())
@@ -627,6 +683,25 @@ def main():
                     with Client(binary,db,STRANGER,evidence_root=trusted_records) as backup:
                         recovered=backup.tool("co_partner_evidence_attest",{**primary_attest,"idempotency_key":key(904),"source_check_ref":"external-recovery"})
                         assert recovered["ok"],recovered
+                    if args.external_cancel_pending:
+                        with Client(binary,db,REVIEWER2,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer:
+                            active=reviewer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(940),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+                            assert active["ok"] and active["result"]["claimed"],active
+                            running=active["result"]["assignment"]["execution"]
+                        cancelled=owner.tool("co_partner_requirement_cancel",{"project_id":project,"run_id":run_id,"idempotency_key":key(941),"expected_revision":"1","reason":"maintenance"})
+                        assert cancelled["ok"] and cancelled["result"]["run"]["state"]=="CANCELLING",cancelled
+                        row=next(d for d in owner.tool("co_partner_delivery_get",{"project_id":project,"run_id":run_id,"limit":100})["result"]["items"] if d["id"]==confirm["delivery_id"])
+                        observed=owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(942),"expected_revision":row["revision"],"evidence_ids":[recovered["result"]["id"]]})
+                        assert observed["ok"] and observed["result"]["delivery"]["state"]=="CANCELLED" and observed["result"]["run"]["state"]=="CANCELLING",observed
+                        with sqlite3.connect(db) as dbconn:assert dbconn.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()==("SUCCEEDED",)
+                        stop=owner.tool("co_partner_evidence_attest",{"project_id":project,"idempotency_key":key(943),"run_id":run_id,"work_item_id":val2["work_item"]["id"],"execution_id":running["id"],"candidate_epoch":running["candidate_epoch"],"candidate_sha":fixed_candidate,"kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
+                        assert stop["ok"],stop
+                        rec={"project_id":project,"idempotency_key":key(944),"execution_id":running["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"}
+                        reconciled=owner.tool("co_partner_execution_reconcile",rec)
+                        assert reconciled["ok"] and reconciled["result"]["run"]["state"]=="CANCELLED",reconciled
+                        assert owner.tool("co_partner_execution_reconcile",rec)==reconciled
+                        print("External effect terminal CANCELLED with factual SUCCEEDED; pending revoked review retained CANCELLING until independent stop reconciliation, then run CANCELLED.")
+                        return
                     for n,ident in enumerate((VALIDATOR,REVIEWER2)):
                         with Client(binary,db,ident,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer:
                             refreshed=reviewer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(905+n*2),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
