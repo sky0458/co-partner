@@ -24,6 +24,7 @@ TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_re
 class Client:
     validators = {}
     enable_local_merge = False
+    extended_review = False
     def __init__(self, binary, db, identity, admin=False, git_config=None, evidence_root=None):
         env = os.environ.copy()
         env.update(CO_PARTNER_LOCAL_STDIO="1", CO_PARTNER_PRINCIPAL_ID=identity,
@@ -94,7 +95,7 @@ def key(n): return "wire-test-"+str(n).zfill(20)
 def policy():
     return {
         "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
-        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":12 if Client.enable_local_merge else 8,
+        "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":12 if Client.enable_local_merge or Client.extended_review else 8,
         "max_failed_attempts_per_item":10,
         "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
         "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
@@ -115,7 +116,11 @@ def main():
     parser.add_argument("--external-cancel-pending",action="store_true")
     parser.add_argument("--external-crash-after-fact",action="store_true")
     parser.add_argument("--external-concurrent-confirm",action="store_true")
+    parser.add_argument("--same-sha-epoch",action="store_true")
+    parser.add_argument("--expire-review",action="store_true")
+    parser.add_argument("--validate-failure",action="store_true")
     args=parser.parse_args()
+    Client.extended_review=args.expire_review
     Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect or args.external_cancel_pending or args.external_crash_after_fact or args.external_concurrent_confirm
     binary=str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
@@ -368,6 +373,26 @@ def main():
             validation=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(28),"work_item_id":done["result"]["work_item"]["id"],"phase":"VALIDATE"})
             assert validation["ok"] and validation["result"]["claimed"],validation
             val=validation["result"]["assignment"]
+            if args.validate_failure:
+                from datetime import datetime,timezone
+                import time
+                dead=val["execution"]
+                failed=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(981),"execution_id":dead["id"],"fence":dead["fence"],"outcome":"FAILED","summary":"transient validator fixture","failure_code":"TRANSIENT"})
+                assert failed["ok"] and failed["result"]["work_item"]["state"]=="BLOCKED",failed
+                with Client(binary,db,OWNER,evidence_root=trusted_records) as o:
+                    stop=o.tool("co_partner_evidence_attest",{"project_id":project,"idempotency_key":key(982),"run_id":val["run"]["id"],"work_item_id":val["work_item"]["id"],"execution_id":dead["id"],"candidate_epoch":dead["candidate_epoch"],"candidate_sha":candidate,"kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
+                    assert stop["ok"],stop
+                    rec=o.tool("co_partner_execution_reconcile",{"project_id":project,"idempotency_key":key(983),"execution_id":dead["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"})
+                    assert rec["ok"] and rec["result"]["work_item"]["state"]=="RETRY_WAIT",rec
+                    delay=(datetime.fromisoformat(rec["result"]["work_item"]["available_at"])-datetime.now(timezone.utc)).total_seconds()
+                old=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(984),"execution_id":dead["id"],"fence":dead["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":candidate})
+                assert not old["ok"],old
+                if delay>0:time.sleep(delay+.1)
+                validation=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(985),"work_item_id":val["work_item"]["id"],"phase":"VALIDATE"})
+                assert validation["ok"] and validation["result"]["claimed"],validation
+                val=validation["result"]["assignment"]
+                assert int(val["execution"]["fence"])>int(dead["fence"])
+                print("Actual VALIDATE transient failure pending, STOPPED reconciliation, real retry delay/new fence; old success report denied.")
             assert val["workspace_spec"]["checkout_sha"]==candidate
             validation_report={"project_id":project,"idempotency_key":key(29),"execution_id":val["execution"]["id"],"fence":val["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":candidate}
             assert worker.tool("co_partner_execution_report",validation_report)["error"]["code"]=="EVIDENCE_REQUIRED"
@@ -385,10 +410,37 @@ def main():
                 if i<2: assert worker.tool("co_partner_execution_report",validation_report)["error"]["code"]=="EVIDENCE_REQUIRED"
             verified_validation=worker.tool("co_partner_execution_report",validation_report)
             assert verified_validation["ok"] and verified_validation["result"]["work_item"]["phase"]=="REVIEW"
-            review=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(45),"work_item_id":val["work_item"]["id"],"phase":"REVIEW"})
+            review=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(45),"work_item_id":val["work_item"]["id"],"phase":"REVIEW","lease_seconds":60 if args.expire_review else 300})
             assert review["ok"] and review["result"]["claimed"],review
             assert review["result"]["assignment"]["execution"]["phase"]=="REVIEW"
             review_assignment=review["result"]["assignment"]
+            if args.expire_review:
+                from datetime import datetime,timezone
+                import time
+                dead=review_assignment["execution"]
+                remaining=(datetime.fromisoformat(dead["lease_expires_at"])-datetime.now(timezone.utc)).total_seconds()
+                assert 0<remaining<=60.1,remaining
+                time.sleep(remaining+.1)
+                for _ in range(20):
+                    status=worker.tool("co_partner_execution_get",{"project_id":project,"execution_id":dead["id"]})
+                    if status["ok"] and status["result"]["execution"]["state"]=="EXPIRED":break
+                    time.sleep(.1)
+                assert status["result"]["execution"]["state"]=="EXPIRED" and status["result"]["reconciliation_state"]=="PENDING",status
+                stale_review={"project_id":project,"idempotency_key":key(975),"execution_id":dead["id"],"fence":dead["fence"],"target_sha":candidate,"verdict":"APPROVE","summary":"reviewed","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[checked["result"]["id"]]}]}
+                rejection=worker.tool("co_partner_review_submit",stale_review)
+                assert not rejection["ok"],rejection
+                with Client(binary,db,OWNER,evidence_root=trusted_records) as o:
+                    stop=o.tool("co_partner_evidence_attest",{"project_id":project,"idempotency_key":key(976),"run_id":review_assignment["run"]["id"],"work_item_id":val["work_item"]["id"],"execution_id":dead["id"],"candidate_epoch":dead["candidate_epoch"],"candidate_sha":candidate,"kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
+                    assert stop["ok"],stop
+                    rec=o.tool("co_partner_execution_reconcile",{"project_id":project,"idempotency_key":key(977),"execution_id":dead["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"})
+                    assert rec["ok"] and rec["result"]["work_item"]["state"]=="RETRY_WAIT",rec
+                    delay=(datetime.fromisoformat(rec["result"]["work_item"]["available_at"])-datetime.now(timezone.utc)).total_seconds()
+                if delay>0:time.sleep(delay+.1)
+                review=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(978),"work_item_id":val["work_item"]["id"],"phase":"REVIEW"})
+                assert review["ok"] and review["result"]["claimed"],review
+                review_assignment=review["result"]["assignment"]
+                assert int(review_assignment["execution"]["fence"])>int(dead["fence"])
+                print("Actual 60s REVIEW lease expired, complete old review_submit rejected; independent STOPPED reconciliation and legal new-fence retry.")
             review_input={"project_id":project,"idempotency_key":key(46),"execution_id":review_assignment["execution"]["id"],
                           "fence":review_assignment["execution"]["fence"],"target_sha":candidate,"verdict":"APPROVE","summary":"reviewed",
                           "findings":[],"resolved_finding_ids":[],"criterion_results":[]}
@@ -414,12 +466,14 @@ def main():
             assert fixed_assignment["workspace_spec"]["checkout_sha"]==candidate
             assert fixed_assignment["unresolved_findings"][0]["id"]==finding
             git("checkout","--detach",candidate)
-            (repo/"change.txt").write_text("fixed fixture change")
-            git("add","change.txt");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","fix")
+            if not args.same_sha_epoch:
+                (repo/"change.txt").write_text("fixed fixture change")
+                git("add","change.txt");git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","fix")
             fixed_candidate=git("rev-parse","HEAD")
             git("update-ref",fixed_assignment["workspace_spec"]["work_ref"],fixed_candidate)
             fixed=fixer.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(51),"execution_id":fixed_assignment["execution"]["id"],"fence":fixed_assignment["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":fixed_candidate})
             assert fixed["ok"] and fixed["result"]["work_item"]["candidate_epoch"]=="2",fixed
+            if args.same_sha_epoch:assert fixed_candidate==candidate
         with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as worker:
             validation2=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(52),"work_item_id":val["work_item"]["id"],"phase":"VALIDATE"})
             assert validation2["ok"] and validation2["result"]["claimed"],validation2
@@ -429,6 +483,9 @@ def main():
             new_record={"repository_url":registration["repository_url"],"project_id":project,"work_item_id":val2["work_item"]["id"],"candidate_sha":fixed_candidate,"candidate_epoch":2,"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":"PASS","sha256":None,"provider_revision":8}
             f=trusted_records/"repair-check.json";f.write_text(json.dumps(new_record));f.chmod(0o600)
             with Client(binary,db,VERIFIER,evidence_root=trusted_records) as verifier:
+                if args.same_sha_epoch:
+                    oldproof=verifier.tool("co_partner_evidence_verify",{"project_id":project,"idempotency_key":key(979),"evidence_id":ev["result"]["id"],"verification":"VERIFIED","source_check_ref":"provider-2","reason":"maintenance"})
+                    assert not oldproof["ok"],oldproof
                 verified2=verifier.tool("co_partner_evidence_verify",{"project_id":project,"idempotency_key":key(54),"evidence_id":ev["result"]["id"],"verification":"VERIFIED","source_check_ref":"repair-check","reason":"maintenance"})
                 assert verified2["ok"],verified2
             val_report=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(55),"execution_id":val2["execution"]["id"],"fence":val2["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":fixed_candidate})
@@ -445,6 +502,10 @@ def main():
             approve={"project_id":project,"idempotency_key":key(59),"execution_id":review2_assignment["execution"]["id"],"fence":review2_assignment["execution"]["fence"],"target_sha":fixed_candidate,"verdict":"APPROVE","summary":"reviewed","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[verified2["result"]["id"]]}]}
             assert worker.tool("co_partner_review_submit",approve)["error"]["code"]=="FINDING_UNRESOLVED"
             approve["resolved_finding_ids"]=[finding]
+            if args.same_sha_epoch:
+                invalid_prior=worker.tool("co_partner_review_submit",{**approve,"idempotency_key":key(980),"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[checked["result"]["id"]]}]})
+                assert not invalid_prior["ok"],invalid_prior
+                print("Actual identical Git SHA candidate epoch2: prior epoch provider record and evidence-linked review rejected; fresh proof/review required.")
             approved=worker.tool("co_partner_review_submit",approve)
             assert approved["ok"] and approved["result"]["work_item"]["phase"]=="REVIEW" and approved["result"]["work_item"]["state"]=="QUEUED",approved
             assert approved["result"]["findings"][0]["status"]=="RESOLVED"
