@@ -39,3 +39,6 @@ pub use github_manager::{
     ExternalDeliveryProof, GitHubDeliveryManager, GitHubEvidenceManager, GitHubWorkflowBinding,
     ReleaseExpectation, TrustedDelivery,
 };
+
+mod resource_manager;
+pub use resource_manager::TrustedResourceManager;

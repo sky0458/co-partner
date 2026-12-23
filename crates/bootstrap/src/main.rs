@@ -53,6 +53,12 @@ async fn start() -> Result<(), String> {
                 .map_err(|_| "Trusted GitHub delivery provider setup rejected.")?,
         ));
     }
+    if let Some(path) = invocation.trusted_resources_file.as_ref() {
+        domain = domain.with_trusted_resources(Arc::new(
+            co_partner_infrastructure::TrustedResourceManager::load(path)
+                .map_err(|_| "Trusted resource registry rejected.")?,
+        ));
+    }
     let service = ControlService::new(domain);
     let result = run_local(invocation, service).await;
     repository.close().await;

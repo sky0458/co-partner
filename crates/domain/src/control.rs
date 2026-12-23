@@ -4,6 +4,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use co_partner_contracts::v1::{records::*, *};
 use co_partner_infrastructure::{
     ControlStore, ControlTransaction, SummaryFacts, TrustedDelivery, TrustedEvidence, TrustedGit,
+    TrustedResourceManager,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ pub struct ControlDomain {
     git: Option<Arc<dyn TrustedGit>>,
     evidence_manager: Option<Arc<dyn TrustedEvidence>>,
     delivery_manager: Option<Arc<dyn TrustedDelivery>>,
+    resource_manager: Option<Arc<TrustedResourceManager>>,
     scan_positions: Arc<Mutex<BTreeMap<String, ClaimPosition>>>,
     reaper_position: Arc<Mutex<Option<PagePosition>>>,
 }
@@ -36,6 +38,7 @@ impl ControlDomain {
             git: None,
             evidence_manager: None,
             delivery_manager: None,
+            resource_manager: None,
             scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
             reaper_position: Arc::new(Mutex::new(None)),
         }
@@ -52,6 +55,10 @@ impl ControlDomain {
     }
     pub fn with_trusted_delivery(mut self, manager: Arc<dyn TrustedDelivery>) -> Self {
         self.delivery_manager = Some(manager);
+        self
+    }
+    pub fn with_trusted_resources(mut self, manager: Arc<TrustedResourceManager>) -> Self {
+        self.resource_manager = Some(manager);
         self
     }
     /// Trusted local deployment bootstrap, never registered as an MCP tool.
@@ -1063,7 +1070,14 @@ impl ControlDomain {
             &input,
         )?;
         if let Some(result) = pre_context.replay(&mut *pre).await? {
-            verify_claim_replay(&mut *pre, actor, project_id, &result).await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *pre,
+                actor,
+                project_id,
+                &result,
+            )
+            .await?;
             pre.commit().await?;
             return self.reverify_claim_replay(actor, project_id, result).await;
         }
@@ -1142,8 +1156,14 @@ impl ControlDomain {
                             .ok_or_else(internal)?,
                     )?
                     .policy;
-                    let Some(resources) =
-                        claim_security(&candidate, &profile, &frozen, &current, &input)?
+                    let Some(resources) = claim_security(
+                        self.resource_manager.as_deref(),
+                        &candidate,
+                        &profile,
+                        &frozen,
+                        &current,
+                        &input,
+                    )?
                     else {
                         continue;
                     };
@@ -1319,7 +1339,14 @@ impl ControlDomain {
             &input,
         )?;
         if let Some(result) = context.replay(&mut *tx).await? {
-            verify_claim_replay(&mut *tx, actor, project_id, &result).await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *tx,
+                actor,
+                project_id,
+                &result,
+            )
+            .await?;
             tx.commit().await?;
             return self.reverify_claim_replay(actor, project_id, result).await;
         }
@@ -1450,6 +1477,7 @@ impl ControlDomain {
         }
 
         let Some(resources) = claim_security(
+            self.resource_manager.as_deref(),
             &item,
             &profile,
             &frozen_policy.policy,
@@ -1868,7 +1896,14 @@ impl ControlDomain {
                 None
             };
             let mut tx = self.store.begin_read().await?;
-            verify_claim_replay(&mut *tx, actor, project, &response).await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *tx,
+                actor,
+                project,
+                &response,
+            )
+            .await?;
             if let Some(authority) = authority.as_ref() {
                 let item = tx
                     .work_row(project, &assignment.work_item.id)
@@ -1997,7 +2032,14 @@ impl ControlDomain {
             capabilities: None,
             lease_seconds: None,
         };
-        let required = claim_security(&item, &profile, &frozen, &current, &check_input)?;
+        let required = claim_security(
+            self.resource_manager.as_deref(),
+            &item,
+            &profile,
+            &frozen,
+            &current,
+            &check_input,
+        )?;
         let reservations = tx.active_resources(&project.id, &execution.id).await?;
         let security_ok = roles.iter().any(|r| r == role)
             && matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
@@ -2351,7 +2393,14 @@ impl ControlDomain {
             capabilities: None,
             lease_seconds: None,
         };
-        let required = claim_security(&item, &profile, &frozen, &current, &check_input)?;
+        let required = claim_security(
+            self.resource_manager.as_deref(),
+            &item,
+            &profile,
+            &frozen,
+            &current,
+            &check_input,
+        )?;
         let reservations = tx.active_resources(&project.id, &execution.id).await?;
         if execution.engine.as_ref() != Some(&profile.engine)
             || !required
@@ -2664,9 +2713,16 @@ impl ControlDomain {
         };
         let resources = tx.active_resources(&project.id, &execution.id).await?;
         if execution.engine.as_ref() != Some(&profile.engine)
-            || !claim_security(&item, &profile, &frozen, &current, &check_input)?
-                .as_ref()
-                .is_some_and(|keys| keys.iter().all(|k| resources.contains(k)))
+            || !claim_security(
+                self.resource_manager.as_deref(),
+                &item,
+                &profile,
+                &frozen,
+                &current,
+                &check_input,
+            )?
+            .as_ref()
+            .is_some_and(|keys| keys.iter().all(|k| resources.contains(k)))
         {
             return Err(error(
                 ErrorCode::ExecutionRevoked,
@@ -3552,9 +3608,16 @@ impl ControlDomain {
         };
         let resources = tx.active_resources(&project.id, &execution.id).await?;
         if execution.engine.as_ref() != Some(&profile.engine)
-            || !claim_security(&item, &profile, &frozen, &current, &check_input)?
-                .as_ref()
-                .is_some_and(|keys| keys.iter().all(|k| resources.contains(k)))
+            || !claim_security(
+                self.resource_manager.as_deref(),
+                &item,
+                &profile,
+                &frozen,
+                &current,
+                &check_input,
+            )?
+            .as_ref()
+            .is_some_and(|keys| keys.iter().all(|k| resources.contains(k)))
         {
             return Err(error(
                 ErrorCode::ExecutionRevoked,
@@ -3767,8 +3830,16 @@ impl ControlDomain {
             let mut count = 0;
             for reviewer in reviewers {
                 if !contributors.contains(&reviewer)
-                    && reviewer_eligible(&mut *tx, &project.id, &item, &frozen, &current, &reviewer)
-                        .await?
+                    && reviewer_eligible(
+                        self.resource_manager.as_deref(),
+                        &mut *tx,
+                        &project.id,
+                        &item,
+                        &frozen,
+                        &current,
+                        &reviewer,
+                    )
+                    .await?
                 {
                     count += 1;
                 }
@@ -3935,7 +4006,7 @@ impl ControlDomain {
             &input.idempotency_key,
             &input,
         )?;
-        delivery_gate(&mut *tx, &proof).await?;
+        delivery_gate(self.resource_manager.as_deref(), &mut *tx, &proof).await?;
         if proof.run.revision != positive_integer(&input.expected_revision, "expected_revision")? {
             return Err(error(ErrorCode::RevisionConflict, "Run revision changed."));
         }
@@ -4104,7 +4175,7 @@ impl ControlDomain {
         {
             return Err(delivery_gate_error("Delivery or run changed."));
         }
-        delivery_gate(&mut *tx, &proof).await?;
+        delivery_gate(self.resource_manager.as_deref(), &mut *tx, &proof).await?;
         if input.mode == DeliveryMode::VerifiedRelease
             && approved_artifacts(&mut *tx, &row, &proof).await? != artifacts
         {
@@ -4246,7 +4317,7 @@ impl ControlDomain {
             Some(context.now)
         };
         if let Some(proof) = proof {
-            delivery_gate(&mut *tx, &proof).await?;
+            delivery_gate(self.resource_manager.as_deref(), &mut *tx, &proof).await?;
             if !tx
                 .roles(&row.project_id, &row.authorized_by)
                 .await?
@@ -4695,7 +4766,9 @@ impl ControlDomain {
                 && p.item.candidate_epoch == row.candidate_epoch
                 && p.item.id == row.work_item_id
                 && unchanged
-                && delivery_gate(&mut *tx, p).await.is_ok()
+                && delivery_gate(self.resource_manager.as_deref(), &mut *tx, p)
+                    .await
+                    .is_ok()
                 && tx
                     .roles(&row.project_id, &row.authorized_by)
                     .await?
@@ -5989,7 +6062,16 @@ impl ControlDomain {
                     capabilities: input.capabilities.clone(),
                     lease_seconds: None,
                 };
-                if claim_security(&r, prof, &frozen, &policy, &filter)?.is_none() {
+                if claim_security(
+                    self.resource_manager.as_deref(),
+                    &r,
+                    prof,
+                    &frozen,
+                    &policy,
+                    &filter,
+                )?
+                .is_none()
+                {
                     continue;
                 }
                 if r.phase == "REVIEW"
@@ -7234,6 +7316,7 @@ async fn approved_artifacts(
     Ok(digests.into_iter().collect())
 }
 async fn reviewer_eligible(
+    resources: Option<&TrustedResourceManager>,
     tx: &mut dyn ControlTransaction,
     project: &str,
     item: &WorkRow,
@@ -7261,12 +7344,16 @@ async fn reviewer_eligible(
         capabilities: None,
         lease_seconds: None,
     };
-    Ok(claim_security(item, &profile, frozen, current, &input)?.is_some())
+    Ok(claim_security(resources, item, &profile, frozen, current, &input)?.is_some())
 }
 fn delivery_gate_error(message: &str) -> ControlError {
     error(ErrorCode::DeliveryGateFailed, message)
 }
-async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> ControlResult<()> {
+async fn delivery_gate(
+    resources: Option<&TrustedResourceManager>,
+    tx: &mut dyn ControlTransaction,
+    p: &DeliveryProof,
+) -> ControlResult<()> {
     let project = tx.project(&p.project.id).await?.ok_or_else(not_found)?;
     let run = tx
         .run_by_id(&p.project.id, &p.run.id)
@@ -7334,7 +7421,16 @@ async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> Co
         .await?
     {
         if !contributors.contains(&reviewer)
-            && reviewer_eligible(tx, &project.id, &item, &p.frozen, &p.current, &reviewer).await?
+            && reviewer_eligible(
+                resources,
+                tx,
+                &project.id,
+                &item,
+                &p.frozen,
+                &p.current,
+                &reviewer,
+            )
+            .await?
         {
             count += 1;
         }
@@ -7684,6 +7780,7 @@ fn validate_claim_input(input: &WorkItemClaim, profile: &ExecutorProfileRow) -> 
     Ok(())
 }
 fn claim_security(
+    resources_manager: Option<&TrustedResourceManager>,
     item: &WorkRow,
     profile: &ExecutorProfileRow,
     frozen: &Policy,
@@ -7719,9 +7816,11 @@ fn claim_security(
         .iter()
         .chain(&current.resource_policy.exclusive_keys)
     {
-        // The current local manager proves project-private identifiers only.
-        // A global physical target needs a separately trusted canonical resource manager.
-        if key.starts_with("global:") {
+        // Exact canonical global physical identity must be independently allowlisted
+        // by the trusted deployment, never merely named in an owner policy.
+        if key.starts_with("global:")
+            && !resources_manager.is_some_and(|m| m.permits(&item.project_id, key))
+        {
             return Ok(None);
         }
         resources.insert(canonical_resource(&item.project_id, key)?);
@@ -7729,6 +7828,7 @@ fn claim_security(
     Ok(Some(resources.into_iter().collect()))
 }
 async fn verify_claim_replay(
+    resources: Option<&TrustedResourceManager>,
     tx: &mut dyn ControlTransaction,
     actor: &AuthContext,
     project: &str,
@@ -7797,7 +7897,7 @@ async fn verify_claim_replay(
             capabilities: None,
             lease_seconds: None,
         };
-        let required = claim_security(&item, &profile, &frozen, &current, &check)?;
+        let required = claim_security(resources, &item, &profile, &frozen, &current, &check)?;
         let occupied = tx.active_resources(project, &live.id).await?;
         if live.engine.as_ref() != Some(&profile.engine)
             || !required
