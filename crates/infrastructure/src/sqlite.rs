@@ -197,6 +197,13 @@ impl SqliteRepository {
         secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         sqlx::query("INSERT INTO cursor_signing(singleton,signing_key) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING").bind(secret.as_slice()).execute(&repository.pool).await?;
+        let id = co_partner_contracts::v1::LEASE_REAPER_PRINCIPAL;
+        sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES(?,'co-partner-internal','lease-reaper','SYSTEM','Lease Reaper',1,0) ON CONFLICT(id) DO NOTHING").bind(id).execute(&repository.pool).await?;
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE id=? AND issuer='co-partner-internal' AND subject='lease-reaper' AND kind='SYSTEM' AND enabled=1)").bind(id).fetch_one(&repository.pool).await?;
+        if !valid {
+            repository.close().await;
+            return Err(SqliteOpenError::Unhealthy);
+        }
         Ok(repository)
     }
 

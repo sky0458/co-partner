@@ -13,6 +13,9 @@ pub struct AuthContext {
     pub request_id: String,
 }
 
+/// Reserved internal scheduler identity, provisioned only by the trusted persistence bootstrap.
+pub const LEASE_REAPER_PRINCIPAL: &str = "00000000-0000-4000-8000-0000000000ff";
+
 /// Stable API error identifiers. Technical diagnostics remain server-side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

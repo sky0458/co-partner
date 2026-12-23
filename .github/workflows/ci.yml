@@ -29,3 +29,4 @@ jobs:
       - run: cargo build --locked -p co-partner-bootstrap
       - run: python3 -m venv /tmp/co-partner-smoke-venv && /tmp/co-partner-smoke-venv/bin/pip install jsonschema==4.26.0
       - run: /tmp/co-partner-smoke-venv/bin/python scripts/mcp_stdio_smoke.py target/debug/co-partner --validate-schema
+      - run: python3 scripts/mcp_concurrent_reaper.py target/debug/co-partner

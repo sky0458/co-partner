@@ -50,6 +50,7 @@ pub(crate) async fn serve_stdio(
         .check_local_identity(&identity.request_context())
         .await
         .map_err(|_| "Local authentication failed.")?;
+    let schedule = service.clone();
     let handler = McpHandler { service, identity };
     let (input, output) = stdio_pipes();
     let transport =
@@ -58,10 +59,22 @@ pub(crate) async fn serve_stdio(
         .await
         .map_err(|_| "MCP initialization timeout.")?
         .map_err(|_| "MCP initialization failed.")?;
-    running
+    let reaper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if schedule.reap_expired().await.is_err() {
+                eprintln!("Lease reaper deferred; storage or state unavailable.");
+            }
+        }
+    });
+    let result = running
         .waiting()
         .await
-        .map_err(|_| "MCP service terminated unexpectedly.")?;
+        .map_err(|_| "MCP service terminated unexpectedly.");
+    reaper.abort();
+    result?;
     Ok(())
 }
 
@@ -191,7 +204,7 @@ impl ServerHandler for McpHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("co-partner",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Co-Partner durable control plane. Only the listed initial tools are implemented; no execution, review or delivery is currently available.")
+            .with_instructions("Co-Partner durable control plane. All listed tools use validated local persistence; external provider-dependent modes require separately configured trusted adapters.")
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         tools().into_iter().find(|t| t.name == name)

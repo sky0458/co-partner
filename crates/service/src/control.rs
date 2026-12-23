@@ -31,6 +31,9 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<MembershipResult>> {
         self.domain.project_member_set(actor, input).await
     }
+    pub async fn reap_expired(&self) -> ControlResult<usize> {
+        self.domain.reap_expired().await
+    }
     pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
         self.domain.check_local_identity(actor).await
     }

@@ -300,10 +300,53 @@ impl ControlDomain {
         Ok(response)
     }
 
+    /// Trusted internal schedule: bounded lease expiry sweep. No external resource is released.
+    /// Competing processes serialize and re-read expired rows under the write transaction.
+    pub async fn reap_expired(&self) -> ControlResult<usize> {
+        let now = Utc::now().timestamp_millis();
+        let mut read = self.store.begin_read().await?;
+        let pending = read.expired_executions(now, 1).await?;
+        read.commit().await?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let actor = AuthContext {
+            principal_id: LEASE_REAPER_PRINCIPAL.into(),
+            global_admin: false,
+            request_id: new_id(),
+        };
+        let mut tx = self.store.begin_write().await?;
+        if !tx
+            .principal(LEASE_REAPER_PRINCIPAL)
+            .await?
+            .is_some_and(|p| p.enabled && p.kind == "SYSTEM")
+        {
+            return Err(internal());
+        }
+        let context = WriteContext::new(
+            &actor,
+            None,
+            "internal_lease_reaper",
+            "internal-reaper",
+            &json!({}),
+        )?;
+        let rows = tx.expired_executions(context.now, 128).await?;
+        for ex in &rows {
+            expire_live_execution(&mut *tx, &context, ex).await?;
+        }
+        tx.commit().await?;
+        Ok(rows.len())
+    }
     /// Verify a locally supplied, already-provisioned principal before accepting protocol traffic.
     pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
         let mut tx = self.store.begin_read().await?;
         authenticate(&mut *tx, actor).await?;
+        if actor.principal_id == LEASE_REAPER_PRINCIPAL {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Internal schedule identity is not an MCP caller.",
+            ));
+        }
         if actor.global_admin
             && !tx
                 .principal(&actor.principal_id)
@@ -4407,15 +4450,26 @@ impl ControlDomain {
                                 .ok_or_else(internal)?,
                         )?
                         .policy;
-                        let base = frozen.retry.base_seconds.max(current.retry.base_seconds);
-                        if base > frozen.retry.max_seconds.min(current.retry.max_seconds) {
+                        let ex = tx
+                            .latest_execution(&w.project_id, &w.id)
+                            .await?
+                            .ok_or_else(internal)?;
+                        if ex.reconciliation_state != "RESOLVED" {
                             return Err(error(
-                                ErrorCode::InvalidTransition,
-                                "Retry policy windows remain incompatible.",
+                                ErrorCode::ReconciliationRequired,
+                                "Latest attempt is not reconciled.",
                             ));
                         }
+                        let delay =
+                            retry_delay(&frozen.retry, &current.retry, ex.attempt_no, &ex.id)
+                                .ok_or_else(|| {
+                                    error(
+                                        ErrorCode::InvalidTransition,
+                                        "Retry policy windows remain incompatible.",
+                                    )
+                                })?;
                         w.state = "RETRY_WAIT".into();
-                        w.available_at_ms = context.now + i64::from(base) * 1000;
+                        w.available_at_ms = context.now + delay;
                         w.block_reason = Some("RETRY_AUTHORIZED".into());
                     } else if w.state == "PAUSED" {
                         w.state = "BLOCKED".into();
@@ -4626,31 +4680,25 @@ impl ControlDomain {
                             .ok_or_else(internal)?,
                     )?
                     .policy;
-                    let base =
-                        i64::from(frozen.retry.base_seconds.max(current.retry.base_seconds)) * 1000;
-                    let cap =
-                        i64::from(frozen.retry.max_seconds.min(current.retry.max_seconds)) * 1000;
-                    let exponent = u32::try_from(ex.attempt_no.saturating_sub(1).clamp(0, 20))
-                        .map_err(|_| internal())?;
-                    let scaled = base.saturating_mul(1_i64 << exponent).min(cap);
-                    // Bounded deterministic per-attempt jitter; a retry is never earlier than its cap-adjusted base.
-                    let random = Sha256::digest(ex.id.as_bytes());
-                    let jitter =
-                        i64::from(u16::from_be_bytes([random[0], random[1]])) % (scaled / 5 + 1);
-                    let delay = scaled.saturating_add(jitter).min(cap);
-                    w.state = if base > cap { "BLOCKED" } else { "RETRY_WAIT" }.into();
-                    w.available_at_ms = context.now + delay;
+                    let delay = retry_delay(&frozen.retry, &current.retry, ex.attempt_no, &ex.id);
+                    w.state = if delay.is_some() {
+                        "RETRY_WAIT"
+                    } else {
+                        "BLOCKED"
+                    }
+                    .into();
+                    w.available_at_ms = context.now + delay.unwrap_or(0);
                     w.block_reason = Some(
-                        if base > cap {
-                            "RETRY_POLICY_CONFLICT"
-                        } else {
+                        if delay.is_some() {
                             "RETRY_AUTHORIZED"
+                        } else {
+                            "RETRY_POLICY_CONFLICT"
                         }
                         .into(),
                     );
                     if ex.outcome_code.as_deref() == Some("CODE_DEFECT_RECONCILIATION_REQUIRED") {
                         w.phase = "DEVELOP".into();
-                        if w.candidate_epoch > 0 && base <= cap {
+                        if w.candidate_epoch > 0 && delay.is_some() {
                             w.block_reason = Some("FIX_REQUIRED".into());
                         }
                     }
@@ -6610,6 +6658,23 @@ fn evidence_gate(
     }
     Ok(())
 }
+fn retry_delay(
+    frozen: &RetryPolicy,
+    current: &RetryPolicy,
+    attempt: i64,
+    execution_id: &str,
+) -> Option<i64> {
+    let base = i64::from(frozen.base_seconds.max(current.base_seconds)) * 1000;
+    let cap = i64::from(frozen.max_seconds.min(current.max_seconds)) * 1000;
+    if base > cap {
+        return None;
+    }
+    let exponent = attempt.saturating_sub(1).clamp(0, 20) as u32;
+    let scaled = base.saturating_mul(1_i64 << exponent).min(cap);
+    let random = Sha256::digest(execution_id.as_bytes());
+    let jitter = i64::from(u16::from_be_bytes([random[0], random[1]])) % (scaled / 5 + 1);
+    Some(scaled.saturating_add(jitter).min(cap))
+}
 fn safe_execution_summary(summary: &str) -> String {
     let safe = audit_reason(summary);
     // Unknown arbitrary strings may themselves be naked credentials. Store no raw
@@ -7329,4 +7394,26 @@ fn summary_dto(facts: SummaryFacts) -> ControlResult<StatusSummary> {
     summary.open_decisions = u64::try_from(facts.open_decisions).map_err(|_| internal())?;
     summary.open_deliveries = u64::try_from(facts.open_deliveries).map_err(|_| internal())?;
     Ok(summary)
+}
+#[cfg(test)]
+mod retry_window_tests {
+    use super::*;
+    #[test]
+    fn corrected_policy_retains_attempt_exponential_and_jitter() {
+        let frozen = RetryPolicy {
+            base_seconds: 10,
+            max_seconds: 300,
+            max_reconciliation_seconds: 100,
+        };
+        let mut current = RetryPolicy {
+            base_seconds: 1,
+            max_seconds: 5,
+            max_reconciliation_seconds: 100,
+        };
+        assert_eq!(retry_delay(&frozen, &current, 4, "test"), None);
+        current.max_seconds = 300;
+        let resumed = retry_delay(&frozen, &current, 4, "test").unwrap();
+        assert!((80_000..=96_000).contains(&resumed));
+        assert_eq!(resumed, retry_delay(&frozen, &current, 4, "test").unwrap());
+    }
 }

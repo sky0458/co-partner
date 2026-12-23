@@ -22,6 +22,11 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn expired_executions(
+        &mut self,
+        now: i64,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutionRow>>;
     async fn executor_page(
         &mut self,
         f: &co_partner_contracts::v1::ExecutorList,
@@ -894,6 +899,13 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn expired_executions(
+        &mut self,
+        now: i64,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutionRow>> {
+        sqlx::query("SELECT * FROM executions WHERE state IN ('LEASED','RUNNING') AND lease_expires_at_ms<=? ORDER BY lease_expires_at_ms,id LIMIT ?").bind(now).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(execution_record).collect()
+    }
     async fn executor_page(
         &mut self,
         f: &co_partner_contracts::v1::ExecutorList,
