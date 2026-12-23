@@ -4764,9 +4764,21 @@ impl ControlDomain {
                 return Err(delivery_gate_error("External operation changed."));
             }
         }
+        let current_run = tx
+            .run_by_id(&row.project_id, &row.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        let cancelled_effect = still_authorized
+            && current_run.state == "CANCELLING"
+            && row.observed_sha.is_some()
+            && row.external_ref.is_some();
+        if cancelled_effect {
+            can_accept = false;
+            row.state = "CANCELLED".into();
+        }
         row.reason = canonical(&audit_reason(&input.reason))?;
-        row.confirmed_by = can_accept.then(|| actor.principal_id.clone());
-        row.ended_at_ms = can_accept.then_some(ctx.now);
+        row.confirmed_by = (can_accept || cancelled_effect).then(|| actor.principal_id.clone());
+        row.ended_at_ms = (can_accept || cancelled_effect).then_some(ctx.now);
         if can_accept {
             let p = proof.as_ref().ok_or_else(internal)?;
             for e in evidence
@@ -4782,15 +4794,31 @@ impl ControlDomain {
         if !tx.settle_delivery(&row, settle_revision).await? {
             return Err(delivery_gate_error("Delivery changed."));
         }
-        let run = tx
+        let mut run = tx
             .run_by_id(&row.project_id, &row.run_id)
             .await?
             .ok_or_else(internal)?;
+        if cancelled_effect
+            && tx
+                .pending_run_reconciliation(&row.project_id, &row.run_id)
+                .await?
+                .is_empty()
+        {
+            let rev = run.revision;
+            run.revision += 1;
+            run.state = "CANCELLED".into();
+            run.ended_at_ms = Some(ctx.now);
+            if !tx.set_run_control(&run, rev, ctx.now).await? {
+                return Err(delivery_gate_error(
+                    "Run changed before cancellation completion.",
+                ));
+            }
+        }
         let result = DeliveryResult {
             delivery: delivery_dto(&row)?,
             run: run_dto(&run)?,
         };
-        let event=ctx.event(&row.project_id,"DELIVERY",&row.id,"EXTERNAL_DELIVERY_OBSERVED",json!({"state":row.state,"observed_sha":row.observed_sha,"provider_ref":row.external_ref,"accepted":can_accept}));
+        let event=ctx.event(&row.project_id,"DELIVERY",&row.id,if cancelled_effect{"EXTERNAL_EFFECT_AFTER_CANCELLATION"}else{"EXTERNAL_DELIVERY_OBSERVED"},json!({"state":row.state,"observed_sha":row.observed_sha,"provider_ref":row.external_ref,"accepted":can_accept,"cancelled_effect":cancelled_effect}));
         let response = ctx.finish(&mut *tx, result, event).await?;
         tx.commit().await?;
         if !still_authorized {

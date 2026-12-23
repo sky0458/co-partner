@@ -111,8 +111,9 @@ def main():
     parser.add_argument("--validate-schema",action="store_true")
     parser.add_argument("--verified-local-merge",action="store_true")
     parser.add_argument("--external-gate-failure",action="store_true")
+    parser.add_argument("--external-cancel-effect",action="store_true")
     args=parser.parse_args()
-    Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure
+    Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect
     binary=str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory() as temp:
         db=str(Path(temp)/"mcp-test.db")
@@ -590,6 +591,20 @@ def main():
                 git("update-ref","refs/heads/main",base,fixed_candidate)
                 assert not owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(923),"outcome":"FAILED","observed_sha":None,"evidence_ids":[]})["ok"]
                 git("update-ref","refs/heads/main",fixed_candidate,base)
+                if args.external_cancel_effect:
+                    cancelled=owner.tool("co_partner_requirement_cancel",{"project_id":project,"run_id":run_id,"idempotency_key":key(930),"expected_revision":"1","reason":"maintenance"})
+                    assert cancelled["ok"] and cancelled["result"]["run"]["state"]=="CANCELLING",cancelled
+                    rows=owner.tool("co_partner_delivery_get",{"project_id":project,"run_id":run_id,"limit":100})["result"]["items"]
+                    row=next(d for d in rows if d["id"]==confirm["delivery_id"])
+                    assert row["state"]=="UNKNOWN",row
+                    result=owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(931),"expected_revision":row["revision"]})
+                    assert result["ok"] and result["result"]["delivery"]["state"]=="CANCELLED" and result["result"]["run"]["state"]=="CANCELLED",result
+                    assert result["result"]["delivery"]["observed_sha"]==fixed_candidate
+                    import sqlite3
+                    with sqlite3.connect(db) as conn:assert conn.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()[0]=="SUCCEEDED"
+                    assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(932),"mode":"VERIFIED_MERGE"})["ok"]
+                    print("Observed actual external effect after cancellation: factual SUCCEEDED, delivery/run CANCELLED, no DONE/repeated action.")
+                    return
                 if args.external_gate_failure:
                     import sqlite3
                     # Faithful newer authoritative provider record: independent CI failure.
