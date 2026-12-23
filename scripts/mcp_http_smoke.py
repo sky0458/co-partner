@@ -89,8 +89,28 @@ def main():
             body={"jsonrpc":"2.0","id":1,"method":"tools/list"}
             status,headers,_=request_http("POST","/mcp",body)
             assert status==401 and "resource_metadata" in headers.get("www-authenticate",headers.get("WWW-Authenticate",""))
-            invalid=[token(signer=wrong_key),token(aud="https://other.invalid/mcp"),token(aud=[RESOURCE,"https://other.invalid"]),token(iss="https://other.invalid"),token(exp=now-1),token(nbf=now+300),token(iat=now+1),token(typ="JWT"),token(kid="missing"),token(sub="unknown")]
-            for bad in invalid:assert request_http("POST","/mcp",body,bad)[0]==401
+            invalid={
+                "signature":token(signer=wrong_key),
+                "audience":token(aud="https://other.invalid/mcp"),
+                "multiple_audiences":token(aud=[RESOURCE,"https://other.invalid"]),
+                "issuer":token(iss="https://other.invalid"),
+                "expired":token(exp=now-1),
+                "future_nbf":token(nbf=now+300),
+                "future_iat":token(iat=now+120),
+                "wrong_type":token(typ="JWT"),
+                "unknown_kid":token(kid="missing"),
+                "unknown_subject":token(sub="unknown"),
+            }
+            for case,bad in invalid.items():
+                if case=="future_iat":
+                    # Cross a wall-clock second deliberately; now+1 would become
+                    # a valid issuance timestamp before the actual HTTP request.
+                    time.sleep(1.1)
+                status=request_http("POST","/mcp",body,bad)[0]
+                assert status==401,(case,status)
+            # A token issued at or before the server's current second is valid.
+            # Do not extend the future-iat clock skew to satisfy the test fixture.
+            assert request_http("POST","/mcp",body,token(iat=int(time.time())))[0]==200
             assert request_http("POST","/mcp",body,token(scope="other"))[0]==403
             assert request_http("POST","/mcp",body,owner,{"Origin":"https://evil.example.invalid"})[0] in (400,403)
             assert request_http("POST","/mcp",body,owner,{"Host":"evil.example.invalid"})[0] in (400,403,421)
