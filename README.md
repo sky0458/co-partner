@@ -4,6 +4,9 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Early development. Real local MCP stdio with SQLite is available for fifteen of 41 v1 tools. No live execution-tool invocation, remote authenticated HTTP, task leasing, or automated delivery is available. Not ready for production deployment.
 
+## 0.1.3 权威证据水位修复 — 2026-12-24
+- 独立可信证据目录直接按scope查最新provider revision；最新FAIL即使尚无客户端上报也阻断。0003持久化水位，移除或回滚较新记录不能恢复旧PASS；验证报告、审查领取与重放均重查。
+
 ## 0.1.3 真实验证与独立审查领取切片 — 2026-12-24
 - 实际候选 VALIDATE 领取并锁定 checkout SHA；证据仅先 REPORTED，独立 VERIFIER + 可信本地记录权威确认精确候选、来源及provider revision。迟到旧PASS不能覆盖新FAIL。
 - 最新全部检查通过后进入 REVIEW，累计开发贡献者与已批准 reviewer 不可领取。review_submit/整改/完整交付仍待实现。

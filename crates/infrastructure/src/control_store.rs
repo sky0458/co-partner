@@ -121,6 +121,14 @@ pub trait ControlTransaction: Send {
     ) -> ControlResult<Vec<(String, String, i64)>>;
     async fn live_count(&mut self, project: &str) -> ControlResult<i64>;
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool>;
+    async fn observe_provider_head(&mut self, row: &ProviderHeadRow) -> ControlResult<bool>;
+    async fn provider_heads(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<ProviderHeadRow>>;
     async fn insert_evidence(&mut self, row: &EvidenceRow) -> ControlResult<()>;
     async fn evidence_row(&mut self, project: &str, id: &str)
         -> ControlResult<Option<EvidenceRow>>;
@@ -843,6 +851,19 @@ impl ControlTransaction for SqliteControlTransaction {
     }
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_key=? AND released_at_ms IS NULL)").bind(key).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn observe_provider_head(&mut self, r: &ProviderHeadRow) -> ControlResult<bool> {
+        Ok(sqlx::query("INSERT INTO evidence_provider_heads(project_id,work_item_id,candidate_epoch,candidate_sha,kind,source,check_key,provider_subject,provider_revision,conclusion,sha256,verified_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,work_item_id,candidate_epoch,candidate_sha,kind,source,check_key,provider_subject) DO UPDATE SET provider_revision=excluded.provider_revision,conclusion=CASE WHEN excluded.provider_revision=evidence_provider_heads.provider_revision THEN 'CONFLICT' ELSE excluded.conclusion END,sha256=excluded.sha256,verified_at_ms=excluded.verified_at_ms WHERE excluded.provider_revision>evidence_provider_heads.provider_revision OR (excluded.provider_revision=evidence_provider_heads.provider_revision AND evidence_provider_heads.conclusion<>'CONFLICT' AND (excluded.conclusion<>evidence_provider_heads.conclusion OR excluded.sha256 IS NOT evidence_provider_heads.sha256))")
+        .bind(&r.project_id).bind(&r.work_item_id).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.kind).bind(&r.source).bind(&r.check_key).bind(&r.provider_subject).bind(r.provider_revision).bind(&r.conclusion).bind(&r.sha256).bind(r.verified_at_ms).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn provider_heads(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        sha: &str,
+    ) -> ControlResult<Vec<ProviderHeadRow>> {
+        sqlx::query("SELECT * FROM evidence_provider_heads WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? ORDER BY provider_subject").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,ProviderHeadRow,project_id,work_item_id,candidate_epoch,candidate_sha,kind,source,check_key,provider_subject,provider_revision,conclusion,sha256,verified_at_ms)).collect()
     }
     async fn insert_evidence(&mut self, r: &EvidenceRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO evidence(id,project_id,work_item_id,execution_id,candidate_epoch,candidate_sha,kind,source,check_key,external_ref,uri,sha256,conclusion,metadata_json,verification,source_check_ref,provider_subject,provider_revision,verified_by,verified_at_ms,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")

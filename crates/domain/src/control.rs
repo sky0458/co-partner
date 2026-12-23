@@ -948,6 +948,7 @@ impl ControlDomain {
         pre.commit().await?;
         let mut observed = None;
         let mut proof = None;
+        let mut review_authority = None;
         let mut scan_continues = false;
         let scan_key=digest(canonical(&json!({"project":project_id,"actor":actor.principal_id,"phase":input.phase,"capabilities":input.capabilities}))?.as_bytes());
         if let Some(git) = &self.git {
@@ -1069,11 +1070,11 @@ impl ControlDomain {
                         }
                     }
                     if !busy {
-                        qualified.push((candidate, run, source, deps));
+                        qualified.push((candidate, run, source, deps, frozen));
                     }
                 }
                 page_tx.commit().await?;
-                for (candidate, run, source, deps) in qualified {
+                for (candidate, run, source, deps, frozen) in qualified {
                     let position = claim_position(&candidate);
                     let check = tokio::time::timeout_at(deadline, async {
                         let base = git
@@ -1106,13 +1107,22 @@ impl ControlDomain {
                                 ));
                             }
                         }
-                        Ok::<_, ControlError>(base)
+                        let authority = if candidate.phase == "REVIEW" {
+                            Some(
+                                self.refresh_authority(actor, &project, &candidate, &frozen)
+                                    .await?,
+                            )
+                        } else {
+                            None
+                        };
+                        Ok::<_, ControlError>((base, authority))
                     })
                     .await;
                     match check {
-                        Ok(Ok(p)) => {
+                        Ok(Ok((p, authority))) => {
                             observed = Some((candidate, run, source, deps));
                             proof = Some(p);
+                            review_authority = authority;
                             break 'scan;
                         }
                         Ok(Err(e)) if input.work_item_id.is_some() => return Err(e),
@@ -1264,6 +1274,22 @@ impl ControlDomain {
             .ok_or_else(internal)?;
         let frozen_policy = policy_dto(&frozen)?;
         let current_policy = policy_dto(&current)?.policy;
+        if item.phase == "REVIEW" {
+            let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
+            let rows = tx
+                .candidate_evidence(project_id, &item.id, item.candidate_epoch, sha)
+                .await?;
+            let Some(authority) = review_authority.as_ref() else {
+                return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
+            };
+            let heads = tx
+                .provider_heads(project_id, &item.id, item.candidate_epoch, sha)
+                .await?;
+            if evidence_gate(&rows, &frozen_policy.policy, authority, &heads).is_err() {
+                return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
+            }
+        }
+
         let Some(resources) = claim_security(
             &item,
             &profile,
@@ -1487,6 +1513,100 @@ impl ControlDomain {
         Ok(response)
     }
 
+    async fn refresh_authority(
+        &self,
+        actor: &AuthContext,
+        project: &ProjectRow,
+        item: &WorkRow,
+        policy: &Policy,
+    ) -> ControlResult<Vec<co_partner_infrastructure::EvidenceProof>> {
+        let manager = self.evidence_manager.as_ref().ok_or_else(|| {
+            error(
+                ErrorCode::EvidenceUnverified,
+                "Trusted provider latest-state manager required.",
+            )
+        })?;
+        let sha = item
+            .candidate_sha
+            .as_ref()
+            .ok_or_else(|| invalid("candidate_sha"))?;
+        let mut scopes = Vec::new();
+        for check in &policy.validation.required {
+            for source in &check.allowed_sources {
+                scopes.push(co_partner_infrastructure::EvidenceScope {
+                    repository_url: project.repository_url.clone(),
+                    project_id: project.id.clone(),
+                    work_item_id: item.id.clone(),
+                    candidate_sha: sha.clone(),
+                    candidate_epoch: item.candidate_epoch,
+                    kind: enum_text(check.kind)?,
+                    source: source.clone(),
+                    check_key: check.check_key.clone(),
+                });
+            }
+        }
+        if scopes.len() > 1000 {
+            return Err(limit("validation.required"));
+        }
+        let observations = manager.latest(&scopes).await?;
+        let mut seen = BTreeSet::new();
+        for proof in &observations {
+            let scope = co_partner_infrastructure::EvidenceScope::from(&proof.expectation);
+            if !scopes.contains(&scope)
+                || !seen.insert(scope)
+                || proof.provider_revision <= 0
+                || proof.provider_subject.is_empty()
+                || proof.provider_subject.len() > 4096
+            {
+                return Err(error(
+                    ErrorCode::EvidenceUnverified,
+                    "Latest provider response does not match requested checks.",
+                ));
+            }
+        }
+        // Persist observed latest facts independently before the requested transition.
+        // A rejected gate still retains a newly observed FAIL or conflict across restart.
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &project.id, &[]).await?;
+        let current = tx
+            .work_row(&project.id, &item.id)
+            .await?
+            .ok_or_else(not_found)?;
+        if current.candidate_epoch != item.candidate_epoch
+            || current.candidate_sha != item.candidate_sha
+        {
+            return Err(error(
+                ErrorCode::CandidateMismatch,
+                "Candidate changed during provider refresh.",
+            ));
+        }
+        let now = Utc::now().timestamp_millis();
+        for proof in &observations {
+            let e = &proof.expectation;
+            let head = ProviderHeadRow {
+                project_id: project.id.clone(),
+                work_item_id: item.id.clone(),
+                candidate_epoch: item.candidate_epoch,
+                candidate_sha: e.candidate_sha.clone(),
+                kind: e.kind.clone(),
+                source: e.source.clone(),
+                check_key: e.check_key.clone(),
+                provider_subject: format!(
+                    "trusted-provider-sha256:{}",
+                    digest(proof.provider_subject.as_bytes())
+                ),
+                provider_revision: proof.provider_revision,
+                conclusion: e.conclusion.clone(),
+                sha256: e.sha256.clone(),
+                verified_at_ms: now,
+            };
+            if tx.observe_provider_head(&head).await? {
+                tx.insert_event(&EventRow{project_id:Some(project.id.clone()),aggregate_type:"WORK_ITEM".into(),aggregate_id:item.id.clone(),event_type:"PROVIDER_HEAD_OBSERVED".into(),actor_id:actor.principal_id.clone(),request_id:actor.request_id.clone(),payload:json!({"provider_subject":head.provider_subject,"revision":head.provider_revision.to_string(),"conclusion":head.conclusion}),occurred_at_ms:now}).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(observations)
+    }
     async fn reverify_claim_replay(
         &self,
         actor: &AuthContext,
@@ -1533,8 +1653,65 @@ impl ControlDomain {
                 }
             }
 
+            let authority = if assignment.execution.phase == WorkPhase::Review {
+                let mut read = self.store.begin_read().await?;
+                let p = read.project(project).await?.ok_or_else(not_found)?;
+                let item = read
+                    .work_row(project, &assignment.work_item.id)
+                    .await?
+                    .ok_or_else(not_found)?;
+                let run = read
+                    .run_by_id(project, &item.run_id)
+                    .await?
+                    .ok_or_else(internal)?;
+                let frozen = policy_dto(
+                    &read
+                        .policy(project, run.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                read.commit().await?;
+                Some(self.refresh_authority(actor, &p, &item, &frozen).await?)
+            } else {
+                None
+            };
             let mut tx = self.store.begin_read().await?;
             verify_claim_replay(&mut *tx, actor, project, &response).await?;
+            if let Some(authority) = authority.as_ref() {
+                let item = tx
+                    .work_row(project, &assignment.work_item.id)
+                    .await?
+                    .ok_or_else(not_found)?;
+                let run = tx
+                    .run_by_id(project, &item.run_id)
+                    .await?
+                    .ok_or_else(internal)?;
+                let frozen = policy_dto(
+                    &tx.policy(project, run.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                let rows = tx
+                    .candidate_evidence(
+                        project,
+                        &item.id,
+                        item.candidate_epoch,
+                        item.candidate_sha.as_deref().ok_or_else(internal)?,
+                    )
+                    .await?;
+                let heads = tx
+                    .provider_heads(
+                        project,
+                        &item.id,
+                        item.candidate_epoch,
+                        item.candidate_sha.as_deref().ok_or_else(internal)?,
+                    )
+                    .await?;
+                evidence_gate(&rows, &frozen, authority, &heads)?;
+            }
+
             tx.commit().await?;
         }
         Ok(response)
@@ -1765,7 +1942,28 @@ impl ControlDomain {
         } else {
             None
         };
+        let validation_policy =
+            if execution.phase == "VALIDATE" && input.outcome == ReportOutcome::Succeeded {
+                Some(
+                    policy_dto(
+                        &pre.policy(&project.id, run.policy_version)
+                            .await?
+                            .ok_or_else(internal)?,
+                    )?
+                    .policy,
+                )
+            } else {
+                None
+            };
         pre.commit().await?;
+        let authority = if let Some(policy) = validation_policy.as_ref() {
+            Some(
+                self.refresh_authority(actor, &project, &item, policy)
+                    .await?,
+            )
+        } else {
+            None
+        };
         bounded_nonempty(&input.summary, 4096, "summary")?;
         if let Some(reference) = &input.external_ref {
             bounded_nonempty(reference, 512, "external_ref")?;
@@ -2064,7 +2262,15 @@ impl ControlDomain {
                         "Referenced evidence is not verified for this candidate.",
                     ));
                 }
-                evidence_gate(&rows, &frozen)?;
+                let heads = tx
+                    .provider_heads(&project.id, &item.id, item.candidate_epoch, &source.sha)
+                    .await?;
+                evidence_gate(
+                    &rows,
+                    &frozen,
+                    authority.as_ref().ok_or_else(internal)?,
+                    &heads,
+                )?;
                 item.phase = "REVIEW".into();
                 item.state = "QUEUED".into();
                 item.block_reason = None;
@@ -3026,9 +3232,74 @@ fn evidence_dto(row: &EvidenceRow) -> ControlResult<Evidence> {
         created_at: dt(row.created_at_ms)?,
     })
 }
-fn evidence_gate(rows: &[EvidenceRow], policy: &Policy) -> ControlResult<()> {
+fn evidence_gate(
+    rows: &[EvidenceRow],
+    policy: &Policy,
+    authority: &[co_partner_infrastructure::EvidenceProof],
+    heads: &[ProviderHeadRow],
+) -> ControlResult<()> {
     for required in &policy.validation.required {
         let kind = enum_text(required.kind)?;
+        let current: Vec<_> = authority
+            .iter()
+            .filter(|p| {
+                p.expectation.kind == kind
+                    && p.expectation.check_key == required.check_key
+                    && required.allowed_sources.contains(&p.expectation.source)
+            })
+            .collect();
+        if current.is_empty() || current.iter().any(|p| p.expectation.conclusion != "PASS") {
+            return Err(error(
+                ErrorCode::EvidenceRequired,
+                "The authoritative latest check result is not PASS.",
+            ));
+        }
+        for p in current {
+            let provider = format!(
+                "trusted-provider-sha256:{}",
+                digest(p.provider_subject.as_bytes())
+            );
+            if !rows.iter().any(|r| {
+                r.verification == "VERIFIED"
+                    && r.conclusion == "PASS"
+                    && r.provider_subject.as_ref() == Some(&provider)
+                    && r.provider_revision == Some(p.provider_revision)
+                    && r.kind == kind
+                    && r.check_key.as_ref() == Some(&required.check_key)
+                    && r.source == p.expectation.source
+                    && r.sha256 == p.expectation.sha256
+            }) {
+                return Err(error(ErrorCode::EvidenceRequired,"The authoritative latest result has not been independently verified and persisted."));
+            }
+        }
+        // Durable observations never regress if a provider record disappears or rolls back.
+        for head in heads.iter().filter(|h| {
+            h.kind == kind
+                && h.check_key == required.check_key
+                && required.allowed_sources.contains(&h.source)
+        }) {
+            let latest = authority.iter().find(|p| {
+                format!(
+                    "trusted-provider-sha256:{}",
+                    digest(p.provider_subject.as_bytes())
+                ) == head.provider_subject
+                    && p.expectation.source == head.source
+                    && p.expectation.kind == head.kind
+                    && p.expectation.check_key == head.check_key
+            });
+            if head.conclusion != "PASS"
+                || !latest.is_some_and(|p| {
+                    p.provider_revision == head.provider_revision
+                        && p.expectation.conclusion == head.conclusion
+                        && p.expectation.sha256 == head.sha256
+                })
+            {
+                return Err(error(
+                    ErrorCode::EvidenceRequired,
+                    "Authoritative provider watermark is failed, missing, conflicting or newer.",
+                ));
+            }
+        }
         let mut latest: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
         for row in rows.iter().filter(|r| {
             r.verification == "VERIFIED"

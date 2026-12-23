@@ -22,7 +22,7 @@ async fn migrates_file_and_reopens() {
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     let health = store.health().await.unwrap();
-    assert_eq!(health.table_count, 25);
+    assert_eq!(health.table_count, 26);
     assert_eq!(health.journal_mode, "wal");
     assert_eq!(health.synchronous, 2);
     assert!(health.foreign_keys);
@@ -252,6 +252,6 @@ async fn upgrades_initial_migration_without_rewriting_history() {
     assert_eq!(count, 0);
     old.close().await;
     let upgraded = SqliteRepository::open(&path).await.unwrap();
-    assert_eq!(upgraded.health().await.unwrap().table_count, 25);
+    assert_eq!(upgraded.health().await.unwrap().table_count, 26);
     upgraded.close().await;
 }

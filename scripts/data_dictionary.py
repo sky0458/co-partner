@@ -28,6 +28,7 @@ TABLE = {
     "candidates": "候选提交：每次开发成功形成不可变 epoch 和精确提交，累计贡献者由历史候选及依赖候选递归追溯。",
     "resource_reservations": "独占资源占用：旧执行失效后仍占用，直到证据确认安全释放；使用全局规范资源键。",
     "evidence": "工程证据：绑定候选 epoch/SHA、来源及独立核验，不以客户端时间判断可信证据新旧。",
+    "evidence_provider_heads": "证据提供方水位：按候选及检查来源持久化独立可信最新版本，旧结果不得覆盖新失败。",
     "reviews": "独立审查记录：绑定候选 SHA、审查人、结论和验收逐项证据。",
     "findings": "审查缺陷：稳定指纹、级别及独立复审关闭凭证。",
     "review_finding_links": "审查与缺陷关系：本次报告或关闭哪条缺陷，保留重复报告历史。",
@@ -180,6 +181,7 @@ TIME = {
     "purge_after_ms":"幂等回执允许清理", "occurred_at_ms":"审计事实发生",
 }
 ENUM = {
+    "CONFLICT":"同一权威版本出现矛盾结论，禁止通过门禁",
     "HUMAN":"人工认证主体", "EXECUTOR":"执行器主体", "SCHEDULER":"调度主体", "SYSTEM":"系统服务主体",
     "OWNER":"项目所有者", "EDITOR":"需求维护者", "DISPATCHER":"调度协调者",
     "DEVELOPER":"开发执行者", "VALIDATOR":"验证执行者", "REVIEWER":"独立代码审查者",

@@ -1026,6 +1026,21 @@ pub mod records {
         pub created_at_ms: i64,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProviderHeadRow {
+        pub project_id: String,
+        pub work_item_id: String,
+        pub candidate_epoch: i64,
+        pub candidate_sha: String,
+        pub kind: String,
+        pub source: String,
+        pub check_key: String,
+        pub provider_subject: String,
+        pub provider_revision: i64,
+        pub conclusion: String,
+        pub sha256: Option<String>,
+        pub verified_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct EvidenceRow {
         pub id: String,
         pub project_id: String,

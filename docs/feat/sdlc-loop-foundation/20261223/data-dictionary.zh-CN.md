@@ -862,6 +862,61 @@ CREATE TABLE evidence (
 - `sqlite_autoindex_evidence_2`：SQLite 根据主键/UNIQUE 约束自动创建。
 - `sqlite_autoindex_evidence_3`：SQLite 根据主键/UNIQUE 约束自动创建。
 
+## `evidence_provider_heads`
+
+证据提供方水位：按候选及检查来源持久化独立可信最新版本，旧结果不得覆盖新失败。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | 2 | 关联工作项 UUID。 |
+| `candidate_epoch` | INTEGER | 否 | — | 3 | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 否 | — | 4 | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `kind` | TEXT | 否 | — | 5 | 实体分类；取值见枚举说明及对应 CHECK。 取值：`COMMIT`=候选提交证据；`TEST`=测试证据；`CI`=流水线证据；`BUILD`=构建证据；`ARTIFACT`=构建产物证据。 |
+| `source` | TEXT | 否 | — | 6 | 证据真实来源类别/标识，只有受信任核验允许通过门禁。 |
+| `check_key` | TEXT | 否 | — | 7 | 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。 |
+| `provider_subject` | TEXT | 否 | — | 8 | 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。 |
+| `provider_revision` | INTEGER | 否 | — | — | 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。 |
+| `conclusion` | TEXT | 否 | — | — | 工程证据结论，不表示自身已经独立核验。 取值：`PASS`=通过；`FAIL`=不通过；`UNKNOWN`=结果未知，不能视为成功；`INFO`=仅信息性；`CONFLICT`=同一权威版本出现矛盾结论，禁止通过门禁。 |
+| `sha256` | TEXT | 是 | — | — | 证据对象内容 SHA-256（64 位十六进制字符）。 |
+| `verified_at_ms` | INTEGER | 否 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE evidence_provider_heads (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch > 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT NOT NULL CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：kind — 实体分类；取值见枚举说明及对应 CHECK。
+    kind TEXT NOT NULL CHECK (kind IN ('COMMIT','TEST','CI','BUILD','ARTIFACT')),
+    -- 字典：source — 证据真实来源类别/标识，只有受信任核验允许通过门禁。
+    source TEXT NOT NULL,
+    -- 字典：check_key — 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。
+    check_key TEXT NOT NULL,
+    -- 字典：provider_subject — 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。
+    provider_subject TEXT NOT NULL,
+    -- 字典：provider_revision — 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。
+    provider_revision INTEGER NOT NULL CHECK (provider_revision > 0),
+    -- 字典：conclusion — 工程证据结论，不表示自身已经独立核验。
+    conclusion TEXT NOT NULL CHECK (conclusion IN ('PASS','FAIL','UNKNOWN','INFO','CONFLICT')),
+    -- 字典：sha256 — 证据对象内容 SHA-256（64 位十六进制字符）。
+    sha256 TEXT CHECK (length(sha256)=64),
+    -- 字典：verified_at_ms — 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    verified_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(project_id,work_item_id,candidate_epoch,candidate_sha,kind,source,check_key,provider_subject),
+    FOREIGN KEY(project_id,work_item_id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_evidence_provider_heads_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
 ## `reviews`
 
 独立审查记录：绑定候选 SHA、审查人、结论和验收逐项证据。

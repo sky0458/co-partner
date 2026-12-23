@@ -28,6 +28,19 @@ async fn trusted_record_is_bound_to_exact_candidate_and_provider_version() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     let proof = manager.verify("fixture", &expected).await.unwrap();
     assert_eq!(proof.provider_revision, 9);
+    let mut newer = record.clone();
+    newer["provider_revision"] = json!(10);
+    newer["conclusion"] = json!("FAIL");
+    let newest = dir.path().join("unreported-newer.json");
+    fs::write(&newest, serde_json::to_vec(&newer).unwrap()).unwrap();
+    fs::set_permissions(&newest, fs::Permissions::from_mode(0o600)).unwrap();
+    let latest = manager
+        .latest(&[co_partner_infrastructure::EvidenceScope::from(&expected)])
+        .await
+        .unwrap();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].provider_revision, 10);
+    assert_eq!(latest[0].expectation.conclusion, "FAIL");
     let mut wrong = expected.clone();
     wrong.candidate_sha = "b".repeat(40);
     assert!(manager.verify("fixture", &wrong).await.is_err());

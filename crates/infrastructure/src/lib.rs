@@ -30,5 +30,5 @@ pub use git_manager::{BaseProof, CandidateProof, LocalGitManager, TrustedGit};
 
 mod evidence_manager;
 pub use evidence_manager::{
-    EvidenceExpectation, EvidenceProof, LocalEvidenceManager, TrustedEvidence,
+    EvidenceExpectation, EvidenceProof, EvidenceScope, LocalEvidenceManager, TrustedEvidence,
 };

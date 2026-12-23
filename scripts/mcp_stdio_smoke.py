@@ -317,7 +317,7 @@ def main():
                 assert added["ok"],added
         trusted_records=Path(temp)/"trusted-records"
         trusted_records.mkdir(mode=0o700)
-        with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo))) as worker:
+        with Client(binary,db,VALIDATOR,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as worker:
             validation=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(28),"work_item_id":done["result"]["work_item"]["id"],"phase":"VALIDATE"})
             assert validation["ok"] and validation["result"]["claimed"],validation
             val=validation["result"]["assignment"]

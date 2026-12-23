@@ -2107,6 +2107,85 @@ async fn report_develop_success_requires_real_scoped_candidate() {
             );
         }
     }
+    // The provider can advance without any client report. Gate must directly observe this
+    // failure, and a rolled-back/missing authority record must not restore an older PASS.
+    let authority_record = |revision: i64, conclusion: &str| serde_json::json!({"repository_url":project.repository_url,"project_id":project.id,"work_item_id":val.work_item.id,"candidate_sha":good,"candidate_epoch":1,"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":conclusion,"sha256":null,"provider_revision":revision});
+    use std::os::unix::fs::PermissionsExt;
+    let hidden = evidence_dir.path().join("unreported-fail.json");
+    std::fs::write(
+        &hidden,
+        serde_json::to_vec(&authority_record(4, "FAIL")).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        domain
+            .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceRequired
+    );
+    let head: (i64, String) = sqlx::query_as(
+        "SELECT provider_revision,conclusion FROM evidence_provider_heads WHERE work_item_id=?",
+    )
+    .bind(&val.work_item.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(head, (4, "FAIL".into()));
+    std::fs::remove_file(&hidden).unwrap();
+    assert_eq!(
+        domain
+            .execution_report(&auth(VALIDATOR, false), verify_report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceRequired
+    );
+    let fresh = evidence_dir.path().join("fresh-pass.json");
+    std::fs::write(
+        &fresh,
+        serde_json::to_vec(&authority_record(5, "PASS")).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fresh_evidence = domain
+        .evidence_add(
+            &auth(VALIDATOR, false),
+            EvidenceAdd {
+                project_id: project.id.clone(),
+                idempotency_key: key(741),
+                execution_id: val.execution.id.clone(),
+                fence: val.execution.fence.clone(),
+                kind: EvidenceKind::Test,
+                source: "trusted-validator".into(),
+                check_key: Some("test".into()),
+                external_ref: None,
+                uri: None,
+                sha256: None,
+                conclusion: EvidenceConclusion::Pass,
+                metadata: None,
+                candidate_sha: Some(good.clone()),
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    domain
+        .evidence_verify(
+            &auth(STRANGER, false),
+            EvidenceVerify {
+                project_id: project.id.clone(),
+                idempotency_key: key(742),
+                evidence_id: fresh_evidence.id,
+                verification: EvidenceVerification::Verified,
+                source_check_ref: "fresh-pass".into(),
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
     let reviewed = domain
         .execution_report(&auth(VALIDATOR, false), verify_report)
         .await
@@ -2129,6 +2208,40 @@ async fn report_develop_success_requires_real_scoped_candidate() {
         .unwrap()
         .result;
     assert!(matches!(contributor, ClaimResult::NotClaimed { .. }));
+    let late = evidence_dir.path().join("late-fail.json");
+    std::fs::write(
+        &late,
+        serde_json::to_vec(&authority_record(6, "FAIL")).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&late, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let review = WorkItemClaim {
+        project_id: project.id.clone(),
+        idempotency_key: key(743),
+        work_item_id: Some(reviewed.work_item.id.clone()),
+        phase: Some(WorkPhase::Review),
+        capabilities: None,
+        lease_seconds: None,
+    };
+    let denied = domain
+        .work_item_claim(&auth(VALIDATOR, false), review.clone())
+        .await
+        .unwrap()
+        .result;
+    assert!(matches!(denied, ClaimResult::NotClaimed { .. }));
+    std::fs::remove_file(&late).unwrap();
+    let still_denied = domain
+        .work_item_claim(
+            &auth(VALIDATOR, false),
+            WorkItemClaim {
+                idempotency_key: key(744),
+                ..review
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    assert!(matches!(still_denied, ClaimResult::NotClaimed { .. }));
     let req = domain
         .requirement_create(&auth(OWNER, false), requirement_command(&project.id, 707))
         .await
