@@ -504,12 +504,20 @@ def main():
             final_authorized=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(90)})
             assert final_authorized["ok"],final_authorized
             confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(91)}
+            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":VERIFIER,"idempotency_key":key(92),"expected_revision":"13","roles":[],"enabled":False,"reason":"security incident"})["ok"]
+            assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"]
+            assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(93)})["ok"]
+            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":VERIFIER,"idempotency_key":key(94),"expected_revision":"14","roles":["VERIFIER"],"enabled":True,"reason":"maintenance"})["ok"]
+            assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"]
+            final_authorized=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(95)})
+            assert final_authorized["ok"],final_authorized
+            confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(96)}
             accepted=owner.tool("co_partner_delivery_confirm",confirm)
             assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
             assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
             assert git("rev-parse","refs/heads/main")==target_before
         with Client(binary,db,OWNER) as owner:
-            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"13","roles":[],"enabled":False,"reason":"security incident"})
+            revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"15","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]

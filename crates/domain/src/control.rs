@@ -2599,6 +2599,22 @@ impl ControlDomain {
             .evidence_row(&input.project_id, &input.evidence_id)
             .await?
             .ok_or_else(not_found)?;
+        if row.candidate_epoch > 0 {
+            let item = pre
+                .work_row(&input.project_id, &row.work_item_id)
+                .await?
+                .ok_or_else(not_found)?;
+            if pre
+                .contributor_ids(&input.project_id, &item.run_id, &item.id)
+                .await?
+                .contains(&actor.principal_id)
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Candidate contributors cannot independently verify their own work.",
+                ));
+            }
+        }
         if row.created_by == actor.principal_id {
             return Err(error(
                 ErrorCode::Forbidden,
@@ -2787,6 +2803,17 @@ impl ControlDomain {
                     "Independent verification required.",
                 ));
             }
+        }
+        if !manual
+            && tx
+                .contributor_ids(&project.id, &run.id, &item.id)
+                .await?
+                .contains(&actor.principal_id)
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Candidate contributors cannot independently attest their own work.",
+            ));
         }
         let frozen = policy_dto(
             &tx.policy(&project.id, run.policy_version)
@@ -4619,9 +4646,24 @@ async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> Co
     if deps != p.deps {
         return Err(delivery_gate_error("Dependency SHA changed."));
     }
-    let evidence = tx
+    let mut evidence = tx
         .candidate_evidence(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
         .await?;
+    let mut valid = Vec::new();
+    for e in evidence.drain(..) {
+        if let Some(verifier) = e.verified_by.as_ref() {
+            if tx.principal(verifier).await?.is_some_and(|p| p.enabled)
+                && tx
+                    .roles(&project.id, verifier)
+                    .await?
+                    .iter()
+                    .any(|r| r == "VERIFIER")
+            {
+                valid.push(e);
+            }
+        }
+    }
+    let evidence = valid;
     let heads = tx
         .provider_heads(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
         .await?;

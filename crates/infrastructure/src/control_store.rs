@@ -919,7 +919,7 @@ impl ControlTransaction for SqliteControlTransaction {
         principal: Option<&str>,
         now: i64,
     ) -> ControlResult<Vec<(String, String)>> {
-        sqlx::query_as("UPDATE deliveries SET state='CANCELLED',revision=revision+1,updated_at_ms=?,ended_at_ms=? WHERE mode='MANUAL_ACCEPT' AND state='AUTHORIZED' AND (? IS NULL OR project_id=?) AND (? IS NULL OR authorized_by=? OR EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=deliveries.project_id AND r.work_item_id=deliveries.work_item_id AND r.candidate_epoch=deliveries.candidate_epoch AND r.reviewer_id=?)) RETURNING project_id,id").bind(now).bind(now).bind(project).bind(project).bind(principal).bind(principal).bind(principal).fetch_all(&mut *self.tx).await.map_err(storage)
+        sqlx::query_as("UPDATE deliveries SET state='CANCELLED',revision=revision+1,updated_at_ms=?,ended_at_ms=? WHERE mode='MANUAL_ACCEPT' AND state='AUTHORIZED' AND (? IS NULL OR project_id=?) AND (? IS NULL OR authorized_by=? OR EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=deliveries.project_id AND r.work_item_id=deliveries.work_item_id AND r.candidate_epoch=deliveries.candidate_epoch AND r.reviewer_id=?) OR EXISTS(SELECT 1 FROM evidence e WHERE e.project_id=deliveries.project_id AND e.work_item_id=deliveries.work_item_id AND e.candidate_epoch=deliveries.candidate_epoch AND e.candidate_sha=deliveries.candidate_sha AND e.verified_by=?)) RETURNING project_id,id").bind(now).bind(now).bind(project).bind(project).bind(principal).bind(principal).bind(principal).bind(principal).fetch_all(&mut *self.tx).await.map_err(storage)
     }
     async fn reopen_approved_review(
         &mut self,
