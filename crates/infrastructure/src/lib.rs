@@ -32,3 +32,6 @@ mod evidence_manager;
 pub use evidence_manager::{
     EvidenceExpectation, EvidenceProof, EvidenceScope, LocalEvidenceManager, TrustedEvidence,
 };
+
+mod github_manager;
+pub use github_manager::{GitHubEvidenceManager, GitHubWorkflowBinding};

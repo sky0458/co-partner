@@ -237,8 +237,9 @@ impl ServerHandler for McpHandler {
             _context
                 .extensions
                 .get::<axum::http::request::Parts>()
-                .and_then(|parts| parts.extensions.get::<AuthContext>())
-                .cloned()
+                .and_then(|parts| parts.extensions.get::<HttpAuthorization>())
+                .filter(|authorization| authorization.expires_at > Utc::now().timestamp())
+                .map(|authorization| authorization.actor.clone())
                 .ok_or_else(|| {
                     ErrorData::invalid_request("Authenticated HTTP request context required.", None)
                 })?
@@ -708,6 +709,11 @@ enum AuthFailure {
     Scope,
 }
 #[derive(Clone)]
+struct HttpAuthorization {
+    actor: AuthContext,
+    expires_at: i64,
+}
+#[derive(Clone)]
 struct HttpState {
     config: Arc<HttpConfig>,
     service: ControlService,
@@ -808,8 +814,23 @@ async fn authenticate_http(
     // Request metadata carries only the server-created authorization context,
     // never the raw bearer credential.
     request.headers_mut().remove(AUTHORIZATION);
-    request.extensions_mut().insert(actor);
-    match tokio::time::timeout(Duration::from_secs(60), next.run(request)).await {
+    let remaining_ms = claims
+        .exp
+        .saturating_mul(1000)
+        .saturating_sub(Utc::now().timestamp_millis());
+    if remaining_ms <= 0 {
+        return failure();
+    }
+    request.extensions_mut().insert(HttpAuthorization {
+        actor,
+        expires_at: claims.exp,
+    });
+    match tokio::time::timeout(
+        Duration::from_millis(remaining_ms.min(60_000) as u64),
+        next.run(request),
+    )
+    .await
+    {
         Ok(response) => response,
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }

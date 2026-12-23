@@ -126,9 +126,25 @@ def main():
             finally:
                 for sock in slow:sock.close()
             assert tool("co_partner_project_get",{"project_id":project},owner)["ok"]
+            # A JWT valid at header arrival but expired before complete body must not
+            # start any mutation; verify content remains absent via a different current token.
+            short=token("owner",exp=int(time.time())+2)
+            slow_payload=json.dumps({"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"co_partner_requirement_create","arguments":{"project_id":project,"idempotency_key":key(55),"external_ref":"must-not-create","title":"expiry test","body_markdown":"fixture","acceptance_criteria":[]}}}).encode()
+            sock=socket.create_connection(("127.0.0.1",port),timeout=5)
+            try:
+                headers=f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {short}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {len(slow_payload)}\r\n\r\n"
+                sock.sendall(headers.encode()+slow_payload[:5])
+                time.sleep(2.2)
+                try: sock.sendall(slow_payload[5:])
+                except (BrokenPipeError,ConnectionResetError): pass
+                result=sock.recv(4096)
+                assert b"408" in result or b"401" in result or not result,result[:100]
+            finally:sock.close()
+            absent=tool("co_partner_requirement_list",{"project_id":project,"external_ref":"must-not-create"},owner)
+            assert absent["ok"] and absent["result"]["items"]==[],absent
             oversized={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":"x"*1_100_000}}}
             assert request_http("POST","/mcp",oversized,owner)[0] in (400,413)
-            print("Actual loopback Streamable HTTP: RSA access-token signature/type/issuer/audience/expiry/nbf/scope/subject validation; resource discovery; native initialize+41 tools/list; persistent admin and member boundaries; 32 parallel HTTP requests; Origin/Host/body-size rejection.")
+            print("Actual loopback Streamable HTTP: RSA access-token signature/type/issuer/audience/expiry/nbf/scope/subject validation; resource discovery; native initialize+41 tools/list; persistent admin and member boundaries; 32 HTTP requests via 16 parallel workers; Origin/Host/body-size rejection.")
         finally:
             server.terminate()
             server.wait(timeout=10)

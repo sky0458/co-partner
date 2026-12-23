@@ -31,6 +31,15 @@ async fn start() -> Result<(), String> {
                 .map_err(|_| "Trusted evidence setup rejected.")?,
         ));
     }
+    if let Some(path) = invocation.github_bindings.as_ref() {
+        let bindings = co_partner_infrastructure::GitHubEvidenceManager::load_bindings(path)
+            .map_err(|_| "Trusted GitHub bindings rejected.")?;
+        let token = std::env::var("CO_PARTNER_GITHUB_READ_TOKEN").ok();
+        domain = domain.with_trusted_evidence(Arc::new(
+            co_partner_infrastructure::GitHubEvidenceManager::new(bindings, token.as_deref())
+                .map_err(|_| "Trusted GitHub provider setup rejected.")?,
+        ));
+    }
     let service = ControlService::new(domain);
     let result = run_local(invocation, service).await;
     repository.close().await;
