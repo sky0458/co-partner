@@ -1527,11 +1527,31 @@ impl ControlDomain {
                         .max_failed_attempts_per_item
                         .min(current_policy.max_failed_attempts_per_item),
                 )
-            || item.phase == "DEVELOP"
-                && previous > 0
-                && !(item.candidate_epoch > 0
-                    && item.block_reason.as_deref() == Some("FIX_REQUIRED")
-                    || item.block_reason.as_deref() == Some("RETRY_AUTHORIZED"))
+        {
+            let mut blocked = item.clone();
+            blocked.state = "BLOCKED".into();
+            blocked.block_reason = Some("ATTEMPT_LIMIT_REACHED".into());
+            blocked.revision += 1;
+            if !tx
+                .set_work_control(&blocked, item.revision, context.now, None)
+                .await?
+            {
+                return Err(conflict(item.revision));
+            }
+            tx.insert_event(&context.event(
+                project_id,
+                "WORK_ITEM",
+                &item.id,
+                "ATTEMPT_LIMIT_REACHED",
+                json!({"phase":item.phase}),
+            ))
+            .await?;
+            return finish_no_work(tx, &context, project_id, "ATTEMPT_LIMIT_REACHED").await;
+        }
+        if item.phase == "DEVELOP"
+            && previous > 0
+            && !(item.candidate_epoch > 0 && item.block_reason.as_deref() == Some("FIX_REQUIRED")
+                || item.block_reason.as_deref() == Some("RETRY_AUTHORIZED"))
         {
             // Subsequent attempts require the execution/reconciliation workflow.
             return finish_no_work(tx, &context, project_id, "RETRY_REQUIRES_RECONCILIATION").await;
@@ -5614,6 +5634,11 @@ impl ControlDomain {
                             w.block_reason = Some("FIX_REQUIRED".into());
                         }
                     }
+                    if attempt_budget_exhausted(&mut *tx, &w, &frozen, &current).await? {
+                        w.state = "BLOCKED".into();
+                        w.available_at_ms = context.now;
+                        w.block_reason = Some("ATTEMPT_LIMIT_REACHED".into());
+                    }
                 }
                 if !tx.set_work_control(&w, expect, context.now, None).await? {
                     return Err(conflict(expect));
@@ -7253,6 +7278,36 @@ async fn invalidate_manual_authorizations(
         .await?;
     }
     Ok(())
+}
+async fn attempt_budget_exhausted(
+    tx: &mut dyn ControlTransaction,
+    item: &WorkRow,
+    frozen: &Policy,
+    current: &Policy,
+) -> ControlResult<bool> {
+    let facts = tx.attempt_facts(&item.project_id, &item.id).await?;
+    let mut phase = 0i64;
+    let mut failures = 0i64;
+    for (p, state, n) in facts {
+        if p == item.phase {
+            phase = phase.checked_add(n).ok_or_else(internal)?;
+        }
+        if matches!(state.as_str(), "FAILED" | "ABORTED" | "EXPIRED" | "REVOKED") {
+            failures = failures.checked_add(n).ok_or_else(internal)?;
+        }
+    }
+    Ok(phase
+        >= i64::from(
+            frozen
+                .max_attempts_per_phase
+                .min(current.max_attempts_per_phase),
+        )
+        || failures
+            >= i64::from(
+                frozen
+                    .max_failed_attempts_per_item
+                    .min(current.max_failed_attempts_per_item),
+            ))
 }
 async fn approved_artifacts(
     tx: &mut dyn ControlTransaction,

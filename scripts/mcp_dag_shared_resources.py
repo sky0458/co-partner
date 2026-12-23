@@ -141,5 +141,36 @@ def main():
         with sqlite3.connect(db) as c:
             assert c.execute("SELECT COUNT(*) FROM work_items WHERE project_id=? AND run_id=? AND state='DONE'",(project,one["run"]["id"])).fetchone()[0]==3
             assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==0
+        # An active GLOBAL reservation survives changed authorization and cannot
+        # be resurrected by regrant. Only independently attested stop releases it.
+        old2=client(VALIDATOR)
+        held_req={"project_id":projects[1],"idempotency_key":k(),"work_item_id":competing,"phase":"VALIDATE"}
+        held=old2.tool("co_partner_work_item_claim",held_req)
+        assert held["ok"] and held["result"]["claimed"],held
+        x=held["result"]["assignment"]["execution"]
+        configure(3,[project])
+        with client(VALIDATOR) as denied:
+            beat={"project_id":projects[1],"idempotency_key":k(),"execution_id":x["id"],"fence":x["fence"],"heartbeat_seq":"1"}
+            result=denied.tool("co_partner_execution_heartbeat",beat)
+            assert not result["ok"] and result["error"]["code"]=="EXECUTION_REVOKED",result
+        stale=old2.tool("co_partner_execution_heartbeat",beat)
+        assert not stale["ok"] and stale["error"]["code"]=="SERVICE_UNAVAILABLE",stale
+        old2.close()
+        with sqlite3.connect(db) as c:
+            assert c.execute("SELECT state,reconciliation_state FROM executions WHERE id=?",(x["id"],)).fetchone()==("REVOKED","PENDING")
+            assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(x["id"],)).fetchone()[0]==1
+        configure(4,projects)
+        with client(VALIDATOR) as regrant:
+            replay=regrant.tool("co_partner_work_item_claim",held_req)
+            assert not replay["ok"] and replay["error"]["code"]=="EXECUTION_REVOKED",replay
+        claim(VALIDATOR,projects[1],competing,"VALIDATE",False)
+        with sqlite3.connect(db) as c:
+            assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(x["id"],)).fetchone()[0]==1
+        with client(OWNER) as c:
+            stop=tool(c,"evidence_attest",{"project_id":projects[1],"idempotency_key":k(),"run_id":other["run"]["id"],"work_item_id":competing,"execution_id":x["id"],"candidate_epoch":x["candidate_epoch"],"candidate_sha":x["candidate_sha"],"kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
+            result=tool(c,"execution_reconcile",{"project_id":projects[1],"idempotency_key":k(),"execution_id":x["id"],"outcome":"STOPPED","evidence_ids":[stop["id"]],"reason":"maintenance"})
+            assert result["reconciliation_state"]=="RESOLVED",result
+        with sqlite3.connect(db) as c:assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(x["id"],)).fetchone()[0]==0
+        print("Generation allow→deny: live current heartbeat revoked with PENDING held lock; stale process denied; regrant no old lease resurrection or premature release; trusted STOPPED reconciliation released exact reservation.")
         print("Actual 3-node DAG: independent branch A/B each develop-validate-review DONE, exact dependency SHA merge and allowed anchor delta, stale review fence denied, final real local target DONE; two-project global lock excludes simultaneous owners/transfers; live old-generation replay+heartbeat rejected and current generation retained valid lease.")
 if __name__=="__main__":main()

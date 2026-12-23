@@ -917,6 +917,38 @@ def main():
             assert corrected["ok"],corrected
             restarted=owner.tool("co_partner_work_item_resume",resume)
             assert restarted["ok"] and restarted["result"]["state"]=="RETRY_WAIT",restarted
+        # Frozen attempt budget exhaustion is explicit and recoverable only by a new Run.
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            limits=policy();limits["review"]["min_distinct_approvals"]=1;limits["max_attempts_per_phase"]=1;limits["max_failed_attempts_per_item"]=1
+            limit_project=admin.tool("co_partner_project_register",{**registration,"idempotency_key":key(960),"slug":"retry-exhaustion","policy":limits})["result"]["project"]["id"]
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
+            assert owner.tool("co_partner_project_member_set",{"project_id":limit_project,"principal_id":FIXER,"idempotency_key":key(961),"expected_revision":"1","roles":["DEVELOPER"],"enabled":True,"reason":"maintenance"})["ok"]
+            draft=owner.tool("co_partner_requirement_create",{**content,"project_id":limit_project,"idempotency_key":key(962),"external_ref":"limit-fixture"})["result"]["requirement"]
+            request={"project_id":limit_project,"idempotency_key":key(963),"requirement_id":draft["id"],"expected_revision":draft["revision"],"version":"1","base_sha":base}
+            act=owner.tool("co_partner_requirement_activate",request);assert act["ok"],act
+            wi=act["result"]["work_items"][0]["id"]
+            with Client(binary,db,FIXER,git_config=(registration["repository_url"],str(repo))) as worker:
+                a=worker.tool("co_partner_work_item_claim",{"project_id":limit_project,"idempotency_key":key(964),"work_item_id":wi,"phase":"DEVELOP"})["result"]["assignment"]
+                x=a["execution"]
+                fail=worker.tool("co_partner_execution_report",{"project_id":limit_project,"idempotency_key":key(965),"execution_id":x["id"],"fence":x["fence"],"outcome":"FAILED","summary":"fixture exhaustion","failure_code":"TRANSIENT"})
+                assert fail["ok"],fail
+            stop=owner.tool("co_partner_evidence_attest",{**preattest,"project_id":limit_project,"idempotency_key":key(966),"run_id":a["run"]["id"],"work_item_id":wi,"execution_id":x["id"]})
+            assert stop["ok"],stop
+            rec=owner.tool("co_partner_execution_reconcile",{"project_id":limit_project,"idempotency_key":key(967),"execution_id":x["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"})
+            assert rec["ok"] and rec["result"]["work_item"]["state"]=="BLOCKED" and rec["result"]["work_item"]["blocked_reason"]=="ATTEMPT_LIMIT_REACHED",rec
+            assert not owner.tool("co_partner_work_item_resume",{"project_id":limit_project,"idempotency_key":key(968),"work_item_id":wi,"expected_revision":rec["result"]["work_item"]["revision"],"reason":"maintenance"})["ok"]
+            with Client(binary,db,FIXER,git_config=(registration["repository_url"],str(repo))) as worker:
+                nonclaim=worker.tool("co_partner_work_item_claim",{"project_id":limit_project,"idempotency_key":key(969),"work_item_id":wi,"phase":"DEVELOP"})
+                assert nonclaim["ok"] and not nonclaim["result"]["claimed"],nonclaim
+            cancelled=owner.tool("co_partner_requirement_cancel",{"project_id":limit_project,"idempotency_key":key(970),"run_id":a["run"]["id"],"expected_revision":rec["result"]["run"]["revision"],"reason":"maintenance"})
+            assert cancelled["ok"] and cancelled["result"]["run"]["state"]=="CANCELLED",cancelled
+            latest=owner.tool("co_partner_requirement_get",{"project_id":limit_project,"requirement_id":draft["id"]})["result"]["requirement"]
+            rerun=owner.tool("co_partner_requirement_activate",{**request,"idempotency_key":key(971),"expected_revision":latest["revision"],"rerun_from":a["run"]["id"]})
+            assert rerun["ok"] and rerun["result"]["run"]["id"]!=a["run"]["id"],rerun
+            with Client(binary,db,FIXER,git_config=(registration["repository_url"],str(repo))) as worker:
+                resumed=worker.tool("co_partner_work_item_claim",{"project_id":limit_project,"idempotency_key":key(972),"work_item_id":rerun["result"]["work_items"][0]["id"],"phase":"DEVELOP"})
+                assert resumed["ok"] and resumed["result"]["claimed"],resumed
+        print("Actual transient failure + STOPPED reconciliation exhausted frozen attempt budget: BLOCKED, resume/claim rejected, explicit cancelled Run and new rerun eligible.")
         print("MCP stdio 2025-11-25 initialize/tools/list/call: 41 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":

@@ -9,8 +9,8 @@
 | T05 | 本地通过 | 真实进程强杀及全进程退出，60秒真实到期后restart自动reaper、一次性审计、持久PENDING |
 | T06 | 本地通过 | 真实断开重连、原始完整回执、同key异参拒绝 |
 | T07 | 部分 | 真实过期后旧fence heartbeat/report/evidence均拒；真实当前review错误fence拒绝且后续正确fence通过 |
-| T08 | 部分 | 受信canonical global key+项目allowlist、实际跨项目竞争一胜/转移、项目私有锁/持久对账；外部物理设备执行端仍需尊重 fence |
-| T09 | 部分 | 实际延迟重试新fence、代码修复循环、冲突窗口阻塞及策略修正恢复；次数耗尽及各阶段异常待扩展 |
+| T08 | 部分 | 受信canonical global key+项目allowlist+SQLite持久配置代际；实际跨项目竞争一胜/转移、撤权后PENDING持锁、重授不复活、真实STOPPED才释放、项目私有锁/持久对账；外部物理设备执行端仍需尊重 fence |
+| T09 | 部分 | 实际延迟重试新fence、代码修复循环、冲突窗口阻塞及策略修正恢复；实际次数耗尽BLOCKED、取消并新Run恢复；各阶段所有异常组合仍待扩展 |
 | T10 | 本地通过 | 累计贡献者排除、多人独立审查、权威新证据失效和重审 |
 | T11 | 部分 | Git真实新候选epoch2、依赖回退/越权路径负例；同SHA新epoch的GitHub provider fixture拒历史run；实际A/B两依赖独立验证审查DONE、真实Git祖先合并与anchor完整交付DONE |
 | T12 | 本地通过 | NEEDS_INPUT原子决策/合法回应后恢复原阶段、暂停与取消对账 |

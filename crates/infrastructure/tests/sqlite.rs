@@ -287,6 +287,14 @@ async fn resource_registry_generation_is_durable_and_fences_stale_instances() {
         .unwrap();
     assert!(old.begin_read().await.is_err());
     assert!(old.begin_write().await.is_err());
+    assert!(old
+        .provision_human("stale-human", "fixture", "stale-human", "stale")
+        .await
+        .is_err());
+    assert!(old
+        .provision_executor("stale-worker", "fixture", "stale-worker", "stale")
+        .await
+        .is_err());
     assert!(old.configure_resource_registry(Some(first)).await.is_err());
     let tx = new.begin_write().await.unwrap();
     tx.commit().await.unwrap();

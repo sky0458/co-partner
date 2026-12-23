@@ -731,9 +731,16 @@ impl SqliteRepository {
                 retryable: false,
                 details: Default::default(),
             })?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.verify_registry(&mut tx).await?;
         sqlx::query("INSERT INTO principals(id,issuer,subject,kind,display_name,enabled,created_at_ms) VALUES (?,?,?,?,?,1,?)")
             .bind(id).bind(issuer).bind(subject).bind(kind).bind(display).bind(now)
-            .execute(&self.pool).await.map_err(storage)?;
+            .execute(&mut *tx).await.map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
         Ok(())
     }
 }
