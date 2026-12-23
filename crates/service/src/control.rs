@@ -223,6 +223,20 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<ReconcileResult>> {
         self.domain.execution_reconcile(actor, input).await
     }
+    pub async fn decision_resolve(
+        &self,
+        actor: &AuthContext,
+        input: DecisionResolve,
+    ) -> ControlResult<ApiSuccess<DecisionResult>> {
+        self.domain.decision_resolve(actor, input).await
+    }
+    pub async fn decision_list(
+        &self,
+        actor: &AuthContext,
+        input: DecisionList,
+    ) -> ControlResult<ListPage<Decision>> {
+        self.domain.decision_list(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

@@ -1543,7 +1543,12 @@ impl ControlDomain {
             work_item: work.clone(),
             dependency_outputs: dependencies,
             unresolved_findings,
-            resolved_decisions: vec![],
+            resolved_decisions: tx
+                .resolved_decisions(project_id, &item.id)
+                .await?
+                .iter()
+                .map(|r| serde_json::to_value(decision_dto(r)?).map_err(|_| internal()))
+                .collect::<ControlResult<_>>()?,
             execution: execution_dto(&execution)?,
             workspace_spec: WorkspaceSpec {
                 repository_url: current_project.repository_url,
@@ -2036,12 +2041,31 @@ impl ControlDomain {
             }
         }
         if (execution.phase != "VALIDATE" && !input.evidence_ids.is_empty())
-            || input.decision_request.is_some()
+            || (input.outcome == ReportOutcome::NeedsInput) != input.decision_request.is_some()
         {
             return Err(error(
                 ErrorCode::InvalidTransition,
                 "Evidence/decision reporting requires the corresponding verified workflow.",
             ));
+        }
+        if let Some(ref d) = input.decision_request {
+            bounded_nonempty(&d.question, 8192, "decision_request.question")?;
+            if d.options.len() > 32
+                || d.options.is_empty() && !d.allow_free_text
+                || input.external_ref.is_some()
+                || input.failure_code.is_some()
+                || !input.evidence_ids.is_empty()
+            {
+                return Err(invalid("decision_request"));
+            }
+            let mut ids = BTreeSet::new();
+            for o in &d.options {
+                bounded_nonempty(&o.id, 128, "option.id")?;
+                bounded_nonempty(&o.label, 1024, "option.label")?;
+                if !ids.insert(&o.id) {
+                    return Err(invalid("option.id"));
+                }
+            }
         }
         let proof = if input.outcome == ReportOutcome::Succeeded {
             if !matches!(execution.phase.as_str(), "DEVELOP" | "VALIDATE")
@@ -2108,7 +2132,7 @@ impl ControlDomain {
             }
             Some(proof)
         } else {
-            if input.outcome == ReportOutcome::NeedsInput || input.candidate_sha.is_some() {
+            if input.candidate_sha.is_some() {
                 return Err(error(
                     ErrorCode::InvalidTransition,
                     "The requested outcome requires another verified workflow.",
@@ -2228,6 +2252,7 @@ impl ControlDomain {
         execution.ended_at_ms = Some(context.now);
         execution.summary = Some(safe_execution_summary(&input.summary));
         let event_type;
+        let mut decision = None;
         if let Some(proof) = proof {
             validate_candidate_paths(&item, &current, &proof)?;
             let actual_deps = tx
@@ -2339,6 +2364,49 @@ impl ControlDomain {
                 "VERIFIED_DEVELOP_COMPLETED",
             )
             .await?;
+        } else if let Some(request) = input.decision_request {
+            if tx
+                .pending_external_operations(&project.id, &execution.id)
+                .await?
+                > 0
+                || tx.count_open_item_decisions(&project.id, &item.id).await? > 0
+            {
+                return Err(error(
+                    ErrorCode::ReconciliationRequired,
+                    "Existing external effect or decision prevents settlement.",
+                ));
+            }
+            let row = DecisionRow {
+                id: new_id(),
+                project_id: project.id.clone(),
+                run_id: run.id.clone(),
+                work_item_id: item.id.clone(),
+                execution_id: execution.id.clone(),
+                question: request.question,
+                options_json: canonical(&request.options)?,
+                allow_free_text: request.allow_free_text,
+                state: "OPEN".into(),
+                response_json: None,
+                requested_by: actor.principal_id.clone(),
+                resolved_by: None,
+                revision: 1,
+                created_at_ms: context.now,
+                resolved_at_ms: None,
+            };
+            tx.insert_decision(&row).await?;
+            decision = Some(serde_json::to_value(decision_dto(&row)?).map_err(|_| internal())?);
+            execution.state = "NEEDS_INPUT".into();
+            execution.outcome_code = Some("DECISION_REQUESTED".into());
+            item.state = "NEEDS_INPUT".into();
+            item.block_reason = Some("DECISION_REQUIRED".into());
+            tx.release_execution_resources(
+                &project.id,
+                &execution.id,
+                context.now,
+                "DECISION_REQUIRED",
+            )
+            .await?;
+            event_type = "EXECUTION_DECISION_REQUESTED";
         } else {
             execution.state = match input.outcome {
                 ReportOutcome::Failed => "FAILED",
@@ -2385,7 +2453,7 @@ impl ControlDomain {
         let result = ExecutionReportResult {
             execution: execution_dto(&execution)?,
             work_item: work,
-            decision: None,
+            decision,
         };
         let event=context.event(&project.id,"EXECUTION",&execution.id,event_type,json!({"work_item_id":item.id,"phase":item.phase,"state":item.state,"candidate_sha":item.candidate_sha,"outcome":input.outcome,"failure_code":input.failure_code,"summary":audit_reason(&input.summary)}));
         let response = context.finish(&mut *tx, result, event).await?;
@@ -2785,6 +2853,7 @@ impl ControlDomain {
                 "Attestation must match the exact current candidate.",
             ));
         }
+        let mut reconciliation_binding = None;
         if let Some(id) = &input.execution_id {
             let e = tx
                 .execution_row(&project.id, id)
@@ -2798,6 +2867,24 @@ impl ControlDomain {
                     ErrorCode::CandidateMismatch,
                     "Attestation execution mismatch.",
                 ));
+            }
+            if manual && input.kind == EvidenceKind::Reconciliation {
+                let ended = e.ended_at_ms.ok_or_else(|| {
+                    error(
+                        ErrorCode::InvalidTransition,
+                        "Cannot attest a still-running execution.",
+                    )
+                })?;
+                if e.reconciliation_state != "PENDING"
+                    || matches!(e.state.as_str(), "LEASED" | "RUNNING")
+                    || ended > context.now
+                {
+                    return Err(error(
+                        ErrorCode::InvalidTransition,
+                        "Only a current ended pending execution can be attested.",
+                    ));
+                }
+                reconciliation_binding = Some((e.id.clone(), e.fence, ended));
             }
             if !manual && e.principal_id == actor.principal_id {
                 return Err(error(
@@ -2952,6 +3039,21 @@ impl ControlDomain {
                 "State changed during attestation.",
             ));
         }
+        if let Some((id, fence, ended)) = &reconciliation_binding {
+            let e = tx
+                .execution_row(&project.id, id)
+                .await?
+                .ok_or_else(not_found)?;
+            if e.fence != *fence
+                || e.ended_at_ms != Some(*ended)
+                || e.reconciliation_state != "PENDING"
+            {
+                return Err(error(
+                    ErrorCode::InvalidTransition,
+                    "Execution changed before attestation.",
+                ));
+            }
+        }
         let mut row = EvidenceRow {
             id: new_id(),
             project_id: project.id.clone(),
@@ -2970,7 +3072,7 @@ impl ControlDomain {
             sha256: input.sha256,
             conclusion: enum_text(input.conclusion)?,
             metadata_json: canonical(
-                &json!({"manual_attestation":manual,"reason":audit_reason(&input.reason),"reported_uri_sha256":input.uri.as_ref().map(|v|digest(v.as_bytes())),"manual_reconciliation_outcome":if manual && input.kind==EvidenceKind::Reconciliation{Some(input.source_check_ref.as_str())}else{None}}),
+                &json!({"manual_attestation":manual,"reason":audit_reason(&input.reason),"reported_uri_sha256":input.uri.as_ref().map(|v|digest(v.as_bytes())),"manual_reconciliation_outcome":if manual && input.kind==EvidenceKind::Reconciliation{Some(input.source_check_ref.as_str())}else{None},"reconciliation_binding":reconciliation_binding}),
             )?,
             verification: "REPORTED".into(),
             source_check_ref: None,
@@ -4227,6 +4329,17 @@ impl ControlDomain {
         }
         match action {
             "pause" => {
+                if !tx
+                    .pending_item_reconciliation(&w.project_id, &w.id)
+                    .await?
+                    .is_empty()
+                {
+                    return Err(error(
+                        ErrorCode::ReconciliationRequired,
+                        "Pending reconciliation cannot be paused; pause the run instead.",
+                    ));
+                }
+
                 if !matches!(w.state.as_str(), "QUEUED" | "RETRY_WAIT" | "BLOCKED") {
                     return Err(error(
                         ErrorCode::InvalidTransition,
@@ -4384,6 +4497,10 @@ impl ControlDomain {
         );
         if safe {
             authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+            if ex.external_ref.is_some() {
+                return Err(error(ErrorCode::ReconciliationRequired,"Reported external reference requires independently trusted provider reconciliation."));
+            }
+            let ended = ex.ended_at_ms.ok_or_else(internal)?;
             if tx
                 .pending_external_operations(&ex.project_id, &ex.id)
                 .await?
@@ -4416,6 +4533,8 @@ impl ControlDomain {
                     || e.source != "MANUAL_ATTEST"
                     || e.conclusion != "PASS"
                     || metadata["manual_reconciliation_outcome"].as_str() != Some(expected.as_str())
+                    || e.created_at_ms < ended
+                    || metadata["reconciliation_binding"] != json!([ex.id, ex.fence, ended])
                     || !tx
                         .principal(&e.created_by)
                         .await?
@@ -4429,7 +4548,16 @@ impl ControlDomain {
                     return Err(error(ErrorCode::EvidenceUnverified,"Explicit authorized evidence does not establish the named reconciliation outcome."));
                 }
             }
-            if !tx.mark_execution_reconciled(&ex.project_id, &ex.id).await? {
+            if !tx
+                .mark_execution_reconciled(
+                    &ex.project_id,
+                    &ex.id,
+                    &expected,
+                    &actor.principal_id,
+                    context.now,
+                )
+                .await?
+            {
                 return Err(error(
                     ErrorCode::InvalidTransition,
                     "Execution reconciliation changed.",
@@ -4469,8 +4597,18 @@ impl ControlDomain {
                             .ok_or_else(internal)?,
                     )?
                     .policy;
-                    let delay =
+                    let base =
                         i64::from(frozen.retry.base_seconds.max(current.retry.base_seconds)) * 1000;
+                    let cap =
+                        i64::from(frozen.retry.max_seconds.min(current.retry.max_seconds)) * 1000;
+                    let exponent = u32::try_from(ex.attempt_no.saturating_sub(1).clamp(0, 20))
+                        .map_err(|_| internal())?;
+                    let scaled = base.saturating_mul(1_i64 << exponent).min(cap);
+                    // Bounded deterministic per-attempt jitter; a retry is never earlier than its cap-adjusted base.
+                    let random = Sha256::digest(ex.id.as_bytes());
+                    let jitter =
+                        i64::from(u16::from_be_bytes([random[0], random[1]])) % (scaled / 5 + 1);
+                    let delay = scaled.saturating_add(jitter).min(cap);
                     w.state = "RETRY_WAIT".into();
                     w.available_at_ms = context.now + delay;
                     w.block_reason = Some("RETRY_AUTHORIZED".into());
@@ -4518,6 +4656,128 @@ impl ControlDomain {
         Ok(response)
     }
 
+    pub async fn decision_resolve(
+        &self,
+        actor: &AuthContext,
+        input: DecisionResolve,
+    ) -> ControlResult<ApiSuccess<DecisionResult>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let context = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "co_partner_decision_resolve",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = context.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut d = tx
+            .decision(&input.project_id, &input.decision_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if d.revision != expected {
+            return Err(conflict(d.revision));
+        }
+        if d.state != "OPEN" {
+            return Err(error(ErrorCode::InvalidTransition, "Decision is not open."));
+        }
+        let mut w = tx
+            .work_row(&d.project_id, &d.work_item_id)
+            .await?
+            .ok_or_else(internal)?;
+        let run = tx
+            .run_by_id(&d.project_id, &d.run_id)
+            .await?
+            .ok_or_else(internal)?;
+        if w.state != "NEEDS_INPUT"
+            || !matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
+            || !tx
+                .pending_item_reconciliation(&d.project_id, &w.id)
+                .await?
+                .is_empty()
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Decision cannot resume current work.",
+            ));
+        }
+        let options: Vec<DecisionOption> =
+            serde_json::from_str(&d.options_json).map_err(|_| internal())?;
+        let answer = match (&input.option_id, &input.free_text) {
+            (Some(id), None) if options.iter().any(|o| &o.id == id) => json!({"option_id":id}),
+            (None, Some(value)) if d.allow_free_text => {
+                bounded_nonempty(value, 8192, "free_text")?;
+                json!({"free_text":value})
+            }
+            _ => return Err(invalid("decision_response")),
+        };
+        d.state = "RESOLVED".into();
+        d.response_json = Some(canonical(&answer)?);
+        d.resolved_by = Some(actor.principal_id.clone());
+        d.revision += 1;
+        d.resolved_at_ms = Some(context.now);
+        if !tx.resolve_decision(&d, expected).await? {
+            return Err(conflict(expected));
+        }
+        let rev = w.revision;
+        w.revision += 1;
+        w.state = "QUEUED".into();
+        w.block_reason = Some("RETRY_AUTHORIZED".into());
+        w.available_at_ms = context.now;
+        if !tx.set_work_control(&w, rev, context.now, None).await? {
+            return Err(conflict(rev));
+        }
+        let result = DecisionResult {
+            decision: decision_dto(&d)?,
+            work_item: Some(assemble_work(&mut *tx, &w).await?),
+        };
+        let event=context.event(&d.project_id,"DECISION",&d.id,"DECISION_RESOLVED",json!({"reason":audit_reason(&input.reason),"response_digest":digest(canonical(&answer)?.as_bytes())}));
+        let response = context.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn decision_list(
+        &self,
+        actor: &AuthContext,
+        input: DecisionList,
+    ) -> ControlResult<ListPage<Decision>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let state = input.status.map(enum_text).transpose()?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "decision_list",
+            &(
+                &input.project_id,
+                &input.run_id,
+                &input.work_item_id,
+                &state,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .decisions_page(&input, state.as_deref(), &cursor.position, cursor.limit + 1)
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            decision_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
     pub async fn project_list(
         &self,
         actor: &AuthContext,
@@ -5575,6 +5835,29 @@ async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> Co
         ));
     }
     Ok(())
+}
+fn decision_dto(r: &DecisionRow) -> ControlResult<Decision> {
+    Ok(Decision {
+        id: r.id.clone(),
+        project_id: r.project_id.clone(),
+        run_id: r.run_id.clone(),
+        item_id: r.work_item_id.clone(),
+        execution_id: r.execution_id.clone(),
+        question: r.question.clone(),
+        options: serde_json::from_str(&r.options_json).map_err(|_| internal())?,
+        allow_free_text: r.allow_free_text,
+        status: serde_json::from_value(Value::String(r.state.clone())).map_err(|_| internal())?,
+        response: r
+            .response_json
+            .as_ref()
+            .map(|v| serde_json::from_str(v).map_err(|_| internal()))
+            .transpose()?,
+        requested_by: r.requested_by.clone(),
+        resolved_by: r.resolved_by.clone(),
+        revision: r.revision.to_string(),
+        created_at: dt(r.created_at_ms)?,
+        resolved_at: r.resolved_at_ms.map(dt).transpose()?,
+    })
 }
 fn delivery_dto(r: &DeliveryRow) -> ControlResult<Delivery> {
     Ok(Delivery {

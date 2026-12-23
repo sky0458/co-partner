@@ -19,7 +19,7 @@ REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile","co_partner_decision_resolve","co_partner_decision_list"}
 
 class Client:
     validators = {}
@@ -285,6 +285,8 @@ def main():
             assert busy["ok"] and not busy["result"]["claimed"]
         with Client(binary,db,OWNER) as owner:
             run=assignment["run"]["id"]
+            preattest={"project_id":project,"idempotency_key":key(124),"run_id":assignment["run"]["id"],"work_item_id":assignment["work_item"]["id"],"execution_id":assignment["execution"]["id"],"candidate_epoch":"0","kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"}
+            assert not owner.tool("co_partner_evidence_attest",preattest)["ok"] # cannot pre-sign while active
             pc={"project_id":project,"idempotency_key":key(110),"expected_revision":assignment["run"]["revision"],"run_id":run,"reason":"maintenance"}
             paused=owner.tool("co_partner_requirement_pause",pc)
             assert paused["ok"] and paused["result"]["state"]=="PAUSED",paused
@@ -599,6 +601,68 @@ def main():
             assert another_member.tool("co_partner_delivery_get",{**filters,"cursor":cursor})["error"]["code"]=="CURSOR_INVALID"
         with Client(binary,db,ADMIN,admin=True) as admin:
             assert admin.tool("co_partner_project_list",{})["result"]["items"]==[]
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
+            fresh=owner.tool("co_partner_requirement_create",{**content,"idempotency_key":key(125),"external_ref":"wire-decision"})
+            assert fresh["ok"],fresh
+            activated_decision=owner.tool("co_partner_requirement_activate",{**proof_command,"idempotency_key":key(126),"requirement_id":fresh["result"]["requirement"]["id"]})
+            assert activated_decision["ok"],activated_decision
+            itemid=activated_decision["result"]["work_items"][0]["id"]
+            with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+                a=worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":itemid,"idempotency_key":key(127)})
+                assert a["ok"] and a["result"]["claimed"],a
+                ex=a["result"]["assignment"]["execution"]
+                query={"project_id":project,"idempotency_key":key(128),"execution_id":ex["id"],"fence":ex["fence"],"outcome":"NEEDS_INPUT","summary":"decision","decision_request":{"question":"Choose fixture option","options":[{"id":"a","label":"Option A"}],"allow_free_text":False}}
+                waiting=worker.tool("co_partner_execution_report",query)
+                assert waiting["ok"] and waiting["result"]["work_item"]["state"]=="NEEDS_INPUT",waiting
+                decision=waiting["result"]["decision"]
+                assert decision["status"]=="OPEN"
+                assert worker.tool("co_partner_execution_report",query)==waiting
+                assert not worker.tool("co_partner_execution_heartbeat",{"project_id":project,"idempotency_key":key(129),"execution_id":ex["id"],"fence":ex["fence"],"heartbeat_seq":"1"})["ok"]
+                assert not worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":itemid,"idempotency_key":key(130)})["result"]["claimed"]
+            listing=owner.tool("co_partner_decision_list",{"project_id":project,"run_id":activated_decision["result"]["run"]["id"],"status":"OPEN"})
+            assert listing["ok"] and listing["result"]["items"][0]["id"]==decision["id"]
+            answer={"project_id":project,"idempotency_key":key(131),"expected_revision":"1","decision_id":decision["id"],"option_id":"not-an-option","reason":"maintenance"}
+            assert not owner.tool("co_partner_decision_resolve",answer)["ok"]
+            answer["option_id"]="a"
+            resolved=owner.tool("co_partner_decision_resolve",answer)
+            assert resolved["ok"] and resolved["result"]["work_item"]["state"]=="QUEUED" and resolved["result"]["decision"]["response"]["option_id"]=="a",resolved
+            assert owner.tool("co_partner_decision_resolve",answer)==resolved
+            with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+                retried=worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":itemid,"idempotency_key":key(132)})
+                assert retried["ok"] and retried["result"]["claimed"],retried
+                a=retried["result"]["assignment"]
+                assert a["execution"]["id"]!=ex["id"] and int(a["execution"]["fence"])>int(ex["fence"])
+                assert a["resolved_decisions"][0]["response"]["option_id"]=="a"
+                failed=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(133),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"outcome":"FAILED","summary":"uncertain","external_ref":"unverified-external-task","failure_code":"TRANSIENT"})
+                assert failed["ok"] and failed["result"]["work_item"]["state"]=="BLOCKED",failed
+            assert not owner.tool("co_partner_work_item_pause",{"project_id":project,"idempotency_key":key(134),"expected_revision":failed["result"]["work_item"]["revision"],"work_item_id":itemid,"reason":"maintenance"})["ok"]
+            manual_ext={**preattest,"idempotency_key":key(135),"run_id":a["run"]["id"],"work_item_id":itemid,"execution_id":a["execution"]["id"]}
+            external_evidence=owner.tool("co_partner_evidence_attest",manual_ext)
+            assert external_evidence["ok"],external_evidence
+            assert not owner.tool("co_partner_execution_reconcile",{"project_id":project,"idempotency_key":key(136),"execution_id":a["execution"]["id"],"outcome":"STOPPED","evidence_ids":[external_evidence["result"]["id"]],"reason":"maintenance"})["ok"]
+            retry_req=owner.tool("co_partner_requirement_create",{**content,"idempotency_key":key(137),"external_ref":"wire-safe-retry"})
+            retry_run=owner.tool("co_partner_requirement_activate",{**proof_command,"idempotency_key":key(138),"requirement_id":retry_req["result"]["requirement"]["id"]})
+            retry_id=retry_run["result"]["work_items"][0]["id"]
+            with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+                assigned_retry=worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":retry_id,"idempotency_key":key(139)})["result"]["assignment"]
+                failed_retry=worker.tool("co_partner_execution_report",{"project_id":project,"idempotency_key":key(140),"execution_id":assigned_retry["execution"]["id"],"fence":assigned_retry["execution"]["fence"],"outcome":"FAILED","summary":"local fixture failure","failure_code":"TRANSIENT"})
+                assert failed_retry["ok"],failed_retry
+            proof_retry=owner.tool("co_partner_evidence_attest",{**preattest,"idempotency_key":key(141),"run_id":assigned_retry["run"]["id"],"work_item_id":retry_id,"execution_id":assigned_retry["execution"]["id"]})
+            assert proof_retry["ok"],proof_retry
+            settled_retry=owner.tool("co_partner_execution_reconcile",{"project_id":project,"idempotency_key":key(142),"execution_id":assigned_retry["execution"]["id"],"outcome":"STOPPED","evidence_ids":[proof_retry["result"]["id"]],"reason":"maintenance"})
+            assert settled_retry["ok"] and settled_retry["result"]["work_item"]["state"]=="RETRY_WAIT",settled_retry
+            with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+                assert not worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":retry_id,"idempotency_key":key(143)})["result"]["claimed"]
+                from datetime import datetime,timezone
+                import time
+                until=datetime.fromisoformat(settled_retry["result"]["work_item"]["available_at"])
+                delay=(until-datetime.now(timezone.utc)).total_seconds()
+                assert 0 < delay <= 12.1,delay
+                time.sleep(delay+0.15)
+                retried_after_stop=worker.tool("co_partner_work_item_claim",{**claim,"work_item_id":retry_id,"idempotency_key":key(144)})
+                assert retried_after_stop["ok"] and retried_after_stop["result"]["claimed"],retried_after_stop
+                assert int(retried_after_stop["result"]["assignment"]["execution"]["fence"])>int(assigned_retry["execution"]["fence"])
+
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"15","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
@@ -618,7 +682,7 @@ def main():
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 30 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 32 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

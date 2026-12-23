@@ -22,7 +22,29 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
-    async fn mark_execution_reconciled(&mut self, project: &str, id: &str) -> ControlResult<bool>;
+    async fn insert_decision(&mut self, d: &DecisionRow) -> ControlResult<()>;
+    async fn decision(&mut self, project: &str, id: &str) -> ControlResult<Option<DecisionRow>>;
+    async fn resolve_decision(&mut self, d: &DecisionRow, expected: i64) -> ControlResult<bool>;
+    async fn resolved_decisions(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Vec<DecisionRow>>;
+    async fn decisions_page(
+        &mut self,
+        f: &co_partner_contracts::v1::DecisionList,
+        state: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<DecisionRow>>;
+    async fn mark_execution_reconciled(
+        &mut self,
+        project: &str,
+        id: &str,
+        outcome: &str,
+        actor: &str,
+        now: i64,
+    ) -> ControlResult<bool>;
     async fn run_items(&mut self, project: &str, run: &str) -> ControlResult<Vec<WorkRow>>;
     async fn set_run_control(
         &mut self,
@@ -625,6 +647,27 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
         policy_digest
     )
 }
+fn decision_record(row: SqliteRow) -> ControlResult<DecisionRow> {
+    record!(
+        row,
+        DecisionRow,
+        id,
+        project_id,
+        run_id,
+        work_item_id,
+        execution_id,
+        question,
+        options_json,
+        allow_free_text,
+        state,
+        response_json,
+        requested_by,
+        resolved_by,
+        revision,
+        created_at_ms,
+        resolved_at_ms
+    )
+}
 fn delivery_record(row: SqliteRow) -> ControlResult<DeliveryRow> {
     record!(
         row,
@@ -776,8 +819,48 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
-    async fn mark_execution_reconciled(&mut self, project: &str, id: &str) -> ControlResult<bool> {
-        Ok(sqlx::query("UPDATE executions SET reconciliation_state='RESOLVED' WHERE project_id=? AND id=? AND reconciliation_state='PENDING' AND state NOT IN ('LEASED','RUNNING')").bind(project).bind(id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    async fn insert_decision(&mut self, d: &DecisionRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO decisions(id,project_id,run_id,work_item_id,execution_id,question,options_json,allow_free_text,state,response_json,requested_by,resolved_by,revision,created_at_ms,resolved_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(&d.id).bind(&d.project_id).bind(&d.run_id).bind(&d.work_item_id).bind(&d.execution_id).bind(&d.question).bind(&d.options_json).bind(d.allow_free_text).bind(&d.state).bind(&d.response_json).bind(&d.requested_by).bind(&d.resolved_by).bind(d.revision).bind(d.created_at_ms).bind(d.resolved_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn decision(&mut self, project: &str, id: &str) -> ControlResult<Option<DecisionRow>> {
+        sqlx::query("SELECT * FROM decisions WHERE project_id=? AND id=?")
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(decision_record)
+            .transpose()
+    }
+    async fn resolve_decision(&mut self, d: &DecisionRow, expected: i64) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE decisions SET state='RESOLVED',response_json=?,resolved_by=?,revision=?,resolved_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='OPEN'").bind(&d.response_json).bind(&d.resolved_by).bind(d.revision).bind(d.resolved_at_ms).bind(&d.project_id).bind(&d.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn resolved_decisions(
+        &mut self,
+        project: &str,
+        item: &str,
+    ) -> ControlResult<Vec<DecisionRow>> {
+        sqlx::query("SELECT * FROM decisions WHERE project_id=? AND work_item_id=? AND state='RESOLVED' ORDER BY created_at_ms,id").bind(project).bind(item).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(decision_record).collect()
+    }
+    async fn decisions_page(
+        &mut self,
+        f: &co_partner_contracts::v1::DecisionList,
+        state: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<DecisionRow>> {
+        sqlx::query("SELECT * FROM decisions WHERE project_id=? AND (? IS NULL OR run_id=?) AND (? IS NULL OR work_item_id=?) AND (? IS NULL OR state=?) AND (created_at_ms,id)>(?,?) ORDER BY created_at_ms,id LIMIT ?").bind(&f.project_id).bind(&f.run_id).bind(&f.run_id).bind(&f.work_item_id).bind(&f.work_item_id).bind(state).bind(state).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(decision_record).collect()
+    }
+    async fn mark_execution_reconciled(
+        &mut self,
+        project: &str,
+        id: &str,
+        outcome: &str,
+        actor: &str,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executions SET reconciliation_state='RESOLVED',reconciliation_outcome=?,reconciled_by=?,reconciled_at_ms=? WHERE project_id=? AND id=? AND reconciliation_state='PENDING' AND state NOT IN ('LEASED','RUNNING') AND ended_at_ms IS NOT NULL").bind(outcome).bind(actor).bind(now).bind(project).bind(id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn run_items(&mut self, project: &str, run: &str) -> ControlResult<Vec<WorkRow>> {
         sqlx::query("SELECT * FROM work_items WHERE project_id=? AND run_id=? ORDER BY id")

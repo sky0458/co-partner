@@ -121,6 +121,8 @@ fn tools() -> Vec<Tool> {
         tool::<RunControl,Run>("co_partner_requirement_resume","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
         tool::<RunControl,Run>("co_partner_requirement_pause","运行/任务生命周期控制，CAS、真实授权、对账和幂等。",false,true),
         tool::<ExecutionReconcile,ReconcileResult>("co_partner_execution_reconcile","独立对账，当前人工安全证据仅允许无外部待确认操作的STOPPED/NO_EFFECT；未知保持资源占用。",false,true),
+        tool::<DecisionResolve,DecisionResult>("co_partner_decision_resolve","OWNER解析真实人工决策，恢复原阶段，不越过领取门禁。",false,true),
+        tool::<DecisionList,ListPage<Decision>>("co_partner_decision_list","当前项目决策分页与结果。",true,false),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -348,6 +350,14 @@ impl ServerHandler for McpHandler {
                     &actor,
                     self.service.execution_reconcile(&actor, input).await,
                 ),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_decision_resolve" => match decode::<DecisionResolve>(args) {
+                Ok(input) => committed(&actor, self.service.decision_resolve(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_decision_list" => match decode::<DecisionList>(args) {
+                Ok(input) => read(&actor, self.service.decision_list(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

@@ -1133,6 +1133,60 @@ pub struct ReconcileResult {
     pub work_item: WorkItem,
     pub run: Run,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DecisionStatus {
+    Open,
+    Resolved,
+    Cancelled,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    pub id: String,
+    pub project_id: String,
+    pub run_id: String,
+    pub item_id: String,
+    pub execution_id: String,
+    pub question: String,
+    pub options: Vec<DecisionOption>,
+    pub allow_free_text: bool,
+    pub status: DecisionStatus,
+    pub response: Option<Value>,
+    pub requested_by: String,
+    pub resolved_by: Option<String>,
+    pub revision: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionResolve {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub expected_revision: String,
+    pub decision_id: String,
+    pub option_id: Option<String>,
+    pub free_text: Option<String>,
+    pub reason: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionResult {
+    pub decision: Decision,
+    pub work_item: Option<WorkItem>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub run_id: Option<String>,
+    pub work_item_id: Option<String>,
+    pub status: Option<DecisionStatus>,
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;
@@ -1140,6 +1194,24 @@ pub mod records {
     pub struct PagePosition {
         pub time: i64,
         pub id: String,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DecisionRow {
+        pub id: String,
+        pub project_id: String,
+        pub run_id: String,
+        pub work_item_id: String,
+        pub execution_id: String,
+        pub question: String,
+        pub options_json: String,
+        pub allow_free_text: bool,
+        pub state: String,
+        pub response_json: Option<String>,
+        pub requested_by: String,
+        pub resolved_by: Option<String>,
+        pub revision: i64,
+        pub created_at_ms: i64,
+        pub resolved_at_ms: Option<i64>,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct DeliveryRow {
