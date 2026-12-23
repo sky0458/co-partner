@@ -182,7 +182,7 @@ impl SqliteRepository {
             return Err(SqliteOpenError::Migration(error));
         }
         let health = repository.health().await?;
-        if health.table_count != 26
+        if health.table_count != 27
             || health.journal_mode != "wal"
             || health.synchronous != 2
             || !health.foreign_keys
@@ -193,6 +193,10 @@ impl SqliteRepository {
             repository.close().await;
             return Err(SqliteOpenError::Unhealthy);
         }
+        let mut secret = [0u8; 32];
+        secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        sqlx::query("INSERT INTO cursor_signing(singleton,signing_key) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING").bind(secret.as_slice()).execute(&repository.pool).await?;
         Ok(repository)
     }
 

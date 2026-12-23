@@ -2,6 +2,28 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+## `cursor_signing`
+
+服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 单例常量 1；保证同一数据库所有进程使用相同签名密钥。 |
+| `signing_key` | BLOB | 否 | — | — | 32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE cursor_signing (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：signing_key — 32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。
+    signing_key BLOB NOT NULL CHECK(length(signing_key)=32)
+) STRICT;
+```
+
+**索引：**
+
 ## `principals`
 
 认证主体：由可信认证环境预配，不存储凭据或密码。

@@ -110,6 +110,10 @@ fn tools() -> Vec<Tool> {
         tool::<ReviewSubmit,ReviewResult>("co_partner_review_submit","独立审查提交结构化发现、判定及验收证据；当前候选与可信最新检查须符合门禁。",false,true),
         tool::<DeliveryPrepare,Delivery>("co_partner_delivery_prepare","OWNER精确候选授权，仅MANUAL_ACCEPT，不自动合并/发布。",false,true),
         tool::<DeliveryConfirm,DeliveryResult>("co_partner_delivery_confirm","人工认可精确候选，重核当前证据/审批及目标引用；不宣称合并发布。",false,true),
+        tool::<ExecutionList,ListPage<Execution>>("co_partner_execution_list","读取所属项目执行记录，签名分页。",true,false),
+        tool::<EvidenceList,ListPage<Evidence>>("co_partner_evidence_list","读取所属项目证据历史及独立核验事实，签名分页。",true,false),
+        tool::<DeliveryGet,ListPage<Delivery>>("co_partner_delivery_get","读取所属项目运行的真实交付授权历史，签名分页。",true,false),
+        tool::<ProjectList,ListPage<Project>>("co_partner_project_list","仅列出当前认证成员项目，签名分页。",true,false),
         tool::<RequirementGet,RequirementResult>("co_partner_requirement_get","Read an authorized requirement and its selected immutable version/run.",true,false),
     ]
 }
@@ -286,6 +290,22 @@ impl ServerHandler for McpHandler {
             },
             "co_partner_delivery_confirm" => match decode::<DeliveryConfirm>(args) {
                 Ok(input) => committed(&actor, self.service.delivery_confirm(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_project_list" => match decode::<ProjectList>(args) {
+                Ok(input) => read(&actor, self.service.project_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_delivery_get" => match decode::<DeliveryGet>(args) {
+                Ok(input) => read(&actor, self.service.delivery_get(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_evidence_list" => match decode::<EvidenceList>(args) {
+                Ok(input) => read(&actor, self.service.evidence_list(&actor, input).await),
+                Err(e) => failure(&actor, e),
+            },
+            "co_partner_execution_list" => match decode::<ExecutionList>(args) {
+                Ok(input) => read(&actor, self.service.execution_list(&actor, input).await),
                 Err(e) => failure(&actor, e),
             },
             "co_partner_requirement_get" => match decode::<RequirementGet>(args) {

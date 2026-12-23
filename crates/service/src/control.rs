@@ -146,6 +146,34 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<DeliveryResult>> {
         self.domain.delivery_confirm(actor, input).await
     }
+    pub async fn execution_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionList,
+    ) -> ControlResult<ListPage<Execution>> {
+        self.domain.execution_list(actor, input).await
+    }
+    pub async fn evidence_list(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceList,
+    ) -> ControlResult<ListPage<Evidence>> {
+        self.domain.evidence_list(actor, input).await
+    }
+    pub async fn delivery_get(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryGet,
+    ) -> ControlResult<ListPage<Delivery>> {
+        self.domain.delivery_get(actor, input).await
+    }
+    pub async fn project_list(
+        &self,
+        actor: &AuthContext,
+        input: ProjectList,
+    ) -> ControlResult<ListPage<Project>> {
+        self.domain.project_list(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

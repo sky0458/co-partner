@@ -143,10 +143,12 @@ name = "co-partner-domain"
 version = "0.1.3"
 dependencies = [
  "async-trait",
+ "base64",
  "chrono",
  "co-partner-contracts",
  "co-partner-infrastructure",
  "hex",
+ "hmac",
  "serde",
  "serde_json",
  "sha2",
@@ -186,6 +188,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

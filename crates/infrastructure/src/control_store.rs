@@ -22,6 +22,37 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn cursor_key(&mut self) -> ControlResult<Vec<u8>>;
+    async fn projects_page(
+        &mut self,
+        actor: &str,
+        enabled: Option<bool>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ProjectRow>>;
+    async fn deliveries_page(
+        &mut self,
+        project: &str,
+        run: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<DeliveryRow>>;
+    async fn evidence_page(
+        &mut self,
+        filter: &co_partner_contracts::v1::EvidenceList,
+        kind: Option<&str>,
+        verification: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<EvidenceRow>>;
+    async fn executions_page(
+        &mut self,
+        filter: &co_partner_contracts::v1::ExecutionList,
+        state: Option<&str>,
+        phase: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutionRow>>;
     async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>>;
     async fn roles(&mut self, project: &str, principal: &str) -> ControlResult<Vec<String>>;
     async fn executor_profile(
@@ -713,6 +744,50 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn cursor_key(&mut self) -> ControlResult<Vec<u8>> {
+        sqlx::query_scalar("SELECT signing_key FROM cursor_signing WHERE singleton=1")
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(storage)
+    }
+    async fn projects_page(
+        &mut self,
+        actor: &str,
+        enabled: Option<bool>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ProjectRow>> {
+        sqlx::query("SELECT p.* FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.principal_id=? AND m.revoked_at_ms IS NULL) AND (? IS NULL OR p.enabled=?) AND (p.created_at_ms,p.id)>(?,?) ORDER BY p.created_at_ms,p.id LIMIT ?").bind(actor).bind(enabled).bind(enabled).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(project_row).collect()
+    }
+    async fn deliveries_page(
+        &mut self,
+        project: &str,
+        run: &str,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<DeliveryRow>> {
+        sqlx::query("SELECT * FROM deliveries WHERE project_id=? AND run_id=? AND (created_at_ms,id)>(?,?) ORDER BY created_at_ms,id LIMIT ?").bind(project).bind(run).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(delivery_record).collect()
+    }
+    async fn evidence_page(
+        &mut self,
+        f: &co_partner_contracts::v1::EvidenceList,
+        kind: Option<&str>,
+        verification: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<EvidenceRow>> {
+        sqlx::query("SELECT * FROM evidence WHERE project_id=? AND (? IS NULL OR work_item_id=?) AND (? IS NULL OR execution_id=?) AND (? IS NULL OR candidate_sha=?) AND (? IS NULL OR kind=?) AND (? IS NULL OR verification=?) AND (created_at_ms,id)>(?,?) ORDER BY created_at_ms,id LIMIT ?").bind(&f.project_id).bind(&f.work_item_id).bind(&f.work_item_id).bind(&f.execution_id).bind(&f.execution_id).bind(&f.candidate_sha).bind(&f.candidate_sha).bind(kind).bind(kind).bind(verification).bind(verification).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
+    }
+    async fn executions_page(
+        &mut self,
+        f: &co_partner_contracts::v1::ExecutionList,
+        state: Option<&str>,
+        phase: Option<&str>,
+        after: &PagePosition,
+        limit: i64,
+    ) -> ControlResult<Vec<ExecutionRow>> {
+        sqlx::query("SELECT e.* FROM executions e JOIN work_items w ON w.project_id=e.project_id AND w.id=e.work_item_id WHERE e.project_id=? AND (? IS NULL OR e.work_item_id=?) AND (? IS NULL OR w.run_id=?) AND (? IS NULL OR e.state=?) AND (? IS NULL OR e.phase=?) AND (e.leased_at_ms,e.id)>(?,?) ORDER BY e.leased_at_ms,e.id LIMIT ?").bind(&f.project_id).bind(&f.work_item_id).bind(&f.work_item_id).bind(&f.run_id).bind(&f.run_id).bind(state).bind(state).bind(phase).bind(phase).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(execution_record).collect()
+    }
     async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>> {
         sqlx::query("SELECT id,kind,display_name,enabled FROM principals WHERE id=?")
             .bind(id)
@@ -1079,7 +1154,7 @@ impl ControlTransaction for SqliteControlTransaction {
         epoch: i64,
         sha: &str,
     ) -> ControlResult<Vec<EvidenceRow>> {
-        sqlx::query("SELECT * FROM evidence WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
+        sqlx::query("SELECT e.* FROM evidence e WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? AND (e.verification<>'VERIFIED' OR EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1)) ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
     }
     async fn insert_review(&mut self, r: &ReviewRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO reviews(id,project_id,work_item_id,execution_id,candidate_epoch,target_sha,reviewer_id,verdict,summary,criterion_results_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.execution_id).bind(r.candidate_epoch).bind(&r.target_sha).bind(&r.reviewer_id).bind(&r.verdict).bind(&r.summary).bind(&r.criterion_results_json).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
@@ -1138,7 +1213,7 @@ impl ControlTransaction for SqliteControlTransaction {
         epoch: i64,
         sha: &str,
     ) -> ControlResult<Vec<String>> {
-        sqlx::query_scalar("SELECT DISTINCT r.reviewer_id FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.target_sha=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) ORDER BY r.reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT DISTINCT r.reviewer_id FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.target_sha=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) ORDER BY r.reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
     }
     async fn settle_review_work(
         &mut self,
@@ -1172,7 +1247,7 @@ impl ControlTransaction for SqliteControlTransaction {
         epoch: i64,
         reviewer: &str,
     ) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) )").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) )").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn insert_candidate(&mut self, r: &CandidateRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO candidates(project_id,work_item_id,epoch,sha,development_execution_id,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(r.epoch).bind(&r.sha).bind(&r.development_execution_id).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;

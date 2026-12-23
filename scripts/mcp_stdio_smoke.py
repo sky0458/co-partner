@@ -19,7 +19,7 @@ REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list"}
 
 class Client:
     validators = {}
@@ -504,25 +504,85 @@ def main():
             final_authorized=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(90)})
             assert final_authorized["ok"],final_authorized
             confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(91)}
-            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":VERIFIER,"idempotency_key":key(92),"expected_revision":"13","roles":[],"enabled":False,"reason":"security incident"})["ok"]
+            # A second independent verifier can attest the very same authoritative head.
+            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":STRANGER,"idempotency_key":key(97),"expected_revision":"13","roles":["OWNER","VERIFIER"],"enabled":True,"reason":"maintenance"})["ok"]
+            with Client(binary,db,STRANGER,evidence_root=trusted_records) as backup:
+                primary_attest={**attest,"idempotency_key":key(98),"source":"trusted-validator","source_check_ref":"latest-pass"}
+                primary=backup.tool("co_partner_evidence_attest",primary_attest)
+                assert primary["ok"],primary
+                secondary_attest={**attest,"idempotency_key":key(99)}
+                secondary_ok=backup.tool("co_partner_evidence_attest",secondary_attest)
+                assert secondary_ok["ok"],secondary_ok
+            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":VERIFIER,"idempotency_key":key(92),"expected_revision":"14","roles":[],"enabled":False,"reason":"security incident"})["ok"]
             assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"]
+            # New verifier still proves every head; old reviews cite withdrawn verifier.
             assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(93)})["ok"]
-            assert owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":VERIFIER,"idempotency_key":key(94),"expected_revision":"14","roles":["VERIFIER"],"enabled":True,"reason":"maintenance"})["ok"]
-            assert not owner.tool("co_partner_delivery_confirm",confirm)["ok"]
+            with Client(binary,db,STRANGER,evidence_root=trusted_records) as backup:
+                reopen=backup.tool("co_partner_evidence_attest",{**primary_attest,"idempotency_key":key(100)})
+                assert reopen["ok"],reopen
+            for n,ident in enumerate((VALIDATOR,REVIEWER2)):
+                with Client(binary,db,ident,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer:
+                    refreshed=reviewer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(101+n*2),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
+                    assert refreshed["ok"] and refreshed["result"]["claimed"],refreshed
+                    ex=refreshed["result"]["assignment"]["execution"]
+                    proof={**second_approve,"idempotency_key":key(102+n*2),"execution_id":ex["id"],"fence":ex["fence"],"criterion_results":[{"criterion_id":"c1","conclusion":"PASS","evidence_ids":[primary["result"]["id"]]}]}
+                    settled=reviewer.tool("co_partner_review_submit",proof)
+                    assert settled["ok"] and settled["result"]["work_item"]["state"]==("QUEUED" if n==0 else "APPROVED"),settled
             final_authorized=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(95)})
             assert final_authorized["ok"],final_authorized
-            confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(96)}
+            old_confirm={**confirm,"delivery_id":final_authorized["result"]["id"],"idempotency_key":key(96)}
+            assert not owner.tool("co_partner_delivery_confirm",old_confirm)["ok"] # cites revoked evidence
+            confirm={**old_confirm,"evidence_ids":[primary["result"]["id"],secondary_ok["result"]["id"]]}
             accepted=owner.tool("co_partner_delivery_confirm",confirm)
             assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE" and accepted["result"]["delivery"]["state"]=="ACCEPTED",accepted
             assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
             assert git("rev-parse","refs/heads/main")==target_before
+        with Client(binary,db,OWNER) as owner:
+            filters={"project_id":project,"run_id":run_id,"limit":1}
+            first=owner.tool("co_partner_delivery_get",filters)
+            assert first["ok"] and len(first["result"]["items"])==1 and first["result"]["next_cursor"],first
+            cursor=first["result"]["next_cursor"]
+        with Client(binary,db,OWNER) as owner:
+            second=owner.tool("co_partner_delivery_get",{**filters,"cursor":cursor})
+            assert second["ok"] and second["result"]["items"][0]["id"]!=first["result"]["items"][0]["id"],second
+            assert owner.tool("co_partner_delivery_get",{**filters,"cursor":cursor[:-1]+("A" if cursor[-1]!="A" else "B")})["error"]["code"]=="CURSOR_INVALID"
+            assert owner.tool("co_partner_delivery_get",{**filters,"limit":2,"cursor":cursor})["error"]["code"]=="CURSOR_INVALID"
+            # Sign an expired payload using the isolated fixture database's own test-only key.
+            # No key or token value is logged; there is no API that exports the signing key.
+            import base64,hashlib,hmac,sqlite3
+            with sqlite3.connect(db) as fixture:
+                signing_key=fixture.execute("SELECT signing_key FROM cursor_signing WHERE singleton=1").fetchone()[0]
+            enc=cursor.split(".")[0]
+            payload=json.loads(base64.urlsafe_b64decode(enc+"="*((-len(enc))%4)))
+            payload["expires_ms"]=0
+            expired_part=base64.urlsafe_b64encode(json.dumps(payload,separators=(",",":")).encode()).decode().rstrip("=")
+            expired_tag=base64.urlsafe_b64encode(hmac.new(signing_key,expired_part.encode(),hashlib.sha256).digest()).decode().rstrip("=")
+            assert owner.tool("co_partner_delivery_get",{**filters,"cursor":expired_part+"."+expired_tag})["error"]["code"]=="CURSOR_EXPIRED"
+            assert owner.tool("co_partner_delivery_get",{**filters,"limit":101})["error"]["code"]=="INVALID_ARGUMENT"
+            for name,filter_arg in [("co_partner_evidence_list",{"project_id":project,"work_item_id":val2["work_item"]["id"],"limit":1}),("co_partner_execution_list",{"project_id":project,"run_id":run_id,"limit":1})]:
+                seen=set(); page=owner.tool(name,filter_arg)
+                while True:
+                    assert page["ok"],page
+                    for item in page["result"]["items"]:
+                        assert item["id"] not in seen
+                        seen.add(item["id"])
+                    next_cursor=page["result"]["next_cursor"]
+                    if next_cursor is None:break
+                    page=owner.tool(name,{**filter_arg,"cursor":next_cursor})
+                assert len(seen)>=2
+            projects=owner.tool("co_partner_project_list",{"enabled":True})
+            assert projects["ok"] and project in [p["id"] for p in projects["result"]["items"]]
+        with Client(binary,db,STRANGER) as another_member:
+            assert another_member.tool("co_partner_delivery_get",{**filters,"cursor":cursor})["error"]["code"]=="CURSOR_INVALID"
+        with Client(binary,db,ADMIN,admin=True) as admin:
+            assert admin.tool("co_partner_project_list",{})["result"]["items"]==[]
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"15","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 19 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 23 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

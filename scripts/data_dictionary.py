@@ -13,6 +13,7 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "cursor_signing": "服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。",
     "principals": "认证主体：由可信认证环境预配，不存储凭据或密码。",
     "executor_profiles": "执行器档案：登记已预配主体的引擎、能力和启用状态，不以模型标签证明身份。",
     "projects": "项目：绑定单一代码仓库与目标引用，持有当前策略指针。",
@@ -41,6 +42,8 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "singleton": "单例常量 1；保证同一数据库所有进程使用相同签名密钥。",
+    "signing_key": "32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。",
     "id": "服务端生成的规范小写 UUID 主标识。",
     "project_id": "所属项目 UUID；复合外键明确项目隔离范围。",
     "requirement_id": "稳定需求 UUID，非内容版本或执行标识。",
@@ -257,7 +260,7 @@ def annotate(source):
             seen_tables.add(current)
             lines.append("-- 字典：" + TABLE[current])
         elif current:
-            field = re.match(r"    (\w+) (?:TEXT|INTEGER)\b", line)
+            field = re.match(r"    (\w+) (?:TEXT|INTEGER|BLOB)\b", line)
             if field:
                 lines.append("    -- 字典：" + field[1] + " — " + meaning(current, field[1]))
             elif line.startswith(") STRICT;"):

@@ -1032,9 +1032,63 @@ pub struct DeliveryResult {
     pub delivery: Delivery,
     pub run: Run,
 }
+/// 签名游标分页结果：无下一页时 next_cursor 为 null。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectList {
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub enabled: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryGet {
+    pub project_id: String,
+    pub run_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub work_item_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub candidate_sha: Option<String>,
+    pub kind: Option<EvidenceKind>,
+    pub verification: Option<EvidenceVerification>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionList {
+    pub project_id: String,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub work_item_id: Option<String>,
+    pub run_id: Option<String>,
+    pub state: Option<ExecutionState>,
+    pub phase: Option<WorkPhase>,
+}
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
     use super::*;
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PagePosition {
+        pub time: i64,
+        pub id: String,
+    }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct DeliveryRow {
         pub id: String,

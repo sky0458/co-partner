@@ -3956,6 +3956,169 @@ impl ControlDomain {
         })
     }
 
+    pub async fn project_list(
+        &self,
+        actor: &AuthContext,
+        input: ProjectList,
+    ) -> ControlResult<ListPage<Project>> {
+        let mut tx = self.store.begin_read().await?;
+        authenticate(&mut *tx, actor).await?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "project_list",
+            &input.enabled,
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .projects_page(
+                &actor.principal_id,
+                input.enabled,
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            project_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn delivery_get(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryGet,
+    ) -> ControlResult<ListPage<Delivery>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        tx.run_by_id(&input.project_id, &input.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "delivery_get",
+            &(&input.project_id, &input.run_id),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .deliveries_page(
+                &input.project_id,
+                &input.run_id,
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            delivery_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn evidence_list(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceList,
+    ) -> ControlResult<ListPage<Evidence>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let kind = input.kind.map(enum_text).transpose()?;
+        let verification = input.verification.map(enum_text).transpose()?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "evidence_list",
+            &(
+                &input.project_id,
+                &input.work_item_id,
+                &input.execution_id,
+                &input.candidate_sha,
+                &kind,
+                &verification,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .evidence_page(
+                &input,
+                kind.as_deref(),
+                verification.as_deref(),
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.created_at_ms,
+                id: r.id.clone(),
+            },
+            evidence_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub async fn execution_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionList,
+    ) -> ControlResult<ListPage<Execution>> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, &input.project_id, &[]).await?;
+        let state = input.state.map(enum_text).transpose()?;
+        let phase = input.phase.map(enum_text).transpose()?;
+        let cursor = CursorPage::new(
+            &mut *tx,
+            actor,
+            "execution_list",
+            &(
+                &input.project_id,
+                &input.work_item_id,
+                &input.run_id,
+                &state,
+                &phase,
+            ),
+            input.limit,
+            input.cursor.as_deref(),
+        )
+        .await?;
+        let rows = tx
+            .executions_page(
+                &input,
+                state.as_deref(),
+                phase.as_deref(),
+                &cursor.position,
+                cursor.limit + 1,
+            )
+            .await?;
+        let result = cursor.finish(
+            rows,
+            |r| PagePosition {
+                time: r.leased_at_ms,
+                id: r.id.clone(),
+            },
+            execution_dto,
+        )?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
     /// Retrieve current or explicitly requested immutable content and its matching run.
     pub async fn requirement_get(
         &self,
@@ -4127,6 +4290,123 @@ async fn revoke_executions(
     }
     Ok(())
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CursorPayload {
+    binding: String,
+    position: PagePosition,
+    expires_ms: i64,
+}
+struct CursorPage {
+    secret: Vec<u8>,
+    binding: String,
+    position: PagePosition,
+    limit: i64,
+    expires_ms: i64,
+}
+impl CursorPage {
+    async fn new<T: Serialize>(
+        tx: &mut dyn ControlTransaction,
+        actor: &AuthContext,
+        tool: &str,
+        filter: &T,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> ControlResult<Self> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use hmac::{Hmac, Mac};
+        let limit = i64::from(limit.unwrap_or(50));
+        if !(1..=100).contains(&limit) {
+            return Err(invalid("limit"));
+        }
+        let secret = tx.cursor_key().await?;
+        if secret.len() != 32 {
+            return Err(internal());
+        }
+        let binding=digest(canonical(&json!({"actor":actor.principal_id,"tool":tool,"filter":filter,"limit":limit,"sort":"time-id-asc-v1"}))?.as_bytes());
+        let now = Utc::now().timestamp_millis();
+        let (position, expires_ms) = if let Some(raw) = cursor {
+            if raw.len() > 4096 {
+                return Err(error(ErrorCode::CursorInvalid, "Invalid cursor."));
+            }
+            let (encoded, tag) = raw
+                .split_once('.')
+                .ok_or_else(|| error(ErrorCode::CursorInvalid, "Invalid cursor."))?;
+            let tag = URL_SAFE_NO_PAD
+                .decode(tag)
+                .map_err(|_| error(ErrorCode::CursorInvalid, "Invalid cursor."))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(&secret).map_err(|_| internal())?;
+            mac.update(encoded.as_bytes());
+            mac.verify_slice(&tag)
+                .map_err(|_| error(ErrorCode::CursorInvalid, "Invalid cursor signature."))?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .map_err(|_| error(ErrorCode::CursorInvalid, "Invalid cursor."))?;
+            let payload: CursorPayload = serde_json::from_slice(&bytes)
+                .map_err(|_| error(ErrorCode::CursorInvalid, "Invalid cursor."))?;
+            if payload.binding != binding {
+                return Err(error(
+                    ErrorCode::CursorInvalid,
+                    "Cursor does not match actor, scope, filters or page size.",
+                ));
+            }
+            if payload.expires_ms <= now {
+                return Err(error(ErrorCode::CursorExpired, "Cursor expired."));
+            }
+            (payload.position, payload.expires_ms)
+        } else {
+            (
+                PagePosition {
+                    time: i64::MIN,
+                    id: String::new(),
+                },
+                now + 600_000,
+            )
+        };
+        Ok(Self {
+            secret,
+            binding,
+            position,
+            limit,
+            expires_ms,
+        })
+    }
+    fn finish<T, R>(
+        self,
+        mut rows: Vec<R>,
+        position: impl Fn(&R) -> PagePosition,
+        dto: impl Fn(&R) -> ControlResult<T>,
+    ) -> ControlResult<ListPage<T>> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use hmac::{Hmac, Mac};
+        let more = rows.len() > self.limit as usize;
+        if more {
+            rows.truncate(self.limit as usize);
+        }
+        let next_cursor = if more {
+            let payload = CursorPayload {
+                binding: self.binding,
+                position: position(rows.last().ok_or_else(internal)?),
+                expires_ms: self.expires_ms,
+            };
+            let encoded = URL_SAFE_NO_PAD.encode(canonical(&payload)?.as_bytes());
+            let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_| internal())?;
+            mac.update(encoded.as_bytes());
+            Some(format!(
+                "{}.{}",
+                encoded,
+                URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+            ))
+        } else {
+            None
+        };
+        Ok(ListPage {
+            items: rows.iter().map(dto).collect::<ControlResult<_>>()?,
+            next_cursor,
+        })
+    }
+}
+
 fn audit_reason(reason: &str) -> Value {
     let normalized = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalized.to_ascii_lowercase();
@@ -4646,24 +4926,9 @@ async fn delivery_gate(tx: &mut dyn ControlTransaction, p: &DeliveryProof) -> Co
     if deps != p.deps {
         return Err(delivery_gate_error("Dependency SHA changed."));
     }
-    let mut evidence = tx
+    let evidence = tx
         .candidate_evidence(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
         .await?;
-    let mut valid = Vec::new();
-    for e in evidence.drain(..) {
-        if let Some(verifier) = e.verified_by.as_ref() {
-            if tx.principal(verifier).await?.is_some_and(|p| p.enabled)
-                && tx
-                    .roles(&project.id, verifier)
-                    .await?
-                    .iter()
-                    .any(|r| r == "VERIFIER")
-            {
-                valid.push(e);
-            }
-        }
-    }
-    let evidence = valid;
     let heads = tx
         .provider_heads(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
         .await?;
