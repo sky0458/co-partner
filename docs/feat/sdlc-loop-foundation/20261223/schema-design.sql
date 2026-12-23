@@ -856,3 +856,14 @@ CREATE INDEX ix_delivery_page ON deliveries(project_id,run_id,created_at_ms,id);
 -- 外部提供方事实全局唯一绑定交付意图；历史事实不允许被另一个项目或授权重复认领。
 -- 字典：全局唯一外部交付事实引用，禁止同一提供方实际操作跨交付意图重复认领
 CREATE UNIQUE INDEX uq_external_delivery_provider_ref ON external_operations(provider_ref) WHERE delivery_id IS NOT NULL AND provider_ref IS NOT NULL;
+-- 字典：全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。
+CREATE TABLE resource_registry (
+    -- 字典：singleton — 固定单例1；约束整库仅有一个当前受信配置代际。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：generation — 受信部署配置代际，正整数且严格单调逐代CAS。
+    generation INTEGER NOT NULL CHECK(generation>0),
+    -- 字典：registry_digest — 规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。
+    registry_digest TEXT NOT NULL CHECK(length(registry_digest)=64),
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL
+) STRICT;

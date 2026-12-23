@@ -58,6 +58,7 @@ pub struct SqliteHealth {
 #[derive(Clone)]
 pub struct SqliteRepository {
     pub(crate) pool: SqlitePool,
+    pub(crate) resource_registry: Option<(i64, String)>,
 }
 
 // Trust boundary for the local process profile; an administrator must create a private
@@ -168,7 +169,10 @@ impl SqliteRepository {
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(options)
             .await?;
-        let repository = Self { pool };
+        let repository = Self {
+            pool,
+            resource_registry: None,
+        };
         // SQLite STRICT requires 3.37+. Check before migration to give a stable startup failure.
         let version = sqlx::query_scalar::<_, String>("SELECT sqlite_version()")
             .fetch_one(&repository.pool)
@@ -182,7 +186,7 @@ impl SqliteRepository {
             return Err(SqliteOpenError::Migration(error));
         }
         let health = repository.health().await?;
-        if health.table_count != 27
+        if health.table_count != 28
             || health.journal_mode != "wal"
             || health.synchronous != 2
             || !health.foreign_keys

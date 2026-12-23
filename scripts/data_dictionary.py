@@ -13,6 +13,7 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "resource_registry":"全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。",
     "cursor_signing": "服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。",
     "principals": "认证主体：由可信认证环境预配，不存储凭据或密码。",
     "executor_profiles": "执行器档案：登记已预配主体的引擎、能力和启用状态，不以模型标签证明身份。",
@@ -42,6 +43,8 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "generation":"受信部署配置代际，正整数且严格单调逐代CAS。",
+    "registry_digest":"规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。",
     "singleton": "单例常量 1；保证同一数据库所有进程使用相同签名密钥。",
     "signing_key": "32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。",
     "id": "服务端生成的规范小写 UUID 主标识。",
@@ -256,6 +259,8 @@ INDEX = {
 def meaning(name, field):
     if field in TIME:
         return TIME[field] + "时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。"
+    if name=="resource_registry" and field=="singleton":
+        return "固定单例1；约束整库仅有一个当前受信配置代际。"
     if field == "id":
         return TABLE[name].split("：", 1)[0] + " UUID；服务端生成规范小写字符串。"
     return FIELD[field]

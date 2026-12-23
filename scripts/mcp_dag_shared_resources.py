@@ -74,11 +74,29 @@ def main():
             return e["id"]
         # No configured global authority, even a valid OWNER policy must not grant the lock.
         claim(EXECUTOR,project,ids["a"],"DEVELOP",False)
-        registry=root/"resources.json";registry.write_text(json.dumps({"global:shared-fixture-target":[projects[0]]}));registry.chmod(0o600)
+        registry=root/"resources.json"
+        def configure(gen,projects):
+            registry.write_text(json.dumps({"generation":gen,"resources":[{"key":"global:shared-fixture-target","projects":projects}]}));registry.chmod(0o600)
+        configure(1,[project])
         os.environ["CO_PARTNER_TRUSTED_RESOURCES_FILE"]=str(registry)
-        claim(EXECUTOR,projects[1],competing,"DEVELOP",False) # project outside trusted allowlist
-        registry.write_text(json.dumps({"global:shared-fixture-target":projects}))
-        claim(EXECUTOR,project,ids["anchor"],"DEVELOP",False) # dependency not complete
+        claim(EXECUTOR,projects[1],competing,"DEVELOP",False)
+        old=client(EXECUTOR)
+        old_req={"project_id":project,"idempotency_key":k(),"work_item_id":ids["a"],"phase":"DEVELOP"}
+        original=old.tool("co_partner_work_item_claim",old_req);assert original["ok"] and original["result"]["claimed"],original
+        a=original["result"]["assignment"]
+        configure(2,projects)
+        with client(EXECUTOR) as current:
+            assert current.tool("co_partner_work_item_claim",old_req)==original
+        stale=old.tool("co_partner_work_item_claim",old_req)
+        assert not stale["ok"] and stale["error"]["code"]=="SERVICE_UNAVAILABLE",stale
+        stale=old.tool("co_partner_execution_heartbeat",{"project_id":project,"idempotency_key":k(),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"heartbeat_seq":"1"})
+        assert not stale["ok"] and stale["error"]["code"]=="SERVICE_UNAVAILABLE",stale
+        old.close()
+        with sqlite3.connect(db) as c:assert c.execute("SELECT generation FROM resource_registry").fetchone()==(2,)
+        claim(EXECUTOR,projects[1],competing,"DEVELOP",False)
+        a_sha,epoch=develop(a,project,"a.txt",base)
+        validate_review(ids["a"],a_sha,epoch,["a"])
+        claim(EXECUTOR,project,ids["anchor"],"DEVELOP",False)
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
         barrier=Barrier(2);keys=[k(),k()]
@@ -88,25 +106,22 @@ def main():
                 barrier.wait(timeout=10)
                 return tool(c,"work_item_claim",{"project_id":proj,"idempotency_key":keys[i],"work_item_id":wi,"phase":"DEVELOP"})
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results=list(pool.map(contend,[(0,project,ids["a"]),(1,projects[1],competing)]))
+            results=list(pool.map(contend,[(0,project,ids["b"]),(1,projects[1],competing)]))
         assert sum(r["claimed"] for r in results)==1,results
         with sqlite3.connect(db) as c:assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE resource_key='global:shared-fixture-target' AND released_at_ms IS NULL").fetchone()[0]==1
         if results[0]["claimed"]:
-            a=results[0]["assignment"]
+            b=results[0]["assignment"]
             claim(EXECUTOR,projects[1],competing,"DEVELOP",False)
-            a_sha,epoch=develop(a,project,"a.txt",base)
+            b_sha,epoch=develop(b,project,"b.txt",base)
             shared,_=claim(EXECUTOR,projects[1],competing,"DEVELOP")
-            claim(EXECUTOR,project,ids["b"],"DEVELOP",False)
             develop(shared,projects[1],"probe.txt",base)
         else:
             shared=results[1]["assignment"]
-            claim(EXECUTOR,project,ids["a"],"DEVELOP",False)
+            claim(EXECUTOR,project,ids["b"],"DEVELOP",False)
             develop(shared,projects[1],"probe.txt",base)
-            a,_=claim(EXECUTOR,project,ids["a"],"DEVELOP")
-            a_sha,epoch=develop(a,project,"a.txt",base)
-        validate_review(ids["a"],a_sha,epoch,["a"])
-        b,_=claim(EXECUTOR,project,ids["b"],"DEVELOP")
-        b_sha,epoch=develop(b,project,"b.txt",base);validate_review(ids["b"],b_sha,epoch,["b"])
+            b,_=claim(EXECUTOR,project,ids["b"],"DEVELOP")
+            b_sha,epoch=develop(b,project,"b.txt",base)
+        validate_review(ids["b"],b_sha,epoch,["b"])
         anchor,_=claim(EXECUTOR,project,ids["anchor"],"DEVELOP")
         assert set(d["sha"] for d in anchor["dependency_outputs"])=={a_sha,b_sha},anchor["dependency_outputs"]
         git("checkout","--detach",base)
@@ -126,5 +141,5 @@ def main():
         with sqlite3.connect(db) as c:
             assert c.execute("SELECT COUNT(*) FROM work_items WHERE project_id=? AND run_id=? AND state='DONE'",(project,one["run"]["id"])).fetchone()[0]==3
             assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==0
-        print("Actual 3-node DAG: independent branch A/B each develop-validate-review DONE, exact dependency SHA merge and allowed anchor delta, stale review fence denied, final real local target DONE; two-project global shared lock excludes simultaneous owners and transfers after release.")
+        print("Actual 3-node DAG: independent branch A/B each develop-validate-review DONE, exact dependency SHA merge and allowed anchor delta, stale review fence denied, final real local target DONE; two-project global lock excludes simultaneous owners/transfers; live old-generation replay+heartbeat rejected and current generation retained valid lease.")
 if __name__=="__main__":main()

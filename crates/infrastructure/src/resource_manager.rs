@@ -1,6 +1,8 @@
 //! Trusted deployment registry of canonical globally shared resource identities.
 //! No aliases or user-created mapping: explicit project allowlist for each stable physical key.
 use co_partner_contracts::v1::{ControlError, ControlResult, ErrorCode};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -8,6 +10,20 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct TrustedResourceManager {
     entries: BTreeMap<String, BTreeSet<String>>,
+    generation: i64,
+    digest: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryFile {
+    generation: i64,
+    resources: Vec<ResourceEntry>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceEntry {
+    key: String,
+    projects: Vec<String>,
 }
 fn invalid() -> ControlError {
     ControlError {
@@ -70,16 +86,21 @@ impl TrustedResourceManager {
         if bytes.len() > 65536 {
             return Err(invalid());
         }
-        let config: BTreeMap<String, Vec<String>> =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        Self::from_config(config)
+        let config: RegistryFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let mut entries = BTreeMap::new();
+        for r in config.resources {
+            if entries.insert(r.key, r.projects).is_some() {
+                return Err(invalid());
+            }
+        }
+        Self::from_config(config.generation, entries)
     }
     #[cfg(not(target_os = "linux"))]
     pub fn load(_: &Path) -> ControlResult<Self> {
         Err(invalid())
     }
-    fn from_config(config: BTreeMap<String, Vec<String>>) -> ControlResult<Self> {
-        if config.is_empty() || config.len() > 256 {
+    fn from_config(generation: i64, config: BTreeMap<String, Vec<String>>) -> ControlResult<Self> {
+        if generation <= 0 || config.len() > 256 {
             return Err(invalid());
         }
         let mut entries = BTreeMap::new();
@@ -95,7 +116,17 @@ impl TrustedResourceManager {
             }
             entries.insert(key, ids);
         }
-        Ok(Self { entries })
+        let digest = hex::encode(Sha256::digest(
+            serde_json::to_vec(&entries).map_err(|_| invalid())?,
+        ));
+        Ok(Self {
+            entries,
+            generation,
+            digest,
+        })
+    }
+    pub fn identity(&self) -> (i64, String) {
+        (self.generation, self.digest.clone())
     }
     pub fn permits(&self, project: &str, key: &str) -> bool {
         self.entries
@@ -111,10 +142,10 @@ mod tests {
         let a = "00000000-0000-4000-8000-000000000001";
         let b = "00000000-0000-4000-8000-000000000002";
         let c = "00000000-0000-4000-8000-000000000003";
-        let manager = TrustedResourceManager::from_config(BTreeMap::from([(
-            "global:shared-target".into(),
-            vec![a.into(), b.into()],
-        )]))
+        let manager = TrustedResourceManager::from_config(
+            1,
+            BTreeMap::from([("global:shared-target".into(), vec![a.into(), b.into()])]),
+        )
         .unwrap();
         assert!(
             manager.permits(a, "global:shared-target")
@@ -125,10 +156,10 @@ mod tests {
                 && !manager.permits(a, "global:other")
                 && !manager.permits(a, "global:SHARED-TARGET")
         );
-        assert!(TrustedResourceManager::from_config(BTreeMap::from([(
-            "global:shared-target".into(),
-            vec!["invalid".into()]
-        )]))
+        assert!(TrustedResourceManager::from_config(
+            1,
+            BTreeMap::from([("global:shared-target".into(), vec!["invalid".into()])])
+        )
         .is_err());
     }
 }

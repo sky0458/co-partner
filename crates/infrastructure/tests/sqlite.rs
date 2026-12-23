@@ -22,7 +22,7 @@ async fn migrates_file_and_reopens() {
     let path = dir.path().join("co-partner.db");
     let store = SqliteRepository::open(&path).await.unwrap();
     let health = store.health().await.unwrap();
-    assert_eq!(health.table_count, 27);
+    assert_eq!(health.table_count, 28);
     assert_eq!(health.journal_mode, "wal");
     assert_eq!(health.synchronous, 2);
     assert!(health.foreign_keys);
@@ -252,6 +252,51 @@ async fn upgrades_initial_migration_without_rewriting_history() {
     assert_eq!(count, 0);
     old.close().await;
     let upgraded = SqliteRepository::open(&path).await.unwrap();
-    assert_eq!(upgraded.health().await.unwrap().table_count, 27);
+    assert_eq!(upgraded.health().await.unwrap().table_count, 28);
     upgraded.close().await;
+}
+
+#[tokio::test]
+async fn resource_registry_generation_is_durable_and_fences_stale_instances() {
+    use co_partner_infrastructure::ControlStore;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let db = dir.path().join("registry.sqlite");
+    let mut old = SqliteRepository::open(&db).await.unwrap();
+    let first = (1, "a".repeat(64));
+    old.configure_resource_registry(Some(first.clone()))
+        .await
+        .unwrap();
+    let tx = old.begin_read().await.unwrap();
+    tx.commit().await.unwrap();
+    let mut new = SqliteRepository::open(&db).await.unwrap();
+    assert!(new.configure_resource_registry(None).await.is_err());
+    assert!(new
+        .configure_resource_registry(Some((1, "b".repeat(64))))
+        .await
+        .is_err());
+    assert!(new
+        .configure_resource_registry(Some((3, "b".repeat(64))))
+        .await
+        .is_err());
+    new.configure_resource_registry(Some((2, "b".repeat(64))))
+        .await
+        .unwrap();
+    assert!(old.begin_read().await.is_err());
+    assert!(old.begin_write().await.is_err());
+    assert!(old.configure_resource_registry(Some(first)).await.is_err());
+    let tx = new.begin_write().await.unwrap();
+    tx.commit().await.unwrap();
+    new.close().await;
+    old.close().await;
+    let mut reopened = SqliteRepository::open(&db).await.unwrap();
+    reopened
+        .configure_resource_registry(Some((2, "b".repeat(64))))
+        .await
+        .unwrap();
+    let tx = reopened.begin_read().await.unwrap();
+    tx.commit().await.unwrap();
 }

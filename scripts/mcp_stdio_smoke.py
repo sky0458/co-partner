@@ -630,6 +630,8 @@ def main():
                         assert accepted["ok"] and accepted["result"]["run"]["state"]=="DONE",accepted
                     with sqlite3.connect(db) as observer:
                         assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_FACT_RECORDED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                        assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_DELIVERY_OBSERVED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                        assert observer.execute("SELECT COUNT(*) FROM idempotency_receipts WHERE project_id=? AND tool_name='co_partner_delivery_confirm' AND idempotency_key=?",(project,confirm["idempotency_key"])).fetchone()[0]==1
                     assert owner.tool("co_partner_delivery_confirm",confirm)==accepted
                     print("Actual confirm process killed after independent fact commit but before settlement; persistent fact recovered, accepted once, original receipt replayed.")
                     return
@@ -645,6 +647,8 @@ def main():
                     assert both[0]==both[1] and both[0]["ok"] and both[0]["result"]["run"]["state"]=="DONE",both
                     with sqlite3.connect(db) as observer:
                         assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_FACT_RECORDED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                        assert observer.execute("SELECT COUNT(*) FROM audit_events WHERE aggregate_id=? AND event_type='EXTERNAL_DELIVERY_OBSERVED'",(confirm["delivery_id"],)).fetchone()[0]==1
+                        assert observer.execute("SELECT COUNT(*) FROM idempotency_receipts WHERE project_id=? AND tool_name='co_partner_delivery_confirm' AND idempotency_key=?",(project,confirm["idempotency_key"])).fetchone()[0]==1
                     print("Two independent MCP confirm processes raced same key; both returned exact original receipt, one external fact and one accepted delivery.")
                     return
                 if args.external_cancel_effect:
@@ -684,6 +688,10 @@ def main():
                         recovered=backup.tool("co_partner_evidence_attest",{**primary_attest,"idempotency_key":key(904),"source_check_ref":"external-recovery"})
                         assert recovered["ok"],recovered
                     if args.external_cancel_pending:
+                        current=owner.tool("co_partner_project_get",{"project_id":project})["result"]
+                        revised=current["policy"]["policy"];revised["resource_policy"]["exclusive_keys"]=["project:pending-review-probe"]
+                        changed=owner.tool("co_partner_project_policy_update",{"project_id":project,"idempotency_key":key(939),"expected_revision":current["project"]["revision"],"policy":revised,"reason":"maintenance"})
+                        assert changed["ok"],changed
                         with Client(binary,db,REVIEWER2,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer:
                             active=reviewer.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(940),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
                             assert active["ok"] and active["result"]["claimed"],active
@@ -694,12 +702,14 @@ def main():
                         observed=owner.tool("co_partner_delivery_confirm",{**confirm,"idempotency_key":key(942),"expected_revision":row["revision"],"evidence_ids":[recovered["result"]["id"]]})
                         assert observed["ok"] and observed["result"]["delivery"]["state"]=="CANCELLED" and observed["result"]["run"]["state"]=="CANCELLING",observed
                         with sqlite3.connect(db) as dbconn:assert dbconn.execute("SELECT state FROM external_operations WHERE delivery_id=?",(confirm["delivery_id"],)).fetchone()==("SUCCEEDED",)
+                        with sqlite3.connect(db) as dbconn:assert dbconn.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(running["id"],)).fetchone()[0]==1
                         stop=owner.tool("co_partner_evidence_attest",{"project_id":project,"idempotency_key":key(943),"run_id":run_id,"work_item_id":val2["work_item"]["id"],"execution_id":running["id"],"candidate_epoch":running["candidate_epoch"],"candidate_sha":fixed_candidate,"kind":"RECONCILIATION","source":"MANUAL_ATTEST","conclusion":"PASS","source_check_ref":"STOPPED","reason":"maintenance"})
                         assert stop["ok"],stop
                         rec={"project_id":project,"idempotency_key":key(944),"execution_id":running["id"],"outcome":"STOPPED","evidence_ids":[stop["result"]["id"]],"reason":"maintenance"}
                         reconciled=owner.tool("co_partner_execution_reconcile",rec)
                         assert reconciled["ok"] and reconciled["result"]["run"]["state"]=="CANCELLED",reconciled
                         assert owner.tool("co_partner_execution_reconcile",rec)==reconciled
+                        with sqlite3.connect(db) as dbconn:assert dbconn.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(running["id"],)).fetchone()[0]==0
                         print("External effect terminal CANCELLED with factual SUCCEEDED; pending revoked review retained CANCELLING until independent stop reconciliation, then run CANCELLED.")
                         return
                     for n,ident in enumerate((VALIDATOR,REVIEWER2)):

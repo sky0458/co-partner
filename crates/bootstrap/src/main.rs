@@ -15,9 +15,21 @@ async fn main() {
 }
 async fn start() -> Result<(), String> {
     let invocation = parse_local_invocation()?;
-    let repository = SqliteRepository::open(&invocation.database_path)
+    let mut repository = SqliteRepository::open(&invocation.database_path)
         .await
         .map_err(|_| "SQLite startup/migration/health failed.")?;
+    let resources = if let Some(path) = invocation.trusted_resources_file.as_ref() {
+        Some(Arc::new(
+            co_partner_infrastructure::TrustedResourceManager::load(path)
+                .map_err(|_| "Trusted resource registry rejected.")?,
+        ))
+    } else {
+        None
+    };
+    repository
+        .configure_resource_registry(resources.as_ref().map(|m| m.identity()))
+        .await
+        .map_err(|_| "Trusted resource registry generation rejected.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
     if let Some((url, checkout)) = invocation.trusted_git.as_ref() {
         let git = Arc::new(
@@ -53,11 +65,8 @@ async fn start() -> Result<(), String> {
                 .map_err(|_| "Trusted GitHub delivery provider setup rejected.")?,
         ));
     }
-    if let Some(path) = invocation.trusted_resources_file.as_ref() {
-        domain = domain.with_trusted_resources(Arc::new(
-            co_partner_infrastructure::TrustedResourceManager::load(path)
-                .map_err(|_| "Trusted resource registry rejected.")?,
-        ));
+    if let Some(resources) = resources {
+        domain = domain.with_trusted_resources(resources);
     }
     let service = ControlService::new(domain);
     let result = run_local(invocation, service).await;

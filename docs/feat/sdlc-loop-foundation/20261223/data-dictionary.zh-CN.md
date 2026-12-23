@@ -2,6 +2,34 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+## `resource_registry`
+
+全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 固定单例1；约束整库仅有一个当前受信配置代际。 |
+| `generation` | INTEGER | 否 | — | — | 受信部署配置代际，正整数且严格单调逐代CAS。 |
+| `registry_digest` | TEXT | 否 | — | — | 规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE resource_registry (
+    -- 字典：singleton — 固定单例1；约束整库仅有一个当前受信配置代际。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：generation — 受信部署配置代际，正整数且严格单调逐代CAS。
+    generation INTEGER NOT NULL CHECK(generation>0),
+    -- 字典：registry_digest — 规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。
+    registry_digest TEXT NOT NULL CHECK(length(registry_digest)=64),
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+
 ## `cursor_signing`
 
 服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。

@@ -610,24 +610,97 @@ impl ControlStore for SqliteRepository {
             .await
     }
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
-        Ok(Box::new(SqliteControlTransaction {
-            tx: self.pool.begin().await.map_err(storage)?,
-        }))
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        self.verify_registry(&mut tx).await?;
+        Ok(Box::new(SqliteControlTransaction { tx }))
     }
 
     async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>> {
         // SQLite write ownership must precede reading permissions, receipts and CAS facts.
-        Ok(Box::new(SqliteControlTransaction {
-            tx: self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(storage)?,
-        }))
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.verify_registry(&mut tx).await?;
+        Ok(Box::new(SqliteControlTransaction { tx }))
     }
 }
 
 impl SqliteRepository {
+    fn registry_error() -> ControlError {
+        ControlError{code:ErrorCode::ServiceUnavailable,message:"Trusted resource registry generation changed; restart with current deployment configuration.".into(),retryable:false,details:Default::default()}
+    }
+    async fn verify_registry(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> ControlResult<()> {
+        let current: Option<(i64, String)> = sqlx::query_as(
+            "SELECT generation,registry_digest FROM resource_registry WHERE singleton=1",
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(storage)?;
+        if current != self.resource_registry {
+            return Err(Self::registry_error());
+        }
+        Ok(())
+    }
+    /// Trusted deployment startup only. Serialize generation changes with business writes.
+    pub async fn configure_resource_registry(
+        &mut self,
+        identity: Option<(i64, String)>,
+    ) -> ControlResult<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let current: Option<(i64, String)> = sqlx::query_as(
+            "SELECT generation,registry_digest FROM resource_registry WHERE singleton=1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if current == identity {
+            tx.commit().await.map_err(storage)?;
+            self.resource_registry = identity;
+            return Ok(());
+        }
+        let Some((generation, digest)) = identity.as_ref() else {
+            return Err(Self::registry_error());
+        };
+        if *generation <= 0
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(Self::registry_error());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .ok_or_else(Self::registry_error)?;
+        match current {
+            None => {
+                if *generation != 1 {
+                    return Err(Self::registry_error());
+                }
+                sqlx::query("INSERT INTO resource_registry(singleton,generation,registry_digest,updated_at_ms) VALUES(1,?,?,?)").bind(generation).bind(digest).bind(now).execute(&mut *tx).await.map_err(storage)?;
+            }
+            Some((old, old_digest)) => {
+                if old.checked_add(1) != Some(*generation) {
+                    return Err(Self::registry_error());
+                }
+                if sqlx::query("UPDATE resource_registry SET generation=?,registry_digest=?,updated_at_ms=? WHERE singleton=1 AND generation=? AND registry_digest=?").bind(generation).bind(digest).bind(now).bind(old).bind(old_digest).execute(&mut *tx).await.map_err(storage)?.rows_affected()!=1{return Err(Self::registry_error());}
+            }
+        }
+        tx.commit().await.map_err(storage)?;
+        self.resource_registry = identity;
+        Ok(())
+    }
     /// Provision an explicit human identity through a trusted local bootstrap boundary.
     /// Never exposed as an MCP tool; a preexisting issuer/subject cannot be silently replaced.
     pub async fn provision_human(
