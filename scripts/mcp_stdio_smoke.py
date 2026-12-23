@@ -15,7 +15,7 @@ EXECUTOR = "00000000-0000-4000-8000-000000000005"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
          "co_partner_requirement_update", "co_partner_requirement_get",
-         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat"}
+         "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report"}
 
 class Client:
     validators = {}
@@ -274,13 +274,41 @@ def main():
             assert stale["error"]["code"]=="STALE_FENCE"
             busy=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(16)})
             assert busy["ok"] and not busy["result"]["claimed"]
+        # Another independent item proves successful real candidate report without losing
+        # the first item's live lease used by the revocation test.
+        with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
+            third=owner.tool("co_partner_requirement_create",{**content,"idempotency_key":key(21),"external_ref":"wire-report"})
+            assert third["ok"]
+            frozen=owner.tool("co_partner_requirement_activate",{"project_id":project,"idempotency_key":key(22),
+                "expected_revision":"1","requirement_id":third["result"]["requirement"]["id"],"version":"1","base_sha":base})
+            assert frozen["ok"]
+        with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            next_claim=worker.tool("co_partner_work_item_claim",{**claim,"idempotency_key":key(23),"work_item_id":frozen["result"]["work_items"][0]["id"]})
+            assert next_claim["ok"] and next_claim["result"]["claimed"],next_claim
+            report_assignment=next_claim["result"]["assignment"]
+            report={"project_id":project,"idempotency_key":key(24),"execution_id":report_assignment["execution"]["id"],
+                    "fence":"1","outcome":"SUCCEEDED","summary":"completed","candidate_sha":"f"*40}
+            assert worker.tool("co_partner_execution_report",report)["error"]["code"]=="EVIDENCE_UNVERIFIED"
+            git("checkout","--detach",base)
+            (repo/"change.txt").write_text("fixture change")
+            git("add","change.txt")
+            git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-m","candidate")
+            candidate=git("rev-parse","HEAD")
+            git("update-ref",report_assignment["workspace_spec"]["work_ref"],candidate)
+            report["candidate_sha"]=candidate
+            done=worker.tool("co_partner_execution_report",report)
+            assert done["ok"] and done["result"]["work_item"]["phase"]=="VALIDATE",done
+            assert done["result"]["work_item"]["candidate_sha"]==candidate
+            assert worker.tool("co_partner_execution_report",report)==done
+        with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
+            assert worker.tool("co_partner_execution_report",report)==done
         with Client(binary,db,OWNER) as owner:
             revoked=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":EXECUTOR,"idempotency_key":key(17),"expected_revision":"5","roles":[],"enabled":False,"reason":"security incident"})
             assert revoked["ok"],revoked
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
             assert not worker.tool("co_partner_work_item_claim",claim)["ok"]
             assert not worker.tool("co_partner_execution_heartbeat",{**heartbeat,"idempotency_key":key(20),"heartbeat_seq":"2"})["ok"]
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 12 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 13 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

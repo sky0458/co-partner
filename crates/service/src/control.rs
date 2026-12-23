@@ -97,6 +97,13 @@ impl ControlService {
     ) -> ControlResult<ApiSuccess<Execution>> {
         self.domain.execution_heartbeat(actor, input).await
     }
+    pub async fn execution_report(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionReport,
+    ) -> ControlResult<ApiSuccess<ExecutionReportResult>> {
+        self.domain.execution_report(actor, input).await
+    }
     pub async fn requirement_get(
         &self,
         actor: &AuthContext,

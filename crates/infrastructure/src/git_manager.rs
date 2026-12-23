@@ -10,6 +10,14 @@ pub struct BaseProof {
     pub base_sha: String,
     pub target_sha: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateProof {
+    pub base_sha: String,
+    pub candidate_sha: String,
+    pub work_ref: String,
+    pub dependency_shas: Vec<String>,
+    pub changed_paths: Vec<String>,
+}
 #[async_trait]
 pub trait TrustedGit: Send + Sync {
     async fn verify_base(
@@ -18,6 +26,17 @@ pub trait TrustedGit: Send + Sync {
         target_ref: &str,
         base: &str,
     ) -> ControlResult<BaseProof>;
+    async fn verify_candidate(
+        &self,
+        _repository: &str,
+        _target_ref: &str,
+        _base: &str,
+        _work_ref: &str,
+        _candidate: &str,
+        _dependencies: &[String],
+    ) -> ControlResult<CandidateProof> {
+        Err(unverified())
+    }
 }
 #[derive(Clone)]
 pub struct LocalGitManager {
@@ -69,6 +88,9 @@ fn validate_checkout(path: &std::path::Path) -> ControlResult<()> {
         if !(m.uid() == uid || m.uid() == 0) || m.mode() & 0o022 != 0 {
             return Err(unverified());
         }
+        if file.extension().is_some_and(|ext| ext == "promisor") {
+            return Err(unverified());
+        }
         if m.is_dir() {
             for entry in fs::read_dir(file).map_err(|_| unverified())? {
                 pending.push(entry.map_err(|_| unverified())?.path());
@@ -106,7 +128,7 @@ impl LocalGitManager {
             slots: Arc::new(Semaphore::new(4)),
         })
     }
-    async fn git(&self, args: &[&str]) -> ControlResult<String> {
+    async fn git_raw(&self, args: &[&str]) -> ControlResult<Vec<u8>> {
         let mut command = Command::new("/usr/bin/git");
         command
             .env_clear()
@@ -117,6 +139,8 @@ impl LocalGitManager {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .arg("--no-replace-objects")
             .arg("-C")
             .arg(&self.checkout)
@@ -150,7 +174,10 @@ impl LocalGitManager {
         if !result.2.success() || out.len() > 8192 || err.len() > 4096 {
             return Err(unverified());
         }
-        Ok(String::from_utf8(out)
+        Ok(out)
+    }
+    async fn git(&self, args: &[&str]) -> ControlResult<String> {
+        Ok(String::from_utf8(self.git_raw(args).await?)
             .map_err(|_| unverified())?
             .trim()
             .into())
@@ -177,6 +204,16 @@ impl TrustedGit for LocalGitManager {
             tokio::task::spawn_blocking(move || validate_checkout(&trusted))
                 .await
                 .map_err(|_| unverified())??;
+            let config = self
+                .git(&["config", "--local", "--no-includes", "--list"])
+                .await?;
+            if config.lines().any(|line| {
+                let k = line.split_once('=').map_or(line, |(k, _)| k);
+                k.eq_ignore_ascii_case("extensions.partialclone")
+                    || k.starts_with("remote.") && k.ends_with(".promisor")
+            }) {
+                return Err(unverified());
+            }
             let actual = self.git(&["rev-parse", "--show-toplevel"]).await?;
             if std::path::Path::new(&actual) != self.checkout {
                 return Err(unverified());
@@ -231,6 +268,95 @@ impl TrustedGit for LocalGitManager {
             Ok(BaseProof {
                 base_sha: base.into(),
                 target_sha: target,
+            })
+        })
+        .await
+        .map_err(|_| unverified())?
+    }
+    async fn verify_candidate(
+        &self,
+        repository: &str,
+        target_ref: &str,
+        base: &str,
+        work_ref: &str,
+        candidate: &str,
+        dependencies: &[String],
+    ) -> ControlResult<CandidateProof> {
+        if !work_ref.starts_with("refs/heads/co-partner/")
+            || !oid(candidate)
+            || base.len() != candidate.len()
+            || dependencies
+                .iter()
+                .any(|d| !oid(d) || d.len() != candidate.len())
+        {
+            return Err(unverified());
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            self.verify_base(repository, target_ref, base).await?;
+            let _slot = self.slots.acquire().await.map_err(|_| unverified())?;
+            if self
+                .git(&["show-ref", "--verify", "--hash", work_ref])
+                .await?
+                != candidate
+                || self.git(&["cat-file", "-t", candidate]).await? != "commit"
+            {
+                return Err(unverified());
+            }
+            self.git(&["merge-base", "--is-ancestor", base, candidate])
+                .await?;
+            for predecessor in dependencies {
+                if self.git(&["cat-file", "-t", predecessor]).await? != "commit" {
+                    return Err(unverified());
+                }
+                self.git(&["merge-base", "--is-ancestor", predecessor, candidate])
+                    .await?;
+            }
+            let changes = self
+                .git_raw(&[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    base,
+                    candidate,
+                    "--",
+                ])
+                .await?;
+            if !changes.is_empty() && changes.last() != Some(&0) {
+                return Err(unverified());
+            }
+            let mut paths = Vec::new();
+            for value in changes
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+            {
+                paths.push(String::from_utf8(value.to_vec()).map_err(|_| unverified())?);
+            }
+            if self
+                .git(&["show-ref", "--verify", "--hash", work_ref])
+                .await?
+                != candidate
+                || self
+                    .git(&[
+                        "config",
+                        "--local",
+                        "--no-includes",
+                        "--get-all",
+                        "remote.origin.url",
+                    ])
+                    .await?
+                    != repository
+            {
+                return Err(unverified());
+            }
+            Ok(CandidateProof {
+                base_sha: base.into(),
+                candidate_sha: candidate.into(),
+                work_ref: work_ref.into(),
+                dependency_shas: dependencies.to_vec(),
+                changed_paths: paths,
             })
         })
         .await

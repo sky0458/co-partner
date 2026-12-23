@@ -104,6 +104,7 @@ pub trait ControlTransaction: Send {
         item: Option<&str>,
         phase: Option<&str>,
         now: i64,
+        after: Option<&ClaimPosition>,
     ) -> ControlResult<Vec<WorkRow>>;
     async fn work_row(&mut self, project: &str, item: &str) -> ControlResult<Option<WorkRow>>;
     async fn run_by_id(&mut self, project: &str, run: &str) -> ControlResult<Option<RunRow>>;
@@ -120,6 +121,26 @@ pub trait ControlTransaction: Send {
     ) -> ControlResult<Vec<(String, String, i64)>>;
     async fn live_count(&mut self, project: &str) -> ControlResult<i64>;
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool>;
+    async fn insert_candidate(&mut self, row: &CandidateRow) -> ControlResult<()>;
+    async fn end_execution(&mut self, row: &ExecutionRow) -> ControlResult<bool>;
+    async fn update_reported_work(
+        &mut self,
+        row: &WorkRow,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn release_execution_resources(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+        reason: &str,
+    ) -> ControlResult<()>;
+    async fn pending_external_operations(
+        &mut self,
+        project: &str,
+        execution: &str,
+    ) -> ControlResult<i64>;
     async fn renew_execution(
         &mut self,
         row: &ExecutionRow,
@@ -454,7 +475,8 @@ fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
         candidate_sha,
         fence_seq,
         revision,
-        available_at_ms
+        available_at_ms,
+        created_at_ms
     )
 }
 fn execution_record(row: SqliteRow) -> ControlResult<ExecutionRow> {
@@ -712,9 +734,10 @@ impl ControlTransaction for SqliteControlTransaction {
         item: Option<&str>,
         phase: Option<&str>,
         now: i64,
+        after: Option<&ClaimPosition>,
     ) -> ControlResult<Vec<WorkRow>> {
-        sqlx::query("SELECT w.* FROM work_items w JOIN requirement_runs r ON r.project_id=w.project_id AND r.id=w.run_id WHERE w.project_id=? AND (? IS NULL OR w.id=?) AND (? IS NULL OR w.phase=?) AND w.state IN ('QUEUED','RETRY_WAIT') AND w.available_at_ms<=? AND r.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_item_dependencies d JOIN work_items p ON p.project_id=d.project_id AND p.run_id=d.run_id AND p.id=d.depends_on_id WHERE d.project_id=w.project_id AND d.run_id=w.run_id AND d.work_item_id=w.id AND p.state<>'DONE') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.project_id=w.project_id AND e.work_item_id=w.id AND (e.state IN ('LEASED','RUNNING') OR e.reconciliation_state='PENDING')) ORDER BY w.priority DESC,w.available_at_ms,w.created_at_ms,w.id LIMIT 100")
-            .bind(project).bind(item).bind(item).bind(phase).bind(phase).bind(now).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(work_record).collect()
+        sqlx::query("SELECT w.* FROM work_items w JOIN requirement_runs r ON r.project_id=w.project_id AND r.id=w.run_id WHERE w.project_id=? AND (? IS NULL OR w.id=?) AND (? IS NULL OR w.phase=?) AND w.state IN ('QUEUED','RETRY_WAIT') AND w.available_at_ms<=? AND r.state='ACTIVE' AND (? IS NULL OR (-w.priority,w.available_at_ms,w.created_at_ms,w.id) > (?,?,?,?)) AND NOT EXISTS(SELECT 1 FROM work_item_dependencies d JOIN work_items p ON p.project_id=d.project_id AND p.run_id=d.run_id AND p.id=d.depends_on_id WHERE d.project_id=w.project_id AND d.run_id=w.run_id AND d.work_item_id=w.id AND p.state<>'DONE') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.project_id=w.project_id AND e.work_item_id=w.id AND (e.state IN ('LEASED','RUNNING') OR e.reconciliation_state='PENDING')) ORDER BY w.priority DESC,w.available_at_ms,w.created_at_ms,w.id LIMIT 100")
+            .bind(project).bind(item).bind(item).bind(phase).bind(phase).bind(now).bind(after.map(|a|a.id.as_str())).bind(after.map(|a|-a.priority)).bind(after.map(|a|a.available_at_ms)).bind(after.map(|a|a.created_at_ms)).bind(after.map(|a|a.id.as_str())).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(work_record).collect()
     }
     async fn work_row(&mut self, project: &str, item: &str) -> ControlResult<Option<WorkRow>> {
         sqlx::query("SELECT * FROM work_items WHERE project_id=? AND id=?")
@@ -762,6 +785,38 @@ impl ControlTransaction for SqliteControlTransaction {
     }
     async fn resource_occupied(&mut self, key: &str) -> ControlResult<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resource_reservations WHERE resource_key=? AND released_at_ms IS NULL)").bind(key).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn insert_candidate(&mut self, r: &CandidateRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO candidates(project_id,work_item_id,epoch,sha,development_execution_id,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(r.epoch).bind(&r.sha).bind(&r.development_execution_id).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn end_execution(&mut self, r: &ExecutionRow) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE executions SET state=?,candidate_epoch=?,candidate_sha=?,external_ref=?,outcome_code=?,summary=?,ended_at_ms=?,reconciliation_state=? WHERE project_id=? AND id=? AND fence=? AND state IN ('LEASED','RUNNING')").bind(&r.state).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.external_ref).bind(&r.outcome_code).bind(&r.summary).bind(r.ended_at_ms).bind(&r.reconciliation_state).bind(&r.project_id).bind(&r.id).bind(r.fence).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn update_reported_work(
+        &mut self,
+        r: &WorkRow,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE work_items SET phase=?,state=?,block_reason=?,candidate_epoch=?,candidate_sha=?,fence_seq=?,revision=?,available_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='RUNNING'").bind(&r.phase).bind(&r.state).bind(&r.block_reason).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(r.fence_seq).bind(r.revision).bind(r.available_at_ms).bind(now).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn release_execution_resources(
+        &mut self,
+        project: &str,
+        execution: &str,
+        now: i64,
+        reason: &str,
+    ) -> ControlResult<()> {
+        sqlx::query("UPDATE resource_reservations SET released_at_ms=?,release_reason=? WHERE project_id=? AND execution_id=? AND released_at_ms IS NULL").bind(now).bind(reason).bind(project).bind(execution).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn pending_external_operations(
+        &mut self,
+        project: &str,
+        execution: &str,
+    ) -> ControlResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM external_operations WHERE project_id=? AND execution_id=? AND state IN ('INTENDED','SENT','UNKNOWN')").bind(project).bind(execution).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn renew_execution(
         &mut self,

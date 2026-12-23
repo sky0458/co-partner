@@ -1688,6 +1688,309 @@ async fn actual_live_profile_and_policy_revocation_and_current_resource() {
 }
 
 #[tokio::test]
+async fn report_develop_success_requires_real_scoped_candidate() {
+    const EXECUTOR: &str = "00000000-0000-4000-8000-000000000005";
+    let (dir, _store, domain) = fixture().await;
+    let repo = private_test_dir();
+    let path = repo.path();
+    fn git(path: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+    git(path, &["init", "--initial-branch=main"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(path, &["rev-parse", "HEAD"]);
+    let mut p = project_command(700);
+    p.policy.allowed_paths = vec!["src/**".into()];
+    p.policy.resource_policy.exclusive_keys = vec!["project:report-test".into()];
+    git(path, &["remote", "add", "origin", &p.repository_url]);
+    let domain = domain.with_trusted_git(Arc::new(
+        co_partner_infrastructure::LocalGitManager::new(p.repository_url.clone(), path.into())
+            .unwrap(),
+    ));
+    domain
+        .provision_local_executor(LocalExecutor {
+            id: EXECUTOR.into(),
+            issuer: "test-issuer".into(),
+            subject: "report-worker".into(),
+            display_name: "report-worker".into(),
+        })
+        .await
+        .unwrap();
+    domain
+        .executor_register(
+            &auth(ADMIN, true),
+            ExecutorRegister {
+                principal_id: EXECUTOR.into(),
+                idempotency_key: key(701),
+                engine: "test-engine".into(),
+                model_label: None,
+                capabilities: vec!["develop".into()],
+                enabled: true,
+                expected_revision: None,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let project = domain
+        .project_register(&auth(ADMIN, true), p)
+        .await
+        .unwrap()
+        .result
+        .project;
+    domain
+        .project_member_set(
+            &auth(OWNER, false),
+            ProjectMemberSet {
+                project_id: project.id.clone(),
+                idempotency_key: key(702),
+                expected_revision: "1".into(),
+                principal_id: EXECUTOR.into(),
+                roles: vec![ProjectRole::Developer],
+                enabled: true,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let req = domain
+        .requirement_create(&auth(OWNER, false), requirement_command(&project.id, 703))
+        .await
+        .unwrap()
+        .result
+        .requirement;
+    let activated = domain
+        .requirement_activate(
+            &auth(OWNER, false),
+            RequirementActivate {
+                project_id: project.id.clone(),
+                idempotency_key: key(704),
+                expected_revision: "1".into(),
+                requirement_id: req.id,
+                version: "1".into(),
+                base_sha: base.clone(),
+                plan: None,
+                rerun_from: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let claim = domain
+        .work_item_claim(
+            &auth(EXECUTOR, false),
+            WorkItemClaim {
+                project_id: project.id.clone(),
+                idempotency_key: key(705),
+                work_item_id: Some(activated.work_items[0].id.clone()),
+                phase: None,
+                capabilities: None,
+                lease_seconds: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let assignment = match claim {
+        ClaimResult::Claimed { assignment, .. } => assignment,
+        _ => panic!("claim required"),
+    };
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+    )
+    .await
+    .unwrap();
+    let occupied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL").bind(&assignment.execution.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(occupied, 1);
+    let report = ExecutionReport {
+        project_id: project.id.clone(),
+        idempotency_key: key(706),
+        execution_id: assignment.execution.id.clone(),
+        fence: assignment.execution.fence.clone(),
+        outcome: ReportOutcome::Succeeded,
+        summary: "completed".into(),
+        external_ref: None,
+        candidate_sha: Some("f".repeat(40)),
+        evidence_ids: vec![],
+        failure_code: None,
+        decision_request: None,
+    };
+    assert_eq!(
+        domain
+            .execution_report(&auth(EXECUTOR, false), report.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::EvidenceUnverified
+    );
+    git(path, &["checkout", "--detach", &base]);
+    std::fs::write(path.join("outside.txt"), "outside").unwrap();
+    git(path, &["add", "outside.txt"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "outside",
+        ],
+    );
+    let outside = git(path, &["rev-parse", "HEAD"]);
+    git(
+        path,
+        &["update-ref", &assignment.workspace_spec.work_ref, &outside],
+    );
+    assert_eq!(
+        domain
+            .execution_report(
+                &auth(EXECUTOR, false),
+                ExecutionReport {
+                    candidate_sha: Some(outside),
+                    ..report.clone()
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::CandidateMismatch
+    );
+    git(path, &["checkout", "--detach", &base]);
+    std::fs::create_dir(path.join("src")).unwrap();
+    std::fs::write(path.join("src/good.rs"), "// change").unwrap();
+    git(path, &["add", "src/good.rs"]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "within",
+        ],
+    );
+    let good = git(path, &["rev-parse", "HEAD"]);
+    git(
+        path,
+        &["update-ref", &assignment.workspace_spec.work_ref, &good],
+    );
+    let report = ExecutionReport {
+        candidate_sha: Some(good.clone()),
+        ..report
+    };
+    let reported = domain
+        .execution_report(&auth(EXECUTOR, false), report.clone())
+        .await
+        .unwrap();
+    assert_eq!(reported.result.work_item.phase, WorkPhase::Validate);
+    assert_eq!(reported.result.work_item.candidate_sha, Some(good));
+    assert_eq!(reported.result.execution.state, ExecutionState::Succeeded);
+    assert_eq!(
+        domain
+            .execution_report(&auth(EXECUTOR, false), report)
+            .await
+            .unwrap(),
+        reported
+    );
+    let occupied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL").bind(&assignment.execution.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(occupied, 0);
+    let req = domain
+        .requirement_create(&auth(OWNER, false), requirement_command(&project.id, 707))
+        .await
+        .unwrap()
+        .result
+        .requirement;
+    let activated = domain
+        .requirement_activate(
+            &auth(OWNER, false),
+            RequirementActivate {
+                project_id: project.id.clone(),
+                idempotency_key: key(708),
+                expected_revision: "1".into(),
+                requirement_id: req.id,
+                version: "1".into(),
+                base_sha: base,
+                plan: None,
+                rerun_from: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let second = domain
+        .work_item_claim(
+            &auth(EXECUTOR, false),
+            WorkItemClaim {
+                project_id: project.id.clone(),
+                idempotency_key: key(709),
+                work_item_id: Some(activated.work_items[0].id.clone()),
+                phase: None,
+                capabilities: None,
+                lease_seconds: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let ClaimResult::Claimed {
+        assignment: second, ..
+    } = second
+    else {
+        panic!("expected new lease");
+    };
+    let pending = domain
+        .execution_report(
+            &auth(EXECUTOR, false),
+            ExecutionReport {
+                project_id: project.id.clone(),
+                idempotency_key: key(710),
+                execution_id: second.execution.id.clone(),
+                fence: second.execution.fence.clone(),
+                outcome: ReportOutcome::Failed,
+                summary: "unknown tool result".into(),
+                external_ref: Some("provider-job-1".into()),
+                candidate_sha: None,
+                evidence_ids: vec![],
+                failure_code: Some(FailureCode::Transient),
+                decision_request: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(pending.work_item.state, WorkState::Blocked);
+    assert_eq!(
+        pending.execution.external_ref.as_deref(),
+        Some("provider-job-1")
+    );
+    let occupied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL").bind(&second.execution.id).fetch_one(&pool).await.unwrap();
+    assert_eq!(occupied, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn manager_proof_must_match_requested_base_and_algorithm() {
     #[derive(Clone)]
     struct WrongManager;
@@ -1749,4 +2052,154 @@ async fn manager_proof_must_match_requested_base_and_algorithm() {
         .await
         .unwrap();
     assert!(current.run.is_none());
+}
+
+#[tokio::test]
+async fn claim_keyset_skips_more_than_one_page_of_ineligible_work() {
+    const EXECUTOR: &str = "00000000-0000-4000-8000-000000000005";
+    let (_dir, _store, domain) = fixture().await;
+    let repo = private_test_dir();
+    fn git(path: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+    git(repo.path(), &["init", "--initial-branch=main"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let base = git(repo.path(), &["rev-parse", "HEAD"]);
+    let p = project_command(800);
+    git(repo.path(), &["remote", "add", "origin", &p.repository_url]);
+    domain
+        .provision_local_executor(LocalExecutor {
+            id: EXECUTOR.into(),
+            issuer: "test-issuer".into(),
+            subject: "paged-worker".into(),
+            display_name: "paged-worker".into(),
+        })
+        .await
+        .unwrap();
+    domain
+        .executor_register(
+            &auth(ADMIN, true),
+            ExecutorRegister {
+                principal_id: EXECUTOR.into(),
+                idempotency_key: key(801),
+                engine: "test-engine".into(),
+                model_label: None,
+                capabilities: vec!["develop".into()],
+                enabled: true,
+                expected_revision: None,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let project = domain
+        .project_register(&auth(ADMIN, true), p.clone())
+        .await
+        .unwrap()
+        .result
+        .project;
+    domain
+        .project_member_set(
+            &auth(OWNER, false),
+            ProjectMemberSet {
+                project_id: project.id.clone(),
+                idempotency_key: key(802),
+                expected_revision: "1".into(),
+                principal_id: EXECUTOR.into(),
+                roles: vec![ProjectRole::Developer],
+                enabled: true,
+                reason: "maintenance".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut low = String::new();
+    for n in 0..102u32 {
+        let mut draft = requirement_command(&project.id, 1000 + n);
+        draft.priority = Some(if n == 101 { 1 } else { 100 });
+        let req = domain
+            .requirement_create(&auth(OWNER, false), draft)
+            .await
+            .unwrap()
+            .result
+            .requirement;
+        let plan = PlanInput {
+            delivery_key: "main".into(),
+            items: vec![PlanItemInput {
+                key: "main".into(),
+                title: "work".into(),
+                instructions: "work".into(),
+                criterion_ids: vec!["criterion-1".into()],
+                depends_on: vec![],
+                required_capabilities: vec![if n == 101 {
+                    "develop".into()
+                } else {
+                    "review".into()
+                }],
+                allowed_paths: vec!["**".into()],
+                resource_keys: vec![],
+            }],
+        };
+        let activated = domain
+            .requirement_activate(
+                &auth(OWNER, false),
+                RequirementActivate {
+                    project_id: project.id.clone(),
+                    idempotency_key: key(2000 + n),
+                    expected_revision: "1".into(),
+                    requirement_id: req.id,
+                    version: "1".into(),
+                    base_sha: base.clone(),
+                    plan: Some(plan),
+                    rerun_from: None,
+                },
+            )
+            .await
+            .unwrap()
+            .result;
+        if n == 101 {
+            low = activated.work_items[0].id.clone();
+        }
+    }
+    let domain = domain.with_trusted_git(Arc::new(
+        co_partner_infrastructure::LocalGitManager::new(p.repository_url, repo.path().into())
+            .unwrap(),
+    ));
+    let result = domain
+        .work_item_claim(
+            &auth(EXECUTOR, false),
+            WorkItemClaim {
+                project_id: project.id,
+                idempotency_key: key(999),
+                work_item_id: None,
+                phase: None,
+                capabilities: None,
+                lease_seconds: None,
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    let ClaimResult::Claimed { assignment, .. } = result else {
+        panic!("eligible work on second page must not starve");
+    };
+    assert_eq!(assignment.work_item.id, low);
 }

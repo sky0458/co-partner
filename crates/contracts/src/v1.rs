@@ -715,6 +715,8 @@ pub struct Assignment {
     pub resolved_decisions: Vec<Value>,
     pub execution: Execution,
     pub workspace_spec: WorkspaceSpec,
+    /// 实际占用资源，包含冻结与当前策略的强制资源合集。
+    pub effective_resource_keys: Vec<String>,
     pub lease_expires_at: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -731,6 +733,58 @@ pub enum ClaimResult {
         reason: String,
         retry_after_ms: u64,
     },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReportOutcome {
+    Succeeded,
+    Failed,
+    Blocked,
+    NeedsInput,
+    Aborted,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FailureCode {
+    Transient,
+    CodeDefect,
+    Fatal,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOption {
+    pub id: String,
+    pub label: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRequest {
+    pub question: String,
+    pub options: Vec<DecisionOption>,
+    pub allow_free_text: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReport {
+    pub project_id: String,
+    pub idempotency_key: String,
+    pub execution_id: String,
+    pub fence: String,
+    pub outcome: ReportOutcome,
+    pub summary: String,
+    pub external_ref: Option<String>,
+    pub candidate_sha: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    pub failure_code: Option<FailureCode>,
+    pub decision_request: Option<DecisionRequest>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReportResult {
+    pub execution: Execution,
+    pub work_item: WorkItem,
+    pub decision: Option<Value>,
 }
 /// Internal storage-neutral records. Not MCP request DTOs.
 pub mod records {
@@ -847,6 +901,14 @@ pub mod records {
         pub fence_seq: i64,
         pub revision: i64,
         pub available_at_ms: i64,
+        pub created_at_ms: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ClaimPosition {
+        pub priority: i64,
+        pub available_at_ms: i64,
+        pub created_at_ms: i64,
+        pub id: String,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ExecutionRow {
@@ -874,6 +936,16 @@ pub mod records {
         pub summary: Option<String>,
         pub ended_at_ms: Option<i64>,
         pub reconciliation_state: String,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CandidateRow {
+        pub project_id: String,
+        pub work_item_id: String,
+        pub epoch: i64,
+        pub sha: String,
+        pub development_execution_id: String,
+        pub created_by: String,
+        pub created_at_ms: i64,
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ReceiptRow {

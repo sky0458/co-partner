@@ -159,6 +159,14 @@ async fn rejects_grafts_ambiguous_origin_wrong_exact_ref_and_unsafe_gitdir() {
         .is_err());
     git(path, &["config", "--unset-all", "remote.origin.url"]);
     git(path, &["config", "--add", "remote.origin.url", url]);
+    git(path, &["config", "remote.origin.promisor", "true"]);
+    git(path, &["config", "protocol.https.allow", "always"]);
+    assert!(manager
+        .verify_base(url, "refs/heads/main", &base)
+        .await
+        .is_err());
+    git(path, &["config", "--unset", "remote.origin.promisor"]);
+    git(path, &["config", "--unset", "protocol.https.allow"]);
     fs::set_permissions(path.join(".git/objects"), fs::Permissions::from_mode(0o777)).unwrap();
     assert!(manager
         .verify_base(url, "refs/heads/main", &base)
