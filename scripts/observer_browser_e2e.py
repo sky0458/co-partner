@@ -239,6 +239,78 @@ def main():
                         },
                     )
                 )
+            prefix = ("x" * 8191 + "😀甲\\\"\n\0\u0002") * 20
+            body = prefix + "尾" + "z" * (256 * 1024 - len((prefix + "尾").encode()))
+            assert len(body.encode()) == 256 * 1024
+            histories = []
+            for idx, terminal in enumerate(("CANCELLED", "DONE")):
+                h = add(owner, first, "Historical " + terminal)
+                rid = h["requirement"]["id"]
+                ar = require(
+                    owner.tool(
+                        "co_partner_requirement_activate",
+                        {
+                            "project_id": first,
+                            "idempotency_key": key(550 + idx * 3),
+                            "requirement_id": rid,
+                            "version": "1",
+                            "expected_revision": h["requirement"]["revision"],
+                            "base_sha": base,
+                        },
+                    )
+                )["run"]
+                closed = require(
+                    owner.tool(
+                        "co_partner_requirement_cancel",
+                        {
+                            "project_id": first,
+                            "idempotency_key": key(551 + idx * 3),
+                            "run_id": ar["id"],
+                            "expected_revision": ar["revision"],
+                            "reason": "Disposable regression fixture",
+                        },
+                    )
+                )["run"]
+                assert closed["state"] == "CANCELLED"
+                if terminal == "DONE":
+                    # Explicit terminal-history SQL projection fixture, not acceptance of delivery.
+                    # Use the real isolated SQLite schema and rows created by native MCP.
+                    with sqlite3.connect(db) as conn:
+                        conn.execute("PRAGMA foreign_keys=ON")
+                        conn.execute(
+                            "UPDATE requirement_runs SET state='DONE' WHERE id=? AND project_id=?",
+                            (ar["id"], first),
+                        )
+                        conn.execute(
+                            "UPDATE work_items SET state='DONE' WHERE run_id=? AND project_id=?",
+                            (ar["id"], first),
+                        )
+                current = require(
+                    owner.tool(
+                        "co_partner_requirement_get",
+                        {"project_id": first, "requirement_id": rid},
+                    )
+                )
+                assert current["requirement"]["derived_status"] == terminal
+                changed = require(
+                    owner.tool(
+                        "co_partner_requirement_update",
+                        {
+                            "project_id": first,
+                            "idempotency_key": key(552 + idx * 3),
+                            "requirement_id": rid,
+                            "expected_revision": current["requirement"]["revision"],
+                            "title": "Historical " + terminal + " v2",
+                            "body_markdown": body if terminal == "DONE" else "Current draft",
+                            "acceptance_criteria": [
+                                {"id": "ok", "text": "Render only authorized facts."}
+                            ],
+                            "reason": "A new draft after the terminal run",
+                        },
+                    )
+                )
+                assert changed["requirement"]["derived_status"] == "DRAFT"
+                histories.append({"id": rid, "terminal": terminal, "run": ar["id"]})
             if a.performance:
                 # Only the 10k performance dataset uses direct transactional seeding. It never touches the acceptance server/104.
                 with sqlite3.connect(db) as c:
@@ -338,6 +410,9 @@ def main():
                     "other": token("stranger"),
                     "project": first,
                     "otherPrincipal": STRANGER,
+                    "otherProject": second,
+                    "history": histories,
+                    "body": body,
                     "performance": a.performance,
                     "screenshots": str(a.screenshots.resolve())
                     if a.screenshots

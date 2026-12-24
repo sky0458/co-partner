@@ -13,6 +13,15 @@ fn invalid_row() -> ControlError {
         details: Default::default(),
     }
 }
+const BODY_PAGE_CHARS: usize = 8192;
+fn absent() -> ControlError {
+    ControlError {
+        code: ErrorCode::NotFound,
+        message: "Requirement revision unavailable.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
 fn decode(raw: Vec<String>) -> ControlResult<Vec<Value>> {
     raw.iter()
         .map(|row| serde_json::from_str(row).map_err(|_| invalid_row()))
@@ -104,6 +113,15 @@ impl SqliteControlTransaction {
                 serde_json::from_str(&raw).map_err(|_| invalid_row())?
             }
             Topic::Detail => {
+                let version: i64 = sqlx::query_scalar(
+                    "SELECT head_version FROM requirements WHERE project_id=? AND id=?",
+                )
+                .bind(&q.project)
+                .bind(&q.requirement)
+                .fetch_optional(&mut *self.tx)
+                .await
+                .map_err(storage)?
+                .ok_or_else(absent)?;
                 let raw: Vec<String> = sqlx::query_scalar(include_str!("observer/detail.sql"))
                     .bind(&q.project)
                     .bind(&q.requirement)
@@ -118,7 +136,35 @@ impl SqliteControlTransaction {
                 rows.truncate(q.limit as usize);
                 ObservationPage {
                     rows,
-                    meta: json!({"more":more}),
+                    meta: json!({"more":more, "bodyVersion":version.to_string()}),
+                }
+            }
+            Topic::Body => {
+                // A revision is immutable; reject an obsolete head instead of returning a
+                // different revision. The authorization check and this read share the same transaction.
+                let version = q
+                    .version
+                    .as_deref()
+                    .ok_or_else(absent)?
+                    .parse::<i64>()
+                    .map_err(|_| absent())?;
+                let body: String = sqlx::query_scalar("SELECT v.body_markdown FROM requirements r JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version) WHERE r.project_id=? AND r.id=? AND v.version=?")
+                    .bind(&q.project).bind(&q.requirement).bind(version).fetch_optional(&mut *self.tx).await.map_err(storage)?.ok_or_else(absent)?;
+                // Rust Unicode scalar iteration preserves NUL and every multibyte character.
+                // 8192 scalars fit < 64KiB of JSON even for control characters escaped as six bytes.
+                let total_pages = body.chars().count().div_ceil(BODY_PAGE_CHARS).max(1);
+                let page = q.page as usize;
+                if page >= total_pages {
+                    return Err(absent());
+                }
+                let text: String = body
+                    .chars()
+                    .skip(page * BODY_PAGE_CHARS)
+                    .take(BODY_PAGE_CHARS)
+                    .collect();
+                ObservationPage {
+                    rows: vec![json!({"id":format!("body:{version}:{page}"),"text":text})],
+                    meta: json!({"bodyVersion":version.to_string(),"bodyPageCount":total_pages}),
                 }
             }
         };

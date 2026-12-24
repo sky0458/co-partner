@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { Button, Badge } from "flowbite-svelte";
   import {
     LiveDesk,
@@ -28,12 +28,14 @@
     limit = 24;
   let picked = $state<{ id: string; project: string } | null>(null),
     detailPage = $state(0),
+    bodyPage = $state(0),
     detailNode = $state<HTMLElement>(),
     returnFocus: HTMLElement | null = null;
   let tasks = $state<View>(initial()),
     projects = $state<View>(initial()),
     agents = $state<View>(initial()),
-    detail = $state<View>(initial());
+    detail = $state<View>(initial()),
+    body = $state<View>(initial());
   let catalogPage = $state(0),
     catalog = $state<View>(initial());
   let mobileMenu = $state(false);
@@ -117,6 +119,10 @@
   }
   function choose(row: Row, event: Event) {
     returnFocus = event.currentTarget as HTMLElement;
+    // The old detail and body never remain visible while navigating to another requirement.
+    detail = initial();
+    body = initial();
+    bodyPage = 0;
     picked = { id: row.id, project: row.projectId };
     detailPage = 0;
     void tick().then(() => detailNode?.focus());
@@ -124,6 +130,9 @@
   function clearDetail() {
     if (!picked) return;
     picked = null;
+    detail = initial();
+    body = initial();
+    bodyPage = 0;
     void tick().then(() => {
       if (returnFocus?.isConnected) returnFocus.focus();
     });
@@ -137,7 +146,7 @@
   function signout() {
     desk.logout();
     logged = false;
-    picked = null;
+    clearDetail();
   }
   onMount(() => {
     ready = true;
@@ -211,12 +220,39 @@
         limit: 40,
         page: detailPage,
       },
+      (v) =>
+        untrack(() => {
+          if (detail.meta.bodyVersion !== v.meta.bodyVersion) {
+            bodyPage = 0;
+            body = initial();
+          }
+          detail = v;
+          if (v.state === "forbidden" || v.state === "signedOut") clearDetail();
+        }),
+    );
+  });
+  $effect(() => {
+    const version = detail.meta.bodyVersion;
+    if (!ready || !picked || !version) return;
+    const target = picked;
+    return desk.observe(
+      {
+        topic: "body",
+        project: target.project,
+        requirement: target.id,
+        version,
+        page: bodyPage,
+        limit: 1,
+      },
       (v) => {
-        detail = v;
-        if (v.state === "forbidden" || v.state === "signedOut") clearDetail();
+        body = v;
       },
     );
   });
+  function changeBodyPage(next: number) {
+    body = initial();
+    bodyPage = next;
+  }
   const current = $derived(nav === "tasks" ? tasks : catalog);
   const isAuth = $derived(logged && tasks.state !== "signedOut");
   const count = (s: string): number => tasks.meta.counts?.[s] ?? 0;
@@ -370,6 +406,7 @@
             >
             <label
               >状态<select
+                aria-label="状态"
                 value={status}
                 onchange={(e) => filter("status", e.currentTarget.value)}
                 ><option value="">全部状态</option><option value="ATTENTION"
@@ -520,6 +557,25 @@
         <button aria-label="关闭详情" onclick={clearDetail}>×</button>
       </div>
       <p class="detailid">{picked.id}</p>
+      {#if detail.meta.bodyVersion}
+        <article aria-label="需求正文">
+          <small>正文 · 版本 {detail.meta.bodyVersion}</small>
+          {#if body.state === "live" && body.meta.bodyVersion === detail.meta.bodyVersion && body.rows.length}
+            <pre class="requirement-body">{body.rows[0].text}</pre>
+            <footer>
+              <button
+                disabled={bodyPage === 0}
+                onclick={() => changeBodyPage(bodyPage - 1)}>正文上一页</button
+              >
+              <span>{bodyPage + 1} / {body.meta.bodyPageCount}</span>
+              <button
+                disabled={bodyPage + 1 >= (body.meta.bodyPageCount ?? 0)}
+                onclick={() => changeBodyPage(bodyPage + 1)}>正文下一页</button
+              >
+            </footer>
+          {:else}<p>{titleOf(body)}</p>{/if}
+        </article>
+      {/if}
       {#if detail.meta.claimability}<p class="muted">
           当前身份：{detail.meta.claimability === "ELIGIBLE"
             ? "存在可领取工作项"

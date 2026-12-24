@@ -64,7 +64,10 @@ try {
       "--disable-dev-shm-usage",
     ],
   });
-  const page = await b.newPage({ viewport: { width: 1360, height: 860 } });
+  const context = await b.newContext({
+    viewport: { width: 1360, height: 860 },
+  });
+  const page = await context.newPage();
   page.setDefaultTimeout(6500);
   await page.addInitScript(() => {
     const send = WebSocket.prototype.send;
@@ -186,6 +189,212 @@ try {
       reason: "Disposable browser acceptance: live scope change",
     });
   }
+  // A terminal older run must not label the current v2 draft. The native MCP is the oracle.
+  for (const h of cfg.history) {
+    const exact = "Historical " + h.terminal + " v2";
+    const official = await ownerRpc("co_partner_requirement_get", {
+      project_id: cfg.project,
+      requirement_id: h.id,
+    });
+    assert.equal(official.requirement.derived_status, "DRAFT");
+    assert.equal(official.requirement.latest_run_id, null);
+    const row = page.getByRole("row", { name: new RegExp(exact) });
+    await row.waitFor();
+    assert.ok((await row.textContent()).includes("草稿"));
+  }
+  const canonicalSummary = await ownerRpc("co_partner_project_get", {
+    project_id: cfg.project,
+  });
+  await page.getByLabel("状态", { exact: true }).selectOption("DRAFT");
+  await page
+    .getByRole("button", { name: "Historical DONE v2", exact: true })
+    .waitFor();
+  await page.getByRole("button", { name: "看板", exact: true }).click();
+  await page.getByRole("button", { name: /Historical DONE v2/ }).waitFor();
+  await page.getByRole("button", { name: /Historical CANCELLED v2/ }).waitFor();
+  await page.getByRole("button", { name: "列表", exact: true }).click();
+  await page.getByLabel("状态", { exact: true }).selectOption("DONE");
+  await page
+    .getByRole("button", { name: "Historical DONE v2", exact: true })
+    .waitFor({ state: "hidden" });
+  assert.equal(
+    canonicalSummary.status_summary.requirements_by_status.DONE ?? 0,
+    0,
+  );
+  assert.ok(canonicalSummary.status_summary.requirements_by_status.DRAFT >= 3);
+  await page.getByRole("button", { name: "重置", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Historical DONE v2", exact: true })
+    .click();
+  const bodyArea = page.getByRole("complementary", { name: "需求详情" });
+  const content = bodyArea.locator(".requirement-body");
+  await content.waitFor();
+  let combined = "";
+  let bodyPages = 0;
+  for (;;) {
+    const next = bodyArea.getByRole("button", { name: "正文下一页" });
+    combined += await content.textContent();
+    bodyPages++;
+    if (await next.isDisabled()) break;
+    await next.click();
+    await content.waitFor();
+    assert.ok(bodyPages < 40, "body paging must be bounded");
+  }
+  assert.equal(
+    combined,
+    cfg.body,
+    "full legal body including Unicode/NUL must survive paging",
+  );
+  assert.equal(Buffer.byteLength(combined), 256 * 1024);
+  await bodyArea.getByText("DONE", { exact: false }).last().waitFor();
+  console.log(
+    "Current draft uses head revision; terminal run remains historical; full 256KiB UTF-8 body read in " +
+      bodyPages +
+      " pages.",
+  );
+  await page.keyboard.press("Escape");
+
+  // Both tabs intentionally share the same Chromium cookie jar. Each uses its own login;
+  // hold the older exchange across logout and a new login without weakening real TLS.
+  const tab = await page.context().newPage();
+  tab.setDefaultTimeout(6500);
+  await tab.addInitScript(() => {
+    const actual = window.fetch;
+    let hold = true;
+    window.fetch = async (input, init) => {
+      const result = await actual(input, init);
+      if (hold && input === "/ui/session" && init?.method === "POST") {
+        hold = false;
+        window.__firstExchange = true;
+        await new Promise((resolve) => {
+          window.__releaseFirstExchange = resolve;
+        });
+      }
+      return result;
+    };
+  });
+  await tab.goto(cfg.origin);
+  await tab.getByLabel("访问令牌").fill(cfg.owner);
+  await tab.getByRole("button", { name: "连接", exact: true }).click();
+  await tab.waitForFunction(() => window.__firstExchange === true);
+  await tab.getByRole("button", { name: "退出", exact: true }).click();
+  await tab.getByLabel("访问令牌").fill(cfg.other);
+  await tab.getByRole("button", { name: "连接", exact: true }).click();
+  await tab
+    .getByRole("button", { name: "Other workspace", exact: true })
+    .waitFor();
+  await tab.evaluate(() => window.__releaseFirstExchange());
+  await tab.waitForTimeout(150);
+  assert.equal(await tab.getByText("Visible A", { exact: true }).count(), 0);
+  assert.equal(
+    await page.getByText("Other workspace", { exact: true }).count(),
+    0,
+  );
+  await tab.close();
+
+  // Real browser WS connections from two separately minted attempts in the same context:
+  // await both POSTs before connecting either. This exercises interleaving, expiry bindings,
+  // successful upgrade protocol selection, and reusing a consumed or cancelled proof.
+  const proofResult = await page.evaluate(
+    async ({ owner, other }) => {
+      const mint = async (
+        token,
+        attempt = crypto.randomUUID(),
+        method = "POST",
+      ) => {
+        const response = await fetch("/ui/session", {
+          method,
+          headers: {
+            Authorization: "Bearer " + token,
+            "X-Co-Partner-Attempt": attempt,
+          },
+          cache: "no-store",
+        });
+        return {
+          status: response.status,
+          data: response.status === 201 ? await response.json() : null,
+        };
+      };
+      const dial = (attempt, proof) =>
+        new Promise((resolve, reject) => {
+          const u = new URL("/observe", location.href);
+          u.protocol = "wss:";
+          const s = new WebSocket(u, [
+            "co-partner.observe.v1",
+            "cp-attempt." + attempt,
+            "cp-proof." + proof,
+          ]);
+          const timeout = setTimeout(() => {
+            s.close();
+            reject(Error("ticket test timeout"));
+          }, 4000);
+          s.onopen = () => {
+            if (s.protocol !== "co-partner.observe.v1") {
+              clearTimeout(timeout);
+              s.close();
+              reject(Error("proof echoed"));
+              return;
+            }
+            s.send(
+              JSON.stringify({
+                op: "subscribe",
+                id: "scope",
+                request: "scope",
+                query: { topic: "projects", limit: 100 },
+              }),
+            );
+          };
+          s.onmessage = (ev) => {
+            const f = JSON.parse(ev.data);
+            if (f.type !== "snapshot") return;
+            clearTimeout(timeout);
+            resolve(f.rows.map((r) => r.label));
+            s.close();
+          };
+          s.onclose = () => {
+            clearTimeout(timeout);
+            resolve(null);
+          };
+        });
+      const [a, b] = await Promise.all([mint(owner), mint(other)]);
+      if (a.status !== 201 || b.status !== 201)
+        throw Error("attempt tickets not minted");
+      const pair = await Promise.all([
+        dial(a.data.attempt, a.data.proof),
+        dial(b.data.attempt, b.data.proof),
+      ]);
+      const replay = await dial(a.data.attempt, a.data.proof);
+      const c = await mint(owner);
+      const d = await mint(other);
+      const mismatch = await dial(c.data.attempt, d.data.proof);
+      const cancelled = await mint(owner, c.data.attempt, "DELETE");
+      const cancelledDial = await dial(c.data.attempt, c.data.proof);
+      const early = crypto.randomUUID();
+      await mint(owner, early, "DELETE");
+      const tooLate = await mint(owner, early);
+      return {
+        pair,
+        replay,
+        mismatch,
+        cancelled: cancelled.status,
+        cancelledDial,
+        tooLate: tooLate.status,
+      };
+    },
+    { owner: cfg.owner, other: cfg.other },
+  );
+  assert.deepEqual(proofResult.pair, [
+    ["observer-visible"],
+    ["observer-private"],
+  ]);
+  assert.equal(proofResult.replay, null);
+  assert.equal(proofResult.mismatch, null);
+  assert.equal(proofResult.cancelled, 204);
+  assert.equal(proofResult.cancelledDial, null);
+  assert.equal(proofResult.tooLate, 409);
+  console.log(
+    "Two shared-context tabs, delayed old exchange, concurrent tickets, replay, nonce mismatch and cancellation verified.",
+  );
   // Start a real browser MutationObserver before stimulus; wait for the next paint frame.
   async function paint(text, only, term) {
     return page.evaluate(
@@ -282,7 +491,42 @@ try {
   await setMember(true);
   await page.getByRole("button", { name: "Visible A", exact: true }).click();
   await page.getByText("Document evidence", { exact: false }).waitFor();
+  await page.getByRole("button", { name: "关闭详情" }).click();
+  await page
+    .getByRole("button", { name: "Historical DONE v2", exact: true })
+    .click();
+  await page.locator(".requirement-body").waitFor();
+  await page.getByRole("button", { name: "正文下一页" }).click();
+  await page.locator(".requirement-body").waitFor();
+  const prev = await ownerRpc("co_partner_requirement_get", {
+    project_id: cfg.project,
+    requirement_id: cfg.history[1].id,
+  });
+  await ownerRpc("co_partner_requirement_update", {
+    project_id: cfg.project,
+    requirement_id: cfg.history[1].id,
+    expected_revision: prev.requirement.revision,
+    idempotency_key: "browser-version-" + crypto.randomUUID(),
+    title: "Historical DONE v3",
+    body_markdown: "A new revision replaces the current body.",
+    acceptance_criteria: [{ id: "ok", text: "Render only authorized facts." }],
+    reason: "Disposable revision-switch acceptance",
+  });
+  await page
+    .getByText("A new revision replaces the current body.", { exact: true })
+    .waitFor();
+  assert.equal(
+    await page.getByRole("button", { name: "正文下一页" }).isDisabled(),
+    true,
+  );
+  assert.equal(
+    await page.getByRole("button", { name: "正文上一页" }).isDisabled(),
+    true,
+  );
   await setMember(false);
+  await page
+    .getByText("A new revision replaces the current body.", { exact: true })
+    .waitFor({ state: "hidden" });
   await page
     .getByText("Document evidence", { exact: false })
     .waitFor({ state: "hidden" });
@@ -306,7 +550,7 @@ try {
   console.log(
     JSON.stringify({
       checks:
-        "desktop/mobile TLS login, list-board-detail, actual MCP->WS delta, reconnect snapshot, two identities and live grant/revocation, theme, 24-row bound",
+        "desktop/mobile TLS, list-board-detail, exact terminal-history draft, complete max UTF-8 body, revision/permission change, two parallel tab sessions/replay and delayed logout, actual MCP->WS delta, reconnect, theme, 24-row bound",
       hotP95ms: p95(hot),
       commitRequestToVisibleP95ms: p95(performanceSamples),
       samples: hot.length,

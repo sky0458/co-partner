@@ -11,12 +11,15 @@ test("refcounts subscriptions, drops unrelated responses and purges on sign out"
   let instances: Double[] = [];
   class Double {
     static OPEN = 1;
+    protocol = "co-partner.observe.v1";
     readyState = 0;
     sent: any[] = [];
     onopen?: () => void;
     onclose?: () => void;
     onmessage?: (e: { data: string }) => void;
-    constructor() {
+    protocols: string[];
+    constructor(_url: URL, protocols: string[]) {
+      this.protocols = protocols;
       instances.push(this);
     }
     send(s: string) {
@@ -38,7 +41,14 @@ test("refcounts subscriptions, drops unrelated responses and purges on sign out"
     });
   set("location", { href: "https://unit.invalid/path", protocol: "https:" });
   set("WebSocket", Double);
-  set("fetch", async () => ({ ok: true, status: 204 }));
+  set("fetch", async (_url: string, init: RequestInit) => ({
+    ok: true,
+    status: 201,
+    json: async () => ({
+      attempt: (init.headers as Record<string, string>)["X-Co-Partner-Attempt"],
+      proof: "5af89ed1-410b-419d-ad37-9c4c7fd658fd",
+    }),
+  }));
   const desk = new LiveDesk();
   let left: View | undefined;
   let right: View | undefined;
@@ -48,6 +58,9 @@ test("refcounts subscriptions, drops unrelated responses and purges on sign out"
     desk.login("ephemeral fixture");
     await new Promise((r) => setTimeout(r, 0));
     const ws = instances[0];
+    assert.equal(ws.protocols[0], "co-partner.observe.v1");
+    assert.match(ws.protocols[1], /^cp-attempt\.[0-9a-f-]{36}$/);
+    assert.match(ws.protocols[2], /^cp-proof\.[0-9a-f-]{36}$/);
     ws.readyState = 1;
     ws.onopen!();
     assert.equal(ws.sent.length, 1);

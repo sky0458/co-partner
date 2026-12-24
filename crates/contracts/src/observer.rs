@@ -8,6 +8,7 @@ pub enum Topic {
     Agents,
     Tasks,
     Detail,
+    Body,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -15,6 +16,8 @@ pub struct Observation {
     pub topic: Topic,
     pub project: Option<String>,
     pub requirement: Option<String>,
+    /// Body pages are tied to an immutable current requirement revision.
+    pub version: Option<String>,
     pub status: Option<String>,
     pub priority: Option<u8>,
     pub agent: Option<String>,

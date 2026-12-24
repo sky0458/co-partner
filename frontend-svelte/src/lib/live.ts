@@ -5,6 +5,8 @@ export type Meta = {
   claimability?: string;
   counts?: Record<string, number>;
   more?: boolean;
+  bodyVersion?: string;
+  bodyPageCount?: number;
 };
 export type View = {
   rows: Row[];
@@ -14,7 +16,8 @@ export type View = {
   state: "loading" | "live" | "stale" | "forbidden" | "error" | "signedOut";
 };
 export type Query = {
-  topic: "projects" | "agents" | "tasks" | "detail";
+  topic: "projects" | "agents" | "tasks" | "detail" | "body";
+  version?: string;
   project?: string;
   requirement?: string;
   status?: string;
@@ -116,6 +119,7 @@ type Slot = {
 export class LiveDesk {
   private token = "";
   private sock?: WebSocket;
+  private connecting?: { attempt: string; controller: AbortController };
   private slots = new Map<string, Slot>();
   private epoch = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -173,13 +177,33 @@ export class LiveDesk {
     }
   }
   logout() {
+    // Stop/retire the current exchange before clearing identity. Delivery may already be
+    // in progress; the attempt nonce and epoch keep even an uncancellable reply isolated.
+    const pending = this.connecting;
+    if (pending) {
+      pending.controller.abort();
+      this.connecting = undefined;
+      if (this.token) {
+        void fetch("/ui/session", {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: {
+            Authorization: "Bearer " + this.token,
+            "X-Co-Partner-Attempt": pending.attempt,
+          },
+          cache: "no-store",
+          keepalive: true,
+        }).catch(() => {});
+      }
+    }
     this.token = "";
     this.epoch++;
     this.backoff = 0;
     clearTimeout(this.timer);
     clearInterval(this.ping);
-    this.sock?.close();
+    const socket = this.sock;
     this.sock = undefined;
+    socket?.close();
     for (const s of this.slots.values())
       this.out(s, { ...initial(), state: "signedOut" });
   }
@@ -196,28 +220,58 @@ export class LiveDesk {
     );
   }
   private async connect(e: number) {
+    if (e !== this.epoch || !this.token || this.connecting || this.sock) return;
+    const pending = {
+      attempt: crypto.randomUUID(),
+      controller: new AbortController(),
+    };
+    this.connecting = pending;
+    const current = () => e === this.epoch && this.connecting === pending;
     try {
       const r = await fetch("/ui/session", {
         method: "POST",
         credentials: "same-origin",
-        headers: { Authorization: "Bearer " + this.token },
+        headers: {
+          Authorization: "Bearer " + this.token,
+          "X-Co-Partner-Attempt": pending.attempt,
+        },
+        signal: pending.controller.signal,
         cache: "no-store",
       });
-      if (e !== this.epoch) return;
+      if (!current()) return;
       if (r.status === 401 || r.status === 403) {
         this.logout();
         return;
       }
-      if (!r.ok) throw Error();
+      if (r.status !== 201) throw Error();
+      const ticket = await r.json();
+      if (!current()) return;
+      if (
+        ticket?.attempt !== pending.attempt ||
+        typeof ticket.proof !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+          ticket.proof,
+        )
+      )
+        throw Error();
       const url = new URL("/observe", location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(url, [
+        "co-partner.observe.v1",
+        "cp-attempt." + pending.attempt,
+        "cp-proof." + ticket.proof,
+      ]);
       this.sock = ws;
       ws.onopen = () => {
-        if (e !== this.epoch) {
+        if (
+          !current() ||
+          this.sock !== ws ||
+          ws.protocol !== "co-partner.observe.v1"
+        ) {
           ws.close();
           return;
         }
+        this.connecting = undefined;
         this.backoff = 0;
         this.heartbeat = Date.now();
         for (const s of this.slots.values()) {
@@ -271,11 +325,14 @@ export class LiveDesk {
       ws.onclose = () => {
         if (e === this.epoch && this.sock === ws) {
           this.sock = undefined;
+          if (this.connecting === pending) this.connecting = undefined;
           this.retry(e);
         }
       };
       ws.onerror = () => ws.close();
     } catch {
+      if (!current()) return;
+      this.connecting = undefined;
       this.retry(e);
     }
   }

@@ -1,11 +1,11 @@
 WITH subject AS (
- SELECT r.id,r.project_id,r.head_version,v.title,v.body_markdown,v.acceptance_json,v.priority FROM requirements r
+ SELECT r.id,r.project_id,r.head_version,v.title,v.acceptance_json,v.priority FROM requirements r
  JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
  WHERE r.project_id=?1 AND r.id=?2
 ), runs AS (SELECT * FROM requirement_runs WHERE project_id=?1 AND requirement_id=?2), items AS (SELECT i.* FROM work_items i JOIN runs r ON i.run_id=r.id AND i.project_id=r.project_id),
 execs AS (SELECT e.* FROM executions e JOIN items w ON w.project_id=e.project_id AND w.id=e.work_item_id),
 facts(kind,record_id,at_ms,data) AS (
- SELECT 'requirement',id,0,json_object('title',title,'正文',substr(body_markdown,1,16000),'正文字符数',length(body_markdown),'优先级',priority,'当前版本',head_version) FROM subject
+ SELECT 'requirement',id,0,json_object('title',title,'优先级',priority,'当前版本',head_version) FROM subject
  UNION ALL SELECT 'criterion',cast(j.key AS TEXT),0,j.value FROM subject s,json_each(s.acceptance_json) j
  UNION ALL SELECT 'version',cast(version AS TEXT),created_at_ms,json_object('版本',version,'标题',title,'优先级',priority) FROM requirement_versions WHERE project_id=?1 AND requirement_id=?2
  UNION ALL SELECT 'run',id,updated_at_ms,json_object('状态',state,'基线',base_sha,'内容版本',requirement_version,'轮次',run_no) FROM runs

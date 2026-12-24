@@ -8,7 +8,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Extension, Router,
+    Extension, Json, Router,
 };
 use chrono::Utc;
 use co_partner_contracts::observer::{Observation, ObservationPage};
@@ -25,10 +25,20 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct Desk {
     http: HttpState,
-    tickets: Arc<Mutex<HashMap<String, (Instant, HttpAuthorization)>>>,
+    tickets: Arc<Mutex<HashMap<Uuid, Ticket>>>,
     sockets: Arc<tokio::sync::Semaphore>,
     per_user: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
     assets: Arc<PathBuf>,
+}
+const OBSERVE_PROTOCOL: &str = "co-partner.observe.v1";
+const TICKET_BUDGET: usize = 256;
+const SUBJECT_TICKET_BUDGET: usize = 16;
+const TICKET_TTL: Duration = Duration::from_secs(20);
+/// A single browser connection attempt. No ambient cookie identifies the actor.
+struct Ticket {
+    deadline: Instant,
+    auth: HttpAuthorization,
+    proof: Option<Uuid>,
 }
 pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     if !path.is_absolute()
@@ -45,7 +55,7 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         assets: Arc::new(path),
     };
     Ok(Router::new()
-        .route("/ui/session", post(ticket))
+        .route("/ui/session", post(ticket).delete(cancel_ticket))
         .route_layer(axum::middleware::from_fn_with_state(
             http,
             authenticate_http,
@@ -63,6 +73,28 @@ fn from_site(d: &Desk, h: &HeaderMap) -> bool {
         && h.get(header::ORIGIN).and_then(|x| x.to_str().ok())
             == Some(expected.origin().ascii_serialization().as_str())
 }
+fn random_id(s: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(s).ok()?;
+    (id.get_version_num() == 4 && id.to_string() == s).then_some(id)
+}
+fn attempt_header(h: &HeaderMap) -> Option<Uuid> {
+    let name = "x-co-partner-attempt";
+    if h.get_all(name).iter().count() != 1 {
+        return None;
+    }
+    random_id(h.get(name)?.to_str().ok()?)
+}
+fn prune_tickets(tickets: &mut HashMap<Uuid, Ticket>, now: Instant) {
+    tickets.retain(|_, t| t.deadline > now && t.auth.expires_at > Utc::now().timestamp());
+}
+fn has_ticket_capacity(tickets: &HashMap<Uuid, Ticket>, auth: &HttpAuthorization) -> bool {
+    tickets.len() < TICKET_BUDGET
+        && tickets
+            .values()
+            .filter(|t| t.auth.actor.principal_id == auth.actor.principal_id)
+            .count()
+            < SUBJECT_TICKET_BUDGET
+}
 async fn ticket(
     State(d): State<Desk>,
     Extension(auth): Extension<HttpAuthorization>,
@@ -71,52 +103,115 @@ async fn ticket(
     if !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(attempt) = attempt_header(&h) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(mut m) = d.tickets.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let now = Instant::now();
-    m.retain(|_, (until, _)| *until > now);
-    if m.len() >= 256 {
+    prune_tickets(&mut m, now);
+    if m.contains_key(&attempt) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    if !has_ticket_capacity(&m, &auth) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let k = Uuid::new_v4().to_string();
-    m.insert(k.clone(), (now + Duration::from_secs(20), auth));
+    let proof = Uuid::new_v4();
+    m.insert(
+        attempt,
+        Ticket {
+            deadline: now + TICKET_TTL,
+            auth,
+            proof: Some(proof),
+        },
+    );
     (
-        StatusCode::NO_CONTENT,
-        [
-            (
-                header::SET_COOKIE,
-                format!(
-                    "cp_observe={k}; Max-Age=20; Path=/observe; HttpOnly; Secure; SameSite=Strict"
-                ),
-            ),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"attempt":attempt.to_string(),"proof":proof.to_string()})),
     )
         .into_response()
+}
+/// A logout may race with the original POST; a short-lived tombstone prevents later issuance.
+async fn cancel_ticket(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+) -> Response {
+    if !from_site(&d, &h) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(attempt) = attempt_header(&h) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(mut m) = d.tickets.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let now = Instant::now();
+    prune_tickets(&mut m, now);
+    let capacity = has_ticket_capacity(&m, &auth);
+    match m.get_mut(&attempt) {
+        Some(t) if t.auth.actor.principal_id == auth.actor.principal_id => t.proof = None,
+        Some(_) => return StatusCode::FORBIDDEN.into_response(),
+        None if !capacity => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        None => {
+            m.insert(
+                attempt,
+                Ticket {
+                    deadline: now + TICKET_TTL,
+                    auth,
+                    proof: None,
+                },
+            );
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+fn handshake_proof(h: &HeaderMap) -> Option<(Uuid, Uuid)> {
+    if h.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter().count() != 1 {
+        return None;
+    }
+    let mut p = h
+        .get(header::SEC_WEBSOCKET_PROTOCOL)?
+        .to_str()
+        .ok()?
+        .split(',')
+        .map(str::trim);
+    if p.next()? != OBSERVE_PROTOCOL {
+        return None;
+    }
+    let attempt = random_id(p.next()?.strip_prefix("cp-attempt.")?)?;
+    let proof = random_id(p.next()?.strip_prefix("cp-proof.")?)?;
+    p.next().is_none().then_some((attempt, proof))
 }
 async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpgrade) -> Response {
     if uri.query().is_some() || !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(k) = h
-        .get(header::COOKIE)
-        .and_then(|x| x.to_str().ok())
-        .and_then(|v| {
-            v.split(';')
-                .find_map(|c| c.trim().strip_prefix("cp_observe="))
-        })
-    else {
+    let Some((attempt, proof)) = handshake_proof(&h) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // Under the lock, check exact attempt, proof and authorization lifetime and consume it once.
+    // Keep a tombstone until expiry; never issue another proof for an already used attempt.
     let auth = match d.tickets.lock() {
-        Ok(mut m) => m.remove(k),
+        Ok(mut m) => {
+            prune_tickets(&mut m, Instant::now());
+            m.get_mut(&attempt).and_then(|t| {
+                if t.proof != Some(proof) {
+                    return None;
+                }
+                t.proof = None;
+                Some(t.auth.clone())
+            })
+        }
         Err(_) => None,
     };
-    let Some((deadline, auth)) = auth.filter(|(_, a)| a.expires_at > Utc::now().timestamp()) else {
+    let Some(auth) = auth else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if deadline <= Instant::now() {
+    // Recheck the principal before accepting even an otherwise valid, recently minted proof.
+    if d.http.service.observation_stamp(&auth.actor).await.is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(global) = d.sockets.clone().try_acquire_owned() else {
@@ -136,7 +231,9 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
     let Ok(user) = principal.try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    ws.max_message_size(8192)
+    // Select only the fixed protocol; never echo the proof in the handshake response.
+    ws.protocols([OBSERVE_PROTOCOL])
+        .max_message_size(8192)
         .max_frame_size(8192)
         .write_buffer_size(4096)
         .max_write_buffer_size(1024 * 1024)
@@ -430,4 +527,75 @@ async fn asset(State(d): State<Desk>, uri: Uri) -> Response {
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use co_partner_contracts::v1::AuthContext;
+
+    fn auth(id: &str, expire: i64) -> HttpAuthorization {
+        HttpAuthorization {
+            actor: AuthContext {
+                principal_id: id.to_owned(),
+                global_admin: false,
+                request_id: String::new(),
+            },
+            expires_at: expire,
+        }
+    }
+    #[test]
+    fn ticket_deadlines_and_subject_budget() {
+        let now = Instant::now();
+        let future = Utc::now().timestamp() + 300;
+        let mut tickets = HashMap::new();
+        for _ in 0..SUBJECT_TICKET_BUDGET {
+            tickets.insert(
+                Uuid::new_v4(),
+                Ticket {
+                    deadline: now + TICKET_TTL,
+                    auth: auth("A", future),
+                    proof: None,
+                },
+            );
+        }
+        assert!(!has_ticket_capacity(&tickets, &auth("A", future)));
+        assert!(has_ticket_capacity(&tickets, &auth("B", future)));
+        tickets.insert(
+            Uuid::new_v4(),
+            Ticket {
+                deadline: now,
+                auth: auth("A", future),
+                proof: Some(Uuid::new_v4()),
+            },
+        );
+        tickets.insert(
+            Uuid::new_v4(),
+            Ticket {
+                deadline: now + TICKET_TTL,
+                auth: auth("A", future - 301),
+                proof: Some(Uuid::new_v4()),
+            },
+        );
+        prune_tickets(&mut tickets, now);
+        assert_eq!(tickets.len(), SUBJECT_TICKET_BUDGET);
+        prune_tickets(&mut tickets, now + TICKET_TTL);
+        assert!(tickets.is_empty());
+    }
+    #[test]
+    fn handshake_requires_one_exact_protocol_tuple() {
+        let attempt = Uuid::new_v4();
+        let proof = Uuid::new_v4();
+        let mut h = HeaderMap::new();
+        let valid = format!("{OBSERVE_PROTOCOL}, cp-attempt.{attempt}, cp-proof.{proof}");
+        h.insert(header::SEC_WEBSOCKET_PROTOCOL, valid.parse().unwrap());
+        assert_eq!(handshake_proof(&h), Some((attempt, proof)));
+        h.append(header::SEC_WEBSOCKET_PROTOCOL, valid.parse().unwrap());
+        assert_eq!(handshake_proof(&h), None);
+        h.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("{valid},unexpected").parse().unwrap(),
+        );
+        assert_eq!(handshake_proof(&h), None);
+    }
 }

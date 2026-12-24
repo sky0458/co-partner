@@ -579,3 +579,10 @@ footer {
     scroll-behavior: auto !important;
   }
 }
+
+.requirement-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  margin: 12px 0;
+}

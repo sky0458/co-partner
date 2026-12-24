@@ -8,7 +8,7 @@ WITH permitted AS (
  ) THEN 'READY' ELSE run.state END AS status
  FROM __SOURCE__ CROSS JOIN projects p ON p.id=r.project_id
  CROSS JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
- LEFT JOIN requirement_runs run ON run.id=(SELECT u.id FROM requirement_runs u WHERE u.project_id=r.project_id AND u.requirement_id=r.id ORDER BY run_no DESC LIMIT 1)
+ LEFT JOIN requirement_runs run ON run.id=(SELECT u.id FROM requirement_runs u WHERE u.project_id=r.project_id AND u.requirement_id=r.id AND u.requirement_version=r.head_version ORDER BY run_no DESC LIMIT 1)
  WHERE (?3 IS NULL OR v.priority=?3)
  AND (?5 IS NULL OR EXISTS(SELECT 1 FROM work_items wi JOIN executions e ON e.project_id=wi.project_id AND e.work_item_id=wi.id WHERE wi.run_id=run.id AND wi.project_id=r.project_id AND e.principal_id=?5))
 ), filtered AS MATERIALIZED (SELECT * FROM records WHERE (?6 IS NULL OR status=?6 OR (?6='ATTENTION' AND attention)))

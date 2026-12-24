@@ -66,10 +66,16 @@ impl ControlDomain {
         {
             return Err(invalid("query"));
         }
-        if q.topic == Topic::Detail
+        if matches!(q.topic, Topic::Detail | Topic::Body)
             && (q.project.is_none() || !q.requirement.as_deref().is_some_and(canonical_uuid))
         {
             return Err(invalid("requirement"));
+        }
+        if q.topic == Topic::Body {
+            let version = q.version.as_deref().ok_or_else(|| invalid("version"))?;
+            positive_integer(version, "version")?;
+        } else if q.version.is_some() {
+            return Err(invalid("version"));
         }
         let mut tx = self.store.begin_read().await?;
         if let Some(project) = &q.project {
