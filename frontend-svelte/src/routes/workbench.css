@@ -586,3 +586,49 @@ footer {
   font: inherit;
   margin: 12px 0;
 }
+
+.directory-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.directory-card > button {
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.directory-card .ref-button {
+  min-height: auto;
+  padding: 8px 12px;
+}
+
+/* Legal long names must never escape the navigation hit-test area. Exact text
+   remains in the DOM/title and is fully accessible in the paged directory. */
+.rail {
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.railproject {
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.railproject-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.projectdot {
+  flex: 0 0 7px;
+}
+.tasktitle {
+  overflow-wrap: anywhere;
+}
+.board section,
+.board button {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

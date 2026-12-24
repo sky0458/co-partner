@@ -11,14 +11,21 @@ use axum::{
     Extension, Json, Router,
 };
 use chrono::Utc;
-use co_partner_contracts::observer::{Observation, ObservationPage};
+use co_partner_contracts::observer::{
+    Observation, ObservationPage, OBSERVE_CACHE_BYTES, OBSERVE_FRAME_BYTES, OBSERVE_PACKET_BYTES,
+    OBSERVE_PART_BYTES,
+};
+use co_partner_contracts::observer::{OBSERVE_GLOBAL_CACHE_BYTES, OBSERVE_IN_FLIGHT};
 use co_partner_service::ControlService;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -29,6 +36,8 @@ struct Desk {
     sockets: Arc<tokio::sync::Semaphore>,
     per_user: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
     assets: Arc<PathBuf>,
+    cache_budget: Arc<AtomicUsize>,
+    query_gate: Arc<tokio::sync::Semaphore>,
 }
 const OBSERVE_PROTOCOL: &str = "co-partner.observe.v1";
 const TICKET_BUDGET: usize = 256;
@@ -53,6 +62,8 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         sockets: Arc::new(tokio::sync::Semaphore::new(32)),
         per_user: Default::default(),
         assets: Arc::new(path),
+        cache_budget: Arc::new(AtomicUsize::new(0)),
+        query_gate: Arc::new(tokio::sync::Semaphore::new(OBSERVE_IN_FLIGHT)),
     };
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
@@ -239,7 +250,7 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
         .max_write_buffer_size(1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permits = (global, user);
-            connection(socket, d.http.service, auth).await
+            connection(socket, d.http.service, auth, d.cache_budget, d.query_gate).await
         })
 }
 #[derive(Deserialize)]
@@ -260,6 +271,7 @@ struct Sub {
     request: String,
     previous: Option<ObservationPage>,
     seq: u64,
+    previous_bytes: usize,
 }
 fn packet(id: &str, sub: &mut Sub, page: ObservationPage) -> Option<Value> {
     if sub.previous.as_ref() == Some(&page) {
@@ -294,12 +306,64 @@ fn packet(id: &str, sub: &mut Sub, page: ObservationPage) -> Option<Value> {
     Some(value)
 }
 async fn send(s: &mut WebSocket, v: Value) -> bool {
-    let t = v.to_string();
-    t.len() <= 768 * 1024
+    send_text(s, v.to_string()).await
+}
+async fn send_text(s: &mut WebSocket, t: String) -> bool {
+    t.len() <= OBSERVE_FRAME_BYTES
         && matches!(
             tokio::time::timeout(Duration::from_secs(2), s.send(Message::Text(t.into()))).await,
             Ok(Ok(()))
         )
+}
+/// Split the serialized logical packet at Unicode boundaries. The original JSON text
+/// contains no raw controls, so escaping a <=256KiB part into its JSON envelope is
+/// at most 2x, comfortably below the existing 768KiB frame cap.
+fn packet_pieces(t: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    while start < t.len() {
+        let mut end = (start + OBSERVE_PART_BYTES).min(t.len());
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        pieces.push(&t[start..end]);
+        start = end;
+    }
+    pieces
+}
+fn encode_part(
+    id: &str,
+    request: &str,
+    seq: u64,
+    index: usize,
+    count: usize,
+    bytes: usize,
+    part: &str,
+) -> String {
+    json!({"type":"part","id":id,"request":request,"seq":seq,"index":index,"count":count,"bytes":bytes,"data":part}).to_string()
+}
+async fn send_packet(s: &mut WebSocket, id: &str, request: &str, seq: u64, t: String) -> bool {
+    if t.len() <= OBSERVE_FRAME_BYTES {
+        return send_text(s, t).await;
+    }
+    // Entire batch shares one deadline. Never enqueue unbounded parts for a slow peer.
+    let parts = packet_pieces(&t);
+    let count = parts.len();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for (index, piece) in parts.into_iter().enumerate() {
+                let part = encode_part(id, request, seq, index, count, t.len(), piece);
+                if part.len() > OBSERVE_FRAME_BYTES
+                    || s.send(Message::Text(part.into())).await.is_err()
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .await,
+        Ok(true)
+    )
 }
 fn tag(s: &str) -> bool {
     !s.is_empty()
@@ -312,6 +376,9 @@ struct ObserverConnection {
     service: ControlService,
     auth: HttpAuthorization,
     subscriptions: BTreeMap<String, Sub>,
+    cache_bytes: usize,
+    cache_budget: Arc<AtomicUsize>,
+    query_gate: Arc<tokio::sync::Semaphore>,
     stamp: Option<(i64, i64)>,
     last_input: Instant,
     rate_window: Instant,
@@ -323,11 +390,65 @@ enum Refresh {
     Drop,
     Close,
 }
+/// Atomically replace this connection's charge; failed increases leave all counters intact.
+fn resize_cache(global: &AtomicUsize, current: usize, next: usize) -> bool {
+    global
+        .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
+            used.checked_sub(current)?
+                .checked_add(next)
+                .filter(|n| *n <= OBSERVE_GLOBAL_CACHE_BYTES)
+        })
+        .is_ok()
+}
+impl Drop for ObserverConnection {
+    fn drop(&mut self) {
+        self.cache_budget
+            .fetch_sub(self.cache_bytes, AtomicOrdering::AcqRel);
+    }
+}
 impl ObserverConnection {
+    fn set_cache(&mut self, next: usize) -> bool {
+        if !resize_cache(&self.cache_budget, self.cache_bytes, next) {
+            return false;
+        }
+        self.cache_bytes = next;
+        true
+    }
     fn authorized(&self) -> bool {
         Utc::now().timestamp() < self.auth.expires_at
     }
-    async fn frame(&self, s: &mut WebSocket, id: &str, sub: &mut Sub) -> Refresh {
+    async fn drop_subscription(
+        &mut self,
+        s: &mut WebSocket,
+        id: &str,
+        sub: &Sub,
+        code: Value,
+    ) -> Refresh {
+        let _ = self.set_cache(self.cache_bytes.saturating_sub(sub.previous_bytes));
+        if send(
+            s,
+            json!({"type":"error","id":id,"request":sub.request,"code":code}),
+        )
+        .await
+        {
+            Refresh::Drop
+        } else {
+            Refresh::Close
+        }
+    }
+    async fn frame(&mut self, s: &mut WebSocket, id: &str, sub: &mut Sub) -> Refresh {
+        // Wait briefly for a globally bounded projection slot, holding it through
+        // serialization and send. A busy observer receives an explicit scoped error.
+        let Ok(Ok(_permit)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.query_gate.clone().acquire_owned(),
+        )
+        .await
+        else {
+            return self
+                .drop_subscription(s, id, sub, json!("OBSERVATION_BUSY"))
+                .await;
+        };
         let start = Instant::now();
         let result = self.service.observe(&self.auth.actor, &sub.query).await;
         if self.timing {
@@ -343,25 +464,47 @@ impl ObserverConnection {
         }
         match result {
             Ok(page) => {
+                if sub.previous.as_ref() == Some(&page) {
+                    return Refresh::Keep;
+                }
+                let Ok(encoded) = serde_json::to_vec(&page) else {
+                    return self
+                        .drop_subscription(s, id, sub, json!("INTERNAL_ERROR"))
+                        .await;
+                };
+                // Serialized bytes plus conservative per-row Value/map allocation allowance.
+                let wire_page_bytes = encoded.len();
+                drop(encoded);
+                let page_bytes = wire_page_bytes + page.rows.len() * 1024;
+                let remaining = self.cache_bytes.saturating_sub(sub.previous_bytes);
+                if wire_page_bytes > OBSERVE_PACKET_BYTES
+                    || remaining + page_bytes > OBSERVE_CACHE_BYTES
+                {
+                    return self
+                        .drop_subscription(s, id, sub, json!("LIMIT_EXCEEDED"))
+                        .await;
+                }
+                // Build the same snapshot/delta semantics regardless of physical framing.
                 if let Some(f) = packet(id, sub, page) {
-                    if !send(s, f).await {
+                    let wire = f.to_string();
+                    if wire.len() > OBSERVE_PACKET_BYTES {
+                        return self
+                            .drop_subscription(s, id, sub, json!("LIMIT_EXCEEDED"))
+                            .await;
+                    }
+                    if !self.set_cache(remaining + page_bytes) {
+                        return self
+                            .drop_subscription(s, id, sub, json!("LIMIT_EXCEEDED"))
+                            .await;
+                    }
+                    sub.previous_bytes = page_bytes;
+                    if !send_packet(s, id, &sub.request, sub.seq, wire).await {
                         return Refresh::Close;
                     }
                 }
                 Refresh::Keep
             }
-            Err(err) => {
-                if send(
-                    s,
-                    json!({"type":"error","id":id,"request":sub.request,"code":err.code}),
-                )
-                .await
-                {
-                    Refresh::Drop
-                } else {
-                    Refresh::Close
-                }
-            }
+            Err(err) => self.drop_subscription(s, id, sub, json!(err.code)).await,
         }
     }
     async fn inbound(&mut self, s: &mut WebSocket, msg: Message) -> bool {
@@ -378,7 +521,9 @@ impl ObserverConnection {
             Message::Text(payload) => match serde_json::from_str(&payload) {
                 Ok(Command::Ping) => send(s, json!({"type":"pong"})).await,
                 Ok(Command::Unsubscribe { id }) => {
-                    self.subscriptions.remove(&id);
+                    if let Some(sub) = self.subscriptions.remove(&id) {
+                        let _ = self.set_cache(self.cache_bytes.saturating_sub(sub.previous_bytes));
+                    }
                     true
                 }
                 Ok(Command::Subscribe { id, request, query })
@@ -392,6 +537,7 @@ impl ObserverConnection {
                         request,
                         previous: None,
                         seq: 0,
+                        previous_bytes: 0,
                     };
                     match self.frame(s, &id, &mut sub).await {
                         Refresh::Keep => {
@@ -443,13 +589,22 @@ impl ObserverConnection {
         true
     }
 }
-async fn connection(mut s: WebSocket, service: ControlService, auth: HttpAuthorization) {
+async fn connection(
+    mut s: WebSocket,
+    service: ControlService,
+    auth: HttpAuthorization,
+    cache_budget: Arc<AtomicUsize>,
+    query_gate: Arc<tokio::sync::Semaphore>,
+) {
     let signal = service.clone();
     let mut seen = 0;
     let mut conn = ObserverConnection {
         service,
         auth,
         subscriptions: BTreeMap::new(),
+        cache_bytes: 0,
+        cache_budget,
+        query_gate,
         stamp: None,
         last_input: Instant::now(),
         rate_window: Instant::now(),
@@ -543,6 +698,39 @@ mod tests {
             },
             expires_at: expire,
         }
+    }
+    #[test]
+    fn global_budget_is_shared_and_recoverable() {
+        let total = AtomicUsize::new(0);
+        let unit = OBSERVE_GLOBAL_CACHE_BYTES / 4;
+        for _ in 0..4 {
+            assert!(resize_cache(&total, 0, unit));
+        }
+        assert!(!resize_cache(&total, 0, 1));
+        assert!(!resize_cache(&total, unit, unit + 1));
+        assert_eq!(
+            total.load(AtomicOrdering::Acquire),
+            OBSERVE_GLOBAL_CACHE_BYTES
+        );
+        assert!(resize_cache(&total, unit, 0));
+        assert!(resize_cache(&total, 0, unit));
+    }
+    #[test]
+    fn every_part_fits_and_reassembles_exactly() {
+        let text = json!({"rows":[{"id":"x","text":"\\\"\u{0001}😀".repeat(100000)}]}).to_string();
+        assert!(text.len() > OBSERVE_FRAME_BYTES && text.len() < OBSERVE_PACKET_BYTES);
+        let parts = packet_pieces(&text);
+        let mut reconstructed = String::new();
+        for (i, piece) in parts.iter().enumerate() {
+            let part = encode_part("id", "request", 4, i, parts.len(), text.len(), piece);
+            assert!(part.len() <= OBSERVE_FRAME_BYTES);
+            let v: Value = serde_json::from_str(&part).unwrap();
+            assert_eq!(v["index"], i);
+            assert_eq!(v["count"], parts.len());
+            assert_eq!(v["bytes"], text.len());
+            reconstructed.push_str(v["data"].as_str().unwrap());
+        }
+        assert_eq!(reconstructed, text);
     }
     #[test]
     fn ticket_deadlines_and_subject_budget() {

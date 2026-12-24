@@ -6,8 +6,8 @@ WITH RECURSIVE subject AS (
 execs AS (SELECT e.* FROM executions e JOIN items w ON w.project_id=e.project_id AND w.id=e.work_item_id),
 delivery_rows AS (SELECT d.* FROM deliveries d JOIN runs r ON (r.id,r.project_id)=(d.run_id,d.project_id)),
 delivery_ref_pages AS (
- SELECT id,target_ref,updated_at_ms,1 AS part FROM delivery_rows WHERE length(target_ref)>4096
- UNION ALL SELECT id,target_ref,updated_at_ms,part+1 FROM delivery_ref_pages WHERE part*4096<length(target_ref)
+ SELECT id,length(target_ref) AS chars,updated_at_ms,1 AS part FROM delivery_rows WHERE length(target_ref)>4096
+ UNION ALL SELECT id,chars,updated_at_ms,part+1 FROM delivery_ref_pages WHERE part*4096<chars
 ),
 facts(kind,record_id,at_ms,data) AS (
  SELECT 'requirement',id,0,json_object('title',title,'优先级',priority,'当前版本',head_version) FROM subject
@@ -21,7 +21,7 @@ facts(kind,record_id,at_ms,data) AS (
  UNION ALL SELECT 'finding',f.id,f.created_at_ms,json_object('严重度',f.severity,'状态',f.status,'说明',f.description,'解决提交',f.resolution_sha) FROM findings f JOIN items i ON (i.id,i.project_id)=(f.work_item_id,f.project_id)
  UNION ALL SELECT 'review',v.id,v.created_at_ms,json_object('裁定',v.verdict,'提交',v.target_sha,'摘要',v.summary) FROM reviews v JOIN items i ON (i.id,i.project_id)=(v.work_item_id,v.project_id)
  UNION ALL SELECT 'delivery',d.id,d.updated_at_ms,json_object('状态',d.state,'目标',CASE WHEN length(d.target_ref)<=4096 THEN d.target_ref ELSE '见完整目标引用分片' END,'提交',d.candidate_sha,'观测',d.observed_sha) FROM delivery_rows d
- UNION ALL SELECT 'delivery_ref',id||':'||printf('%012d',part),updated_at_ms,json_object('分片',part,'完整目标引用',substr(target_ref,(part-1)*4096+1,4096)) FROM delivery_ref_pages
+ UNION ALL SELECT 'delivery_ref',f.id||':'||printf('%012d',f.part),f.updated_at_ms,json_object('分片',f.part,'完整目标引用',substr(d.target_ref,(f.part-1)*4096+1,4096)) FROM delivery_ref_pages f JOIN delivery_rows d ON d.id=f.id
  UNION ALL SELECT 'decision',d.id,d.created_at_ms,json_object('状态',d.state,'问题',d.question) FROM decisions d JOIN runs r ON (r.id,r.project_id)=(d.run_id,d.project_id)
 ), timeline AS (
  SELECT 'audit' kind,cast(a.seq AS TEXT) record_id,a.occurred_at_ms at_ms,json_object('事件',a.event_type,'对象',a.aggregate_type) data FROM audit_events a

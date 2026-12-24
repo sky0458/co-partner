@@ -119,6 +119,7 @@ try {
   await page.getByText("执行记录", { exact: false }).last().waitFor();
   await page
     .getByRole("complementary", { name: "需求详情" })
+    .locator('article[data-fact-kind="execution"]')
     .getByText("Cloud fixture worker", { exact: false })
     .waitFor();
   await page.keyboard.press("Escape");
@@ -140,10 +141,10 @@ try {
   await page.getByLabel("外观").selectOption("dark");
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   // New business record comes in through the existing authenticated HTTP MCP boundary, never the UI socket.
-  async function ownerRpc(name, args) {
-    const r = await page.request.post(cfg.origin + "/mcp", {
+  async function ownerRpc(name, args, authToken = cfg.owner, rpcPage = page) {
+    const r = await rpcPage.request.post(cfg.origin + "/mcp", {
       headers: {
-        Authorization: "Bearer " + cfg.owner,
+        Authorization: "Bearer " + authToken,
         Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2025-11-25",
       },
@@ -659,6 +660,477 @@ try {
   await page
     .getByRole("button", { name: "Visible A", exact: true })
     .waitFor({ state: "hidden" });
+  // Release the original fixture's socket before testing the same reader in a separate tab.
+  await page.getByRole("button", { name: "退出", exact: true }).click();
+  // Real authenticated wide directory and task fixtures. Inspect physical frames independently
+  // while exercising the production Svelte client; no partial view is accepted as success.
+  function observeWide(p) {
+    const logical = [],
+      problems = [];
+    let maxPhysical = 0,
+      parts = 0;
+    p.on("websocket", (w) => {
+      const queries = new Map(),
+        pending = new Map();
+      w.on("framesent", (e) => {
+        try {
+          const f = JSON.parse(String(e.payload));
+          if (f.op === "subscribe")
+            queries.set(f.id + ":" + f.request, f.query.topic);
+        } catch {}
+      });
+      w.on("framereceived", (e) => {
+        try {
+          const raw = String(e.payload);
+          maxPhysical = Math.max(maxPhysical, Buffer.byteLength(raw));
+          let f = JSON.parse(raw);
+          const key = f.id + ":" + f.request;
+          if (f.type === "part") {
+            parts++;
+            const k = key + ":" + f.seq;
+            let a = pending.get(k);
+            if (!a) {
+              a = [];
+              pending.set(k, a);
+            }
+            if (a.length !== f.index)
+              throw Error("noncontiguous physical fragment");
+            a.push(f.data);
+            if (a.length !== f.count) return;
+            const body = a.join("");
+            if (Buffer.byteLength(body) !== f.bytes)
+              throw Error("wrong byte count");
+            pending.delete(k);
+            f = JSON.parse(body);
+            logical.push({
+              topic: queries.get(key),
+              type: f.type,
+              bytes: Buffer.byteLength(body),
+              count: f.rows?.length ?? f.upsert?.length ?? 0,
+            });
+          } else if (f.type === "snapshot" || f.type === "delta") {
+            logical.push({
+              topic: queries.get(key),
+              type: f.type,
+              bytes: Buffer.byteLength(raw),
+              count: f.rows?.length ?? f.upsert?.length ?? 0,
+            });
+          }
+        } catch (err) {
+          problems.push(err.message);
+        }
+      });
+    });
+    return {
+      logical,
+      problems,
+      get maxPhysical() {
+        return maxPhysical;
+      },
+      get parts() {
+        return parts;
+      },
+    };
+  }
+  const wide = await context.newPage();
+  wide.setDefaultTimeout(10000);
+  const wideWire = observeWide(wide);
+  async function login(p, token) {
+    await p.goto(cfg.origin);
+    await p.getByLabel("访问令牌").fill(token);
+    await p.getByRole("button", { name: "连接", exact: true }).click();
+  }
+  async function waitTasks(p, n) {
+    try {
+      await p.waitForFunction(
+        (expected) =>
+          document.querySelectorAll("tbody .tasktitle").length === expected,
+        n,
+      );
+    } catch (e) {
+      console.log(
+        "wide task wait diagnostic",
+        await p.evaluate(() => ({
+          count: document.querySelectorAll("tbody .tasktitle").length,
+          state: document.querySelector(".conn")?.textContent,
+          project: document.querySelector('select[aria-label="项目"]')?.value,
+          agent: document.querySelector('select[aria-label="代理"]')?.value,
+          empty: document.querySelector(".empty")?.textContent,
+          title: document.querySelector("h1")?.textContent,
+        })),
+        wideWire.logical.slice(-12),
+        wideWire.problems,
+      );
+      throw e;
+    }
+  }
+  await login(wide, cfg.stressToken);
+  await waitTasks(wide, 24);
+  await wide.waitForFunction(
+    () =>
+      document.querySelector('select[aria-label="项目"]')?.options.length ===
+        101 &&
+      document.querySelector('select[aria-label="代理"]')?.options.length ===
+        101,
+  );
+  const titles = await wide.locator("tbody .tasktitle").allTextContents();
+  assert.equal(new Set(titles).size, 24);
+  assert.ok(
+    titles.every(
+      (t) => Buffer.byteLength(t) === 4096 && t.startsWith("Wide task "),
+    ),
+  );
+  for (const [topic, count] of [
+    ["tasks", 24],
+    ["projects", 100],
+    ["agents", 100],
+  ]) {
+    assert.ok(
+      wideWire.logical.some(
+        (x) =>
+          x.topic === topic &&
+          x.type === "snapshot" &&
+          x.count === count &&
+          x.bytes > 768 * 1024,
+      ),
+      "expected fragmented " + topic,
+    );
+  }
+  assert.ok(wideWire.maxPhysical <= 768 * 1024);
+  await wide.getByRole("button", { name: "下一页", exact: true }).click();
+  await waitTasks(wide, 1);
+  await wide.getByRole("button", { name: "上一页", exact: true }).click();
+  await waitTasks(wide, 24);
+  async function resetWide() {
+    // The selected tail-directory item has no tasks. Wait for its actual settled
+    // empty-result render before exercising pointer reset, not while changing layout.
+    await wide.getByText("没有匹配的需求", { exact: true }).waitFor();
+    await wide.evaluate(() => {
+      window.__resetHits = [];
+      document.addEventListener(
+        "click",
+        (e) => {
+          window.__resetHits.push(
+            e.target instanceof HTMLElement
+              ? e.target.textContent?.slice(0, 20)
+              : "unknown",
+          );
+        },
+        { capture: true, once: true },
+      );
+    });
+    const reset = wide.getByRole("button", { name: "重置", exact: true });
+    await reset.click();
+    const clicks = await wide.evaluate(() => window.__resetHits);
+    assert.ok(
+      clicks.some((x) => x?.includes("重置")),
+      "reset pointer did not reach button: " + JSON.stringify(clicks),
+    );
+    await wide.waitForFunction(
+      () =>
+        document.querySelector('select[aria-label="项目"]')?.value === "" &&
+        document.querySelector('select[aria-label="代理"]')?.value === "",
+    );
+    assert.equal(
+      await wide
+        .getByRole("combobox", { name: "项目", exact: true })
+        .inputValue(),
+      "",
+    );
+    assert.equal(
+      await wide
+        .getByRole("combobox", { name: "代理", exact: true })
+        .inputValue(),
+      "",
+    );
+  }
+  async function lastDirectory(p, name) {
+    await p.getByRole("button", { name, exact: true }).first().click();
+    for (let i = 0; i < 4; i++) {
+      const before = await p
+        .locator(".directory-card strong")
+        .first()
+        .textContent();
+      await p.getByRole("button", { name: "下一页", exact: true }).click();
+      await p.waitForFunction((old) => {
+        const el = document.querySelector(".directory-card strong");
+        return !!el && el.textContent !== old;
+      }, before);
+    }
+    assert.equal(await p.locator(".directory-card").count(), 5);
+  }
+  await lastDirectory(wide, "项目");
+  const longCard = wide
+    .locator(".directory-card")
+    .filter({ hasText: "Wide project 100" });
+  await longCard.getByRole("button", { name: "查看完整Git引用" }).click();
+  const refPanel = wide.getByRole("complementary", { name: "完整Git引用" });
+  let ref = "";
+  for (let i = 0; i < 16; i++) {
+    const text = refPanel.locator(".requirement-body");
+    await text.waitFor();
+    ref += await text.textContent();
+    const next = refPanel.getByRole("button", { name: "引用下一页" });
+    if (await next.isDisabled()) break;
+    await next.click();
+  }
+  assert.equal(ref, cfg.longRef);
+  await refPanel.getByRole("button", { name: "关闭Git引用" }).click();
+  await longCard.getByRole("button").first().click();
+  assert.equal(
+    await wide
+      .getByRole("combobox", { name: "项目", exact: true })
+      .inputValue(),
+    cfg.stressProjects[100],
+  );
+  await resetWide();
+  await lastDirectory(wide, "代理");
+  const lastAgent = wide
+    .locator(".directory-card")
+    .filter({ hasText: "Wide agent 100" });
+  await lastAgent.getByRole("button").click();
+  assert.equal(
+    await wide
+      .getByRole("combobox", { name: "代理", exact: true })
+      .inputValue(),
+    cfg.stressAgents[100],
+  );
+  await resetWide();
+  await waitTasks(wide, 24);
+  const beforeReconnect = wideWire.logical.filter(
+    (x) => x.topic === "tasks" && x.type === "snapshot",
+  ).length;
+  for (const socket of tunnels) socket.destroy();
+  await wide.waitForTimeout(1000);
+  await waitTasks(wide, 24);
+  assert.ok(
+    wideWire.logical.filter((x) => x.topic === "tasks" && x.type === "snapshot")
+      .length > beforeReconnect,
+  );
+
+  // Grant and revoke an entire wide project; the observer must deliver a complete
+  // fragmented delta and remove it without stale pieces surviving authorization changes.
+  const reader = await context.newPage();
+  reader.setDefaultTimeout(10000);
+  const readerWire = observeWide(reader);
+  await login(reader, cfg.other);
+  await reader
+    .getByRole("button", { name: "Other workspace", exact: true })
+    .waitFor();
+  async function stressMember(enabled) {
+    const { project } = await ownerRpc(
+      "co_partner_project_get",
+      { project_id: cfg.stressProject },
+      cfg.stressToken,
+      wide,
+    );
+    await ownerRpc(
+      "co_partner_project_member_set",
+      {
+        project_id: cfg.stressProject,
+        principal_id: cfg.otherPrincipal,
+        idempotency_key: "wide-reader-" + crypto.randomUUID(),
+        expected_revision: project.revision,
+        roles: ["READER"],
+        enabled,
+        reason: "Isolated wide delta acceptance",
+      },
+      cfg.stressToken,
+      wide,
+    );
+  }
+  await stressMember(true);
+  await reader.waitForFunction(
+    () =>
+      document.querySelectorAll("tbody .tasktitle").length === 24 &&
+      [...document.querySelectorAll("tbody .tasktitle")].every((x) =>
+        x.textContent.startsWith("Wide task "),
+      ),
+  );
+  await reader.waitForFunction(
+    () =>
+      document.querySelector('select[aria-label="代理"]')?.options.length ===
+      101,
+  );
+  assert.ok(
+    readerWire.logical.some(
+      (x) => x.topic === "tasks" && x.type === "delta" && x.bytes > 768 * 1024,
+    ),
+    "wide tasks delta missing",
+  );
+  assert.ok(
+    readerWire.logical.some(
+      (x) => x.topic === "agents" && x.type === "delta" && x.bytes > 768 * 1024,
+    ),
+    "wide agents delta missing",
+  );
+
+  // Bounded shared cache: several genuine sockets retain wide pages until the service
+  // returns a scoped LIMIT_EXCEEDED, keeps the socket, and recovers space on unsubscribe.
+  const budget = await wide.evaluate(
+    async ({ stressToken, other, project, firstProject }) => {
+      const sockets = [];
+      const open = async (token) => {
+        const attempt = crypto.randomUUID();
+        const r = await fetch("/ui/session", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + token,
+            "X-Co-Partner-Attempt": attempt,
+          },
+        });
+        if (r.status !== 201) throw Error("budget fixture cannot mint");
+        const t = await r.json(),
+          url = new URL("/observe", location.href);
+        url.protocol = "wss:";
+        const ws = new WebSocket(url, [
+          "co-partner.observe.v1",
+          "cp-attempt." + attempt,
+          "cp-proof." + t.proof,
+        ]);
+        await new Promise((yes, no) => {
+          ws.onopen = yes;
+          ws.onerror = no;
+        });
+        sockets.push(ws);
+        return ws;
+      };
+      const get = (ws, id, query) =>
+        new Promise((resolve, reject) => {
+          let chunks = [];
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(Error("budget response timeout"));
+          }, 6000);
+          function cleanup() {
+            clearTimeout(timer);
+            ws.removeEventListener("message", receive);
+            ws.removeEventListener("close", closed);
+          }
+          function closed() {
+            cleanup();
+            reject(Error("request closed instead of scoped feedback"));
+          }
+          function receive(e) {
+            let f = JSON.parse(e.data);
+            if (f.id !== id) return;
+            if (f.type === "part") {
+              chunks.push(f.data);
+              if (chunks.length !== f.count) return;
+              f = JSON.parse(chunks.join(""));
+            }
+            cleanup();
+            resolve(f.type === "error" ? f.code : f.type);
+          }
+          ws.addEventListener("message", receive);
+          ws.addEventListener("close", closed);
+          ws.send(JSON.stringify({ op: "subscribe", id, request: id, query }));
+        });
+      let result = null,
+        filled = 0,
+        recovery = null;
+      const retained = [];
+      try {
+        const peers = await Promise.all(
+          [stressToken, other, stressToken, other, stressToken, other].map(
+            open,
+          ),
+        );
+        const initial = await Promise.all(
+          peers.map((ws) =>
+            get(ws, "budget0", { topic: "agents", project, limit: 100 }),
+          ),
+        );
+        for (let i = 0; i < initial.length; i++) {
+          if (initial[i] !== "snapshot")
+            throw Error("concurrent wide snapshot failed: " + initial[i]);
+          retained.push({ ws: peers[i], id: "budget0" });
+          filled++;
+        }
+        for (const ws of peers) {
+          if (result) break;
+          for (let j = 1; j < 8; j++) {
+            const id = "budget" + j;
+            const response = await get(ws, id, {
+              topic: "agents",
+              project,
+              limit: 100,
+            });
+            if (response === "snapshot") {
+              retained.push({ ws, id });
+              filled++;
+              continue;
+            }
+            result = response;
+            if (ws.readyState !== WebSocket.OPEN)
+              throw Error("budget closed connection");
+            const release = retained.shift();
+            if (release) {
+              release.ws.send(
+                JSON.stringify({ op: "unsubscribe", id: release.id }),
+              );
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            recovery = await get(ws, "recovery", {
+              topic: "projectRef",
+              project: firstProject,
+              limit: 1,
+              page: 0,
+            });
+            break;
+          }
+        }
+        return { result, filled, recovery, simultaneous: 6 };
+      } finally {
+        for (const ws of sockets) ws.close();
+      }
+    },
+    {
+      stressToken: cfg.stressToken,
+      other: cfg.other,
+      project: cfg.stressProject,
+      firstProject: cfg.stressProject,
+    },
+  );
+  assert.equal(budget.result, "LIMIT_EXCEEDED");
+  assert.equal(budget.recovery, "snapshot");
+  await reader.locator("tbody .tasktitle").first().click();
+  await reader.getByText("Wide logical packet task", { exact: true }).waitFor();
+  await reader.getByRole("article", { name: "当前活跃代理" }).waitFor();
+  await stressMember(false);
+  await reader
+    .getByText("Wide logical packet task", { exact: true })
+    .waitFor({ state: "hidden" });
+  await reader
+    .getByRole("button", { name: "Other workspace", exact: true })
+    .waitFor();
+  assert.ok(
+    await reader
+      .locator("tbody .tasktitle")
+      .evaluateAll((rows) =>
+        rows.every((x) => !x.textContent.startsWith("Wide task ")),
+      ),
+  );
+  assert.ok(
+    wideWire.maxPhysical <= 768 * 1024 && readerWire.maxPhysical <= 768 * 1024,
+  );
+  assert.deepEqual(wideWire.problems, []);
+  assert.deepEqual(readerWire.problems, []);
+  console.log(
+    JSON.stringify({
+      wideSnapshots: wideWire.logical.filter(
+        (x) => x.type === "snapshot" && x.bytes > 768 * 1024,
+      ),
+      wideGrantDeltas: readerWire.logical.filter(
+        (x) => x.type === "delta" && x.bytes > 768 * 1024,
+      ),
+      maxPhysical: Math.max(wideWire.maxPhysical, readerWire.maxPhysical),
+      parts: wideWire.parts + readerWire.parts,
+      budget,
+    }),
+  );
+  await reader.close();
+  await wide.close();
   assert.deepEqual(failures, []);
   assert.ok(
     transactions.every(

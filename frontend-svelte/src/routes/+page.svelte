@@ -29,16 +29,24 @@
   let picked = $state<{ id: string; project: string } | null>(null),
     detailPage = $state(0),
     bodyPage = $state(0),
+    activeAgentPage = $state(0),
     detailNode = $state<HTMLElement>(),
     returnFocus: HTMLElement | null = null;
   let tasks = $state<View>(initial()),
     projects = $state<View>(initial()),
     agents = $state<View>(initial()),
     detail = $state<View>(initial()),
-    body = $state<View>(initial());
+    body = $state<View>(initial()),
+    activeAgents = $state<View>(initial());
   let catalogPage = $state(0),
     catalog = $state<View>(initial());
   let mobileMenu = $state(false);
+  let fullRef = $state<{ id: string; label: string } | null>(null),
+    refPage = $state(0),
+    refContent = $state<View>(initial());
+  let selectedProjectLabel = $state(""),
+    selectedAgentLabel = $state("");
+
   const statuses: Record<string, string> = {
     DRAFT: "草稿",
     READY: "待执行",
@@ -73,6 +81,10 @@
   const modes = { system: "随系统", light: "亮色", dark: "暗色" };
   const appearance = ["system", "light", "dark"] as const;
   function titleOf(s: View) {
+    if (s.errorCode === "OBSERVATION_BUSY")
+      return "服务正在处理其他观察，请稍后重试";
+    if (s.errorCode === "LIMIT_EXCEEDED")
+      return "本次观察超过读取预算，请缩小查询范围";
     return {
       loading: "正在读取",
       live: "实时连接",
@@ -97,20 +109,36 @@
     catalogPage = 0;
     mobileMenu = false;
     clearDetail();
+    fullRef = null;
     if (ready) history.replaceState(null, "", n === "tasks" ? "/" : "/" + n);
   }
-  function filter(k: "status" | "project" | "agent", v: string) {
+  function filter(
+    k: "status" | "project" | "agent",
+    v: string,
+    label?: string,
+  ) {
     nav = "tasks";
     page = 0;
     clearDetail();
     if (k === "status") status = v;
-    if (k === "project") project = v;
-    if (k === "agent") agent = v;
+    if (k === "project") {
+      project = v;
+      selectedProjectLabel =
+        label ?? projects.rows.find((r) => r.id === v)?.label ?? v;
+    }
+    if (k === "agent") {
+      agent = v;
+      selectedAgentLabel =
+        label ?? agents.rows.find((r) => r.id === v)?.label ?? v;
+    }
+    fullRef = null;
     mobileMenu = false;
   }
   function clearFilters() {
     project = "";
     agent = "";
+    selectedProjectLabel = "";
+    selectedAgentLabel = "";
     status = "";
     priority = "";
     keyword = "";
@@ -118,11 +146,17 @@
     page = 0;
     clearDetail();
   }
+  function selectDirectory(k: "project" | "agent", row: Row) {
+    clearFilters();
+    filter(k, row.id, row.label);
+  }
   function choose(row: Row, event: Event) {
     returnFocus = event.currentTarget as HTMLElement;
     // The old detail and body never remain visible while navigating to another requirement.
     detail = initial();
     body = initial();
+    activeAgents = initial();
+    activeAgentPage = 0;
     bodyPage = 0;
     picked = { id: row.id, project: row.projectId };
     detailPage = 0;
@@ -133,6 +167,8 @@
     picked = null;
     detail = initial();
     body = initial();
+    activeAgents = initial();
+    activeAgentPage = 0;
     bodyPage = 0;
     void tick().then(() => {
       if (returnFocus?.isConnected) returnFocus.focus();
@@ -147,6 +183,7 @@
   function signout() {
     desk.logout();
     logged = false;
+    fullRef = null;
     clearDetail();
   }
   onMount(() => {
@@ -227,6 +264,8 @@
             if (detail.meta.bodyVersion && v.meta.bodyVersion) detailPage = 0;
             bodyPage = 0;
             body = initial();
+            activeAgentPage = 0;
+            activeAgents = initial();
           }
           detail = v;
           if (v.state === "forbidden" || v.state === "signedOut") clearDetail();
@@ -251,11 +290,59 @@
       },
     );
   });
+  $effect(() => {
+    const version = detail.meta.bodyVersion;
+    if (!ready || !picked || !version) return;
+    return desk.observe(
+      {
+        topic: "activeAgents",
+        project: picked.project,
+        requirement: picked.id,
+        version: version,
+        page: activeAgentPage,
+        limit: 24,
+      },
+      (v) => {
+        activeAgents = v;
+      },
+    );
+  });
+  $effect(() => {
+    if (!ready || !fullRef) return;
+    return desk.observe(
+      { topic: "projectRef", project: fullRef.id, page: refPage, limit: 1 },
+      (v) => {
+        refContent = v;
+        if (v.state === "forbidden" || v.state === "signedOut") fullRef = null;
+      },
+    );
+  });
+  function showRef(r: Row) {
+    refContent = initial();
+    refPage = 0;
+    fullRef = { id: r.id, label: r.label };
+  }
+  function changeRefPage(p: number) {
+    refContent = initial();
+    refPage = p;
+  }
   function changeBodyPage(next: number) {
     body = initial();
     bodyPage = next;
   }
   const current = $derived(nav === "tasks" ? tasks : catalog);
+  const hasObservationError = $derived(
+    [
+      tasks,
+      projects,
+      agents,
+      catalog,
+      detail,
+      body,
+      activeAgents,
+      refContent,
+    ].some((v) => v.state === "error"),
+  );
   const isAuth = $derived(logged && tasks.state !== "signedOut");
   const count = (s: string): number => tasks.meta.counts?.[s] ?? 0;
 </script>
@@ -270,6 +357,7 @@
   onkeydown={(e) => {
     if (e.key === "Escape") {
       if (picked) clearDetail();
+      else if (fullRef) fullRef = null;
       else mobileMenu = false;
     }
   }}
@@ -297,7 +385,10 @@
     {#each projects.rows.slice(0, 7) as p (p.id)}<button
         class="railproject railtext"
         onclick={() => filter("project", p.id)}
-        ><span class="projectdot"></span>{p.label}</button
+        title={p.label}
+        ><span class="projectdot"></span><span class="railproject-label"
+          >{p.label}</span
+        ></button
       >{/each}
     <div class="railfoot railtext">
       <b>手动执行模式</b><small>观察面板不领取或执行任务</small>
@@ -316,7 +407,10 @@
         class="spacer"
       ></span><span class="conn" data-state={current.state}
         >{titleOf(current)}</span
-      ><select class="appearance" aria-label="外观" bind:value={theme}
+      >{#if isAuth && hasObservationError}<button
+          class="textbtn"
+          onclick={() => desk.retryErrors()}>重试读取</button
+        >{/if}<select class="appearance" aria-label="外观" bind:value={theme}
         >{#each appearance as m}<option value={m}>{modes[m]}</option
           >{/each}</select
       >{#if isAuth}<button class="textbtn" onclick={signout}>退出</button>{/if}
@@ -398,10 +492,14 @@
             >
             <label
               >项目<select
-                value={project}
+                aria-label="项目"
+                bind:value={project}
                 onchange={(e) => filter("project", e.currentTarget.value)}
                 ><option value="">全部项目</option
-                >{#each projects.rows as p}<option value={p.id}
+                >{#if project && !projects.rows.some((p) => p.id === project)}<option
+                    value={project}>{selectedProjectLabel}</option
+                  >{/if}
+                {#each projects.rows as p (p.id)}<option value={p.id}
                     >{p.label}</option
                   >{/each}</select
               ></label
@@ -409,7 +507,7 @@
             <label
               >状态<select
                 aria-label="状态"
-                value={status}
+                bind:value={status}
                 onchange={(e) => filter("status", e.currentTarget.value)}
                 ><option value="">全部状态</option><option value="ATTENTION"
                   >需要处理</option
@@ -420,10 +518,15 @@
             >
             <label
               >代理<select
-                value={agent}
+                aria-label="代理"
+                bind:value={agent}
                 onchange={(e) => filter("agent", e.currentTarget.value)}
                 ><option value="">全部代理</option
-                >{#each agents.rows as a}<option value={a.id}>{a.label}</option
+                >{#if agent && !agents.rows.some((a) => a.id === agent)}<option
+                    value={agent}>{selectedAgentLabel}</option
+                  >{/if}
+                {#each agents.rows as a (a.id)}<option value={a.id}
+                    >{a.label}</option
                   >{/each}</select
               ></label
             >
@@ -448,6 +551,14 @@
                 ><option value="title">标题</option></select
               ></label
             ><button class="textbtn" onclick={clearFilters}>重置</button>
+            {#if (projects.meta.total ?? 0) > projects.rows.length}<button
+                class="textbtn"
+                onclick={() => selectNav("projects")}>全部项目目录</button
+              >{/if}
+            {#if (agents.meta.total ?? 0) > agents.rows.length}<button
+                class="textbtn"
+                onclick={() => selectNav("agents")}>全部代理目录</button
+              >{/if}
           </div>
           {#if tasks.rows.length}{#if layout === "list"}<div class="tablewrap">
                 <table>
@@ -467,7 +578,9 @@
                             >v{t.version} · {t.id.slice(0, 8)}
                             {t.attention ? "· 需要处理" : ""}
                             {t.phases ? "· " + t.phases : ""}
-                            {t.agents ? "· " + t.agents : ""}</small
+                            {t.agents ? "· " + t.agents : ""}{t.agentCount > 1
+                              ? " 等 " + t.agentCount + " 个活跃代理"
+                              : ""}</small
                           ></td
                         ><td>{t.project}</td><td
                           ><span class="pill" data-s={t.status}
@@ -520,17 +633,25 @@
             <Badge color="gray">{catalog.meta.total ?? "—"}</Badge>
           </div>
           <div class="directory">
-            {#each catalog.rows as r (r.id)}<button
-                onclick={() =>
-                  filter(nav === "agents" ? "agent" : "project", r.id)}
-                ><strong>{r.label}</strong><span>{r.ref ?? "未提供"}</span
-                ><small
-                  >{r.enabled ? "启用" : "停用"} · 活跃执行 {r.inflight}{typeof r.requirements ===
-                  "number"
-                    ? " · 需求 " + r.requirements
-                    : ""}{r.model ? " · " + r.model : ""}</small
-                ></button
-              >{:else}<p>
+            {#each catalog.rows as r (r.id)}<article class="directory-card">
+                <button
+                  onclick={() =>
+                    selectDirectory(nav === "agents" ? "agent" : "project", r)}
+                  ><strong>{r.label}</strong><span
+                    >{r.refPaged
+                      ? "长Git引用，按需查看"
+                      : (r.ref ?? "未提供")}</span
+                  ><small
+                    >{r.enabled ? "启用" : "停用"} · 活跃执行 {r.inflight}{typeof r.requirements ===
+                    "number"
+                      ? " · 需求 " + r.requirements
+                      : ""}{r.model ? " · " + r.model : ""}</small
+                  ></button
+                >{#if nav === "projects" && r.refPaged}<button
+                    class="ref-button"
+                    onclick={() => showRef(r)}>查看完整Git引用</button
+                  >{/if}
+              </article>{:else}<p>
                 {catalog.state === "live" ? "没有可见记录" : titleOf(catalog)}
               </p>{/each}
           </div>
@@ -578,6 +699,25 @@
           {:else}<p>{titleOf(body)}</p>{/if}
         </article>
       {/if}
+      {#if activeAgents.state === "live" && activeAgents.meta.bodyVersion === detail.meta.bodyVersion && activeAgents.rows.length}
+        <article aria-label="当前活跃代理">
+          <small>当前活跃代理 · {activeAgents.meta.total}</small>
+          {#each activeAgents.rows as a (a.id)}<p>
+              {a.label} · {a.inflight} 执行
+            </p>{/each}
+          <footer>
+            <button
+              disabled={!activeAgentPage}
+              onclick={() => activeAgentPage--}>代理上一页</button
+            >
+            <button
+              disabled={(activeAgentPage + 1) * 24 >=
+                (activeAgents.meta.total ?? 0)}
+              onclick={() => activeAgentPage++}>代理下一页</button
+            >
+          </footer>
+        </article>
+      {/if}
       {#if detail.meta.claimability}<p class="muted">
           当前身份：{detail.meta.claimability === "ELIGIBLE"
             ? "存在可领取工作项"
@@ -605,6 +745,27 @@
           >更多记录</button
         >
       </footer>
+    </aside>{/if}
+  {#if fullRef}<aside class="detail" aria-label="完整Git引用">
+      <div class="panelhead">
+        <h2>完整Git引用</h2>
+        <button aria-label="关闭Git引用" onclick={() => (fullRef = null)}
+          >×</button
+        >
+      </div>
+      <p>{fullRef.label}</p>
+      {#if refContent.state === "live" && refContent.rows.length}<pre
+          class="requirement-body">{refContent.rows[0].text}</pre>
+        <footer>
+          <button disabled={!refPage} onclick={() => changeRefPage(refPage - 1)}
+            >引用上一页</button
+          ><span>{refPage + 1}/{refContent.meta.bodyPageCount}</span>
+          <button
+            disabled={refPage + 1 >= (refContent.meta.bodyPageCount ?? 0)}
+            onclick={() => changeRefPage(refPage + 1)}>引用下一页</button
+          >
+        </footer>
+      {:else}<p>{titleOf(refContent)}</p>{/if}
     </aside>{/if}
   <nav class="bottom" aria-label="移动端导航">
     {#each ["tasks", "projects", "agents"] as const as n}<button

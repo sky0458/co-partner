@@ -14,9 +14,17 @@ export type View = {
   seq: number;
   version: number;
   state: "loading" | "live" | "stale" | "forbidden" | "error" | "signedOut";
+  errorCode?: string;
 };
 export type Query = {
-  topic: "projects" | "agents" | "tasks" | "detail" | "body";
+  topic:
+    | "projects"
+    | "agents"
+    | "tasks"
+    | "detail"
+    | "body"
+    | "projectRef"
+    | "activeAgents";
   version?: string;
   project?: string;
   requirement?: string;
@@ -41,6 +49,10 @@ export type Frame = {
   remove?: string[];
   meta?: Meta;
   code?: string;
+  index?: number;
+  count?: number;
+  bytes?: number;
+  data?: string;
 };
 export function keyOf(x: Record<string, unknown>): string {
   return JSON.stringify(
@@ -109,6 +121,90 @@ export function applyFrame(v: View, f: Frame): View | null {
     state: "live",
   };
 }
+const MAX_PACKET_BYTES = 4 * 1024 * 1024;
+const MAX_PART_BYTES = 256 * 1024;
+const encoder = new TextEncoder();
+/** Exactly one ordered logical packet per socket. No partial rows are exposed to a view. */
+export class PacketParts {
+  private active?: {
+    id: string;
+    request: string;
+    seq: number;
+    count: number;
+    bytes: number;
+    received: number;
+    pieces: string[];
+  };
+  pending() {
+    return this.active;
+  }
+  reset() {
+    this.active = undefined;
+  }
+  push(f: Frame): Frame | undefined | null {
+    if (
+      f.type !== "part" ||
+      typeof f.id !== "string" ||
+      typeof f.request !== "string" ||
+      !Number.isSafeInteger(f.seq) ||
+      f.seq! < 1 ||
+      !Number.isSafeInteger(f.count) ||
+      f.count! < 2 ||
+      f.count! > Math.ceil(MAX_PACKET_BYTES / MAX_PART_BYTES) + 1 ||
+      !Number.isSafeInteger(f.bytes) ||
+      f.bytes! < 1 ||
+      f.bytes! > MAX_PACKET_BYTES ||
+      !Number.isSafeInteger(f.index) ||
+      f.index! < 0 ||
+      f.index! >= f.count! ||
+      typeof f.data !== "string"
+    )
+      return null;
+    const partBytes = encoder.encode(f.data).length;
+    if (!partBytes || partBytes > MAX_PART_BYTES) return null;
+    if (!this.active) {
+      if (f.index !== 0) return null;
+      this.active = {
+        id: f.id,
+        request: f.request,
+        seq: f.seq!,
+        count: f.count!,
+        bytes: f.bytes!,
+        received: 0,
+        pieces: [],
+      };
+    }
+    const a = this.active;
+    if (
+      a.id !== f.id ||
+      a.request !== f.request ||
+      a.seq !== f.seq ||
+      a.count !== f.count ||
+      a.bytes !== f.bytes ||
+      a.pieces.length !== f.index ||
+      a.received + partBytes > a.bytes
+    )
+      return null;
+    a.pieces.push(f.data);
+    a.received += partBytes;
+    if (a.pieces.length !== a.count) return undefined;
+    this.reset();
+    if (a.received !== a.bytes) return null;
+    try {
+      const result: Frame = JSON.parse(a.pieces.join(""));
+      if (
+        (result.type !== "snapshot" && result.type !== "delta") ||
+        result.id !== a.id ||
+        result.request !== a.request ||
+        result.seq !== a.seq
+      )
+        return null;
+      return result;
+    } catch {
+      return null;
+    }
+  }
+}
 type Slot = {
   query: Query;
   id: string;
@@ -167,6 +263,15 @@ export class LiveDesk {
         this.slots.delete(key);
       }
     };
+  }
+  /** Explicit, scoped retry of failed observations; no polling or connection restart. */
+  retryErrors() {
+    if (this.sock?.readyState !== WebSocket.OPEN) return;
+    for (const s of this.slots.values()) {
+      if (s.view.state !== "error") continue;
+      this.out(s, initial());
+      this.tell(s);
+    }
   }
   login(token: string) {
     this.logout();
@@ -286,6 +391,7 @@ export class LiveDesk {
           if (ws.readyState === WebSocket.OPEN) ws.send('{"op":"ping"}');
         }, 10000);
       };
+      const parts = new PacketParts();
       ws.onmessage = (event) => {
         if (e !== this.epoch || this.sock !== ws) return;
         let f: Frame;
@@ -301,13 +407,32 @@ export class LiveDesk {
           return;
         }
         if (f.type === "pong") return;
-        const s = [...this.slots.values()].find(
-          (s) => s.id === f.id && s.request === f.request,
-        );
+        const matching = (id?: string, request?: string) =>
+          [...this.slots.values()].find(
+            (s) => s.id === id && s.request === request,
+          );
+        const pendingPart = parts.pending();
+        if (pendingPart && !matching(pendingPart.id, pendingPart.request))
+          parts.reset();
+        const s = matching(f.id, f.request);
         if (!s) return;
+        if (f.type === "part") {
+          const result = parts.push(f);
+          if (result === null) {
+            ws.close();
+            return;
+          }
+          if (result === undefined) return;
+          f = result;
+        } else if (parts.pending()) {
+          // The server always emits one contiguous batch. A missing/duplicated segment is not a delta.
+          ws.close();
+          return;
+        }
         if (f.type === "error") {
           this.out(s, {
             ...initial(),
+            errorCode: f.code,
             state:
               f.code === "FORBIDDEN" || f.code === "NOT_FOUND"
                 ? "forbidden"

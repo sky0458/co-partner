@@ -33,6 +33,29 @@ fn decode(raw: Vec<String>) -> ControlResult<Vec<Value>> {
         .map(|row| serde_json::from_str(row).map_err(|_| invalid_row()))
         .collect()
 }
+fn text_page(text: &str, page: u32, mut meta: Value) -> ControlResult<ObservationPage> {
+    // Rust Unicode scalar iteration preserves NUL and every multibyte character.
+    // 8192 scalars fit < 64KiB of JSON even for control characters escaped as six bytes.
+    let total_pages = text.chars().count().div_ceil(BODY_PAGE_CHARS).max(1);
+    let page = page as usize;
+    if page >= total_pages {
+        return Err(absent());
+    }
+    let fragment: String = text
+        .chars()
+        .skip(page * BODY_PAGE_CHARS)
+        .take(BODY_PAGE_CHARS)
+        .collect();
+    meta["bodyPageCount"] = json!(total_pages);
+    let id = meta["bodyVersion"].as_str().map_or_else(
+        || format!("project-ref:{page}"),
+        |version| format!("body:{version}:{page}"),
+    );
+    Ok(ObservationPage {
+        rows: vec![json!({"id":id,"text":fragment})],
+        meta,
+    })
+}
 impl SqliteControlTransaction {
     pub(super) async fn observer_read(
         &mut self,
@@ -45,9 +68,9 @@ impl SqliteControlTransaction {
         let result = match q.topic {
             Topic::Projects | Topic::Agents => {
                 let rel = if q.topic == Topic::Projects {
-                    "SELECT p.id,p.name AS label,p.enabled, p.target_ref AS ref,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2)"
+                    "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2)"
                 } else {
-                    "SELECT DISTINCT p.id,p.display_name AS label,(p.enabled AND ep.enabled) AS enabled,ep.engine AS ref,ep.model_label AS model FROM executor_profiles ep JOIN principals p ON p.id=ep.principal_id JOIN project_members pm ON pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND pm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') WHERE EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL) AND (?2 IS NULL OR pm.project_id=?2)"
+                    "SELECT DISTINCT p.id,p.display_name AS label,(p.enabled AND ep.enabled) AS enabled,ep.engine AS ref,0 AS refPaged,ep.model_label AS model FROM executor_profiles ep JOIN principals p ON p.id=ep.principal_id JOIN project_members pm ON pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND pm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') WHERE EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL) AND (?2 IS NULL OR pm.project_id=?2)"
                 };
                 // Limit the directory before looking up per-row counts. Executor totals may
                 // only cover visible projects, even when an agent also belongs to other teams.
@@ -58,7 +81,7 @@ impl SqliteControlTransaction {
                     ("NULL",
                      "(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?5 AND (?2 IS NULL OR e.project_id=?2) AND EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=e.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL))")
                 };
-                let sql=format!("WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY label,id LIMIT ?3 OFFSET ?4) SELECT json_object('id',id,'label',label,'enabled',enabled,'ref',ref,'model',model,'requirements',{requirements},'inflight',{inflight}) FROM d ORDER BY label,id");
+                let sql=format!("WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY label,id LIMIT ?3 OFFSET ?4) SELECT json_object('id',id,'label',label,'enabled',enabled,'ref',ref,'refPaged',refPaged,'model',model,'requirements',{requirements},'inflight',{inflight}) FROM d ORDER BY label,id");
                 let raw = sqlx::query_scalar(&sql)
                     .bind(actor)
                     .bind(&q.project)
@@ -118,6 +141,63 @@ impl SqliteControlTransaction {
                     .map_err(storage)?;
                 serde_json::from_str(&raw).map_err(|_| invalid_row())?
             }
+            Topic::ProjectRef => {
+                // Registered target refs are immutable and reject NUL. SQLite can select the
+                // requested Unicode slice without allocating the full arbitrarily long value.
+                let offset = i64::from(q.page) * BODY_PAGE_CHARS as i64;
+                let (chars, fragment): (i64, String) = sqlx::query_as(
+                    "SELECT length(target_ref),substr(target_ref,?+1,?) FROM projects WHERE id=?",
+                )
+                .bind(offset)
+                .bind(BODY_PAGE_CHARS as i64)
+                .bind(&q.project)
+                .fetch_optional(&mut *self.tx)
+                .await
+                .map_err(storage)?
+                .ok_or_else(absent)?;
+                let pages = (chars.max(1) as usize).div_ceil(BODY_PAGE_CHARS);
+                if q.page as usize >= pages {
+                    return Err(absent());
+                }
+                ObservationPage {
+                    rows: vec![json!({"id":format!("project-ref:{}",q.page),"text":fragment})],
+                    meta: json!({"bodyPageCount":pages}),
+                }
+            }
+            Topic::ActiveAgents => {
+                let version = q
+                    .version
+                    .as_deref()
+                    .ok_or_else(absent)?
+                    .parse::<i64>()
+                    .map_err(|_| absent())?;
+                let head: Option<i64> = sqlx::query_scalar(
+                    "SELECT head_version FROM requirements WHERE project_id=? AND id=?",
+                )
+                .bind(&q.project)
+                .bind(&q.requirement)
+                .fetch_optional(&mut *self.tx)
+                .await
+                .map_err(storage)?;
+                if head != Some(version) {
+                    return Err(absent());
+                }
+                let active = "SELECT p.id,p.display_name AS label,COUNT(*) AS inflight FROM requirement_runs r JOIN work_items w ON (w.project_id,w.run_id)=(r.project_id,r.id) JOIN executions e ON (e.project_id,e.work_item_id)=(w.project_id,w.id) JOIN principals p ON p.id=e.principal_id WHERE r.project_id=?1 AND r.requirement_id=?2 AND r.requirement_version=?3 AND r.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=?1 AND x.requirement_id=?2 AND x.requirement_version=?3 ORDER BY x.run_no DESC LIMIT 1) AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?4 GROUP BY p.id,p.display_name";
+                let raw: Vec<String> = sqlx::query_scalar(&format!("SELECT json_object('id',id,'label',label,'inflight',inflight) FROM ({active}) ORDER BY label,id LIMIT ?5 OFFSET ?6"))
+                    .bind(&q.project).bind(&q.requirement).bind(version).bind(now).bind(n).bind(offset).fetch_all(&mut *self.tx).await.map_err(storage)?;
+                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({active})"))
+                    .bind(&q.project)
+                    .bind(&q.requirement)
+                    .bind(version)
+                    .bind(now)
+                    .fetch_one(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                ObservationPage {
+                    rows: decode(raw)?,
+                    meta: json!({"total":total,"bodyVersion":version.to_string()}),
+                }
+            }
             Topic::Detail => {
                 let version: i64 = sqlx::query_scalar(
                     "SELECT head_version FROM requirements WHERE project_id=? AND id=?",
@@ -163,22 +243,7 @@ impl SqliteControlTransaction {
                     .map_err(|_| absent())?;
                 let body: String = sqlx::query_scalar("SELECT v.body_markdown FROM requirements r JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version) WHERE r.project_id=? AND r.id=? AND v.version=?")
                     .bind(&q.project).bind(&q.requirement).bind(version).fetch_optional(&mut *self.tx).await.map_err(storage)?.ok_or_else(absent)?;
-                // Rust Unicode scalar iteration preserves NUL and every multibyte character.
-                // 8192 scalars fit < 64KiB of JSON even for control characters escaped as six bytes.
-                let total_pages = body.chars().count().div_ceil(BODY_PAGE_CHARS).max(1);
-                let page = q.page as usize;
-                if page >= total_pages {
-                    return Err(absent());
-                }
-                let text: String = body
-                    .chars()
-                    .skip(page * BODY_PAGE_CHARS)
-                    .take(BODY_PAGE_CHARS)
-                    .collect();
-                ObservationPage {
-                    rows: vec![json!({"id":format!("body:{version}:{page}"),"text":text})],
-                    meta: json!({"bodyVersion":version.to_string(),"bodyPageCount":total_pages}),
-                }
+                text_page(&body, q.page, json!({"bodyVersion":version.to_string()}))?
             }
         };
         Ok(result)
