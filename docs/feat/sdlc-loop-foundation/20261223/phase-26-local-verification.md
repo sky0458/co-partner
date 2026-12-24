@@ -1,0 +1,6 @@
+# Phase 26 — verified delivery durable intent and external facts
+- Actual isolated Git target change through independent test Git process; real MCP complete validation/review/prepare/confirm. No user repository merge or release.
+- Late independent authoritative FAIL after actual target change retains the external factual receipt but returns UNKNOWN and run not DONE; higher PASS, fresh independent two-person review, explicit same-intent OWNER reauthorization accepted the same observed effect (no second external action).
+- Persist the external observation separately before later gates, bind exact candidate epoch and immutable intent. Globally unique provider reference index in migration 0006 prevents external fact reuse across intents/projects. Revocation is nonterminal for external outcomes; current permissions/CI/review remain required.
+- Release condition: exact published release ID after original authorization, no draft/prerelease, candidate tag and independently approved full artifact SHA256 set, stable provider asset identities across reads. Provider fixture negative cases, no actual live GitHub release.
+- Remaining production acceptance: real external provider network/IdP/authorized execution, actual release and remote-action crash/recovery; no status elevation based on fixtures.

@@ -1,0 +1,1537 @@
+# Co-Partner SQLite 数据字典（中文）
+
+本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
+
+## `resource_registry`
+
+全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 固定单例1；约束整库仅有一个当前受信配置代际。 |
+| `generation` | INTEGER | 否 | — | — | 受信部署配置代际，正整数且严格单调逐代CAS。 |
+| `registry_digest` | TEXT | 否 | — | — | 规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE resource_registry (
+    -- 字典：singleton — 固定单例1；约束整库仅有一个当前受信配置代际。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：generation — 受信部署配置代际，正整数且严格单调逐代CAS。
+    generation INTEGER NOT NULL CHECK(generation>0),
+    -- 字典：registry_digest — 规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。
+    registry_digest TEXT NOT NULL CHECK(length(registry_digest)=64),
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+
+## `cursor_signing`
+
+服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 单例常量 1；保证同一数据库所有进程使用相同签名密钥。 |
+| `signing_key` | BLOB | 否 | — | — | 32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE cursor_signing (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：signing_key — 32 字节高熵服务端 HMAC 密钥；启动时由系统随机源生成，禁止 API 暴露。
+    signing_key BLOB NOT NULL CHECK(length(signing_key)=32)
+) STRICT;
+```
+
+**索引：**
+
+## `principals`
+
+认证主体：由可信认证环境预配，不存储凭据或密码。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 认证主体 UUID；服务端生成规范小写字符串。 |
+| `issuer` | TEXT | 否 | — | — | 认证签发方的稳定标识；与 subject 组成真实身份。 |
+| `subject` | TEXT | 否 | — | — | 签发方内唯一主体标识。 |
+| `kind` | TEXT | 否 | — | — | 实体分类；取值见枚举说明及对应 CHECK。 取值：`HUMAN`=人工认证主体；`EXECUTOR`=执行器主体；`SCHEDULER`=调度主体；`SYSTEM`=系统服务主体。 |
+| `display_name` | TEXT | 否 | — | — | 便于人阅读的主体显示名称，不用作认证凭证。 |
+| `enabled` | INTEGER | 否 | 1 | — | 启用标志，0=禁用、1=启用；具体影响由领域规则决定。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE principals (
+    -- 字典：id — 认证主体 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：issuer — 认证签发方的稳定标识；与 subject 组成真实身份。
+    issuer TEXT NOT NULL,
+    -- 字典：subject — 签发方内唯一主体标识。
+    subject TEXT NOT NULL,
+    -- 字典：kind — 实体分类；取值见枚举说明及对应 CHECK。
+    kind TEXT NOT NULL CHECK (kind IN ('HUMAN','EXECUTOR','SCHEDULER','SYSTEM')),
+    -- 字典：display_name — 便于人阅读的主体显示名称，不用作认证凭证。
+    display_name TEXT NOT NULL,
+    -- 字典：enabled — 启用标志，0=禁用、1=启用；具体影响由领域规则决定。
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    UNIQUE (issuer,subject)
+) STRICT;
+```
+
+**索引：**
+- `ix_principal_page`：认证主体创建时间与标识分页。
+  `CREATE INDEX ix_principal_page ON principals(created_at_ms,id)`
+- `sqlite_autoindex_principals_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_principals_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `executor_profiles`
+
+执行器档案：登记已预配主体的引擎、能力和启用状态，不以模型标签证明身份。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `principal_id` | TEXT | 否 | — | 1 | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `engine` | TEXT | 否 | — | — | 受信任登记或冻结的执行器引擎标签。 |
+| `model_label` | TEXT | 是 | — | — | 模型描述标签，仅用于展示与审计，不能证明身份。 |
+| `capabilities_json` | TEXT | 否 | — | — | JSON 数组：经授权的执行能力标签。 |
+| `enabled` | INTEGER | 否 | — | — | 启用标志，0=禁用、1=启用；具体影响由领域规则决定。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE executor_profiles (
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT PRIMARY KEY REFERENCES principals(id),
+    -- 字典：engine — 受信任登记或冻结的执行器引擎标签。
+    engine TEXT NOT NULL,
+    -- 字典：model_label — 模型描述标签，仅用于展示与审计，不能证明身份。
+    model_label TEXT,
+    -- 字典：capabilities_json — JSON 数组：经授权的执行能力标签。
+    capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json) AND json_type(capabilities_json)='array'),
+    -- 字典：enabled — 启用标志，0=禁用、1=启用；具体影响由领域规则决定。
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_executor_profiles_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `projects`
+
+项目：绑定单一代码仓库与目标引用，持有当前策略指针。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 项目 UUID；服务端生成规范小写字符串。 |
+| `slug` | TEXT | 否 | — | — | 项目唯一、人可读的 URL 友好短标识。 |
+| `name` | TEXT | 否 | — | — | 项目显示名称。 |
+| `repository_url` | TEXT | 否 | — | — | 经允许的项目 Git 仓库 URL，注册后不可变。 |
+| `target_ref` | TEXT | 否 | — | — | Git 完整目标引用，注册项目时确定；交付严格匹配。 |
+| `enabled` | INTEGER | 否 | — | — | 启用标志，0=禁用、1=启用；具体影响由领域规则决定。 |
+| `policy_version` | INTEGER | 否 | — | — | 项目策略正整数版本；Run 指向冻结快照。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE projects (
+    -- 字典：id — 项目 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：slug — 项目唯一、人可读的 URL 友好短标识。
+    slug TEXT NOT NULL UNIQUE,
+    -- 字典：name — 项目显示名称。
+    name TEXT NOT NULL,
+    -- 字典：repository_url — 经允许的项目 Git 仓库 URL，注册后不可变。
+    repository_url TEXT NOT NULL,
+    -- 字典：target_ref — Git 完整目标引用，注册项目时确定；交付严格匹配。
+    target_ref TEXT NOT NULL,
+    -- 字典：enabled — 启用标志，0=禁用、1=启用；具体影响由领域规则决定。
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    -- 字典：policy_version — 项目策略正整数版本；Run 指向冻结快照。
+    policy_version INTEGER NOT NULL CHECK (policy_version >= 1),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (id,policy_version) REFERENCES project_policies(project_id,version) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+```
+
+**索引：**
+- `ix_project_page`：项目全局稳定创建时间与标识分页。
+  `CREATE INDEX ix_project_page ON projects(created_at_ms,id)`
+- `sqlite_autoindex_projects_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_projects_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `project_members`
+
+项目成员角色：授权与撤销历史，禁止撤销最后 OWNER（领域规则）。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `principal_id` | TEXT | 否 | — | 2 | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `role` | TEXT | 否 | — | 3 | 角色分类，项目角色或任务角色；以所在表 CHECK 为准。 取值：`OWNER`=项目所有者；`EDITOR`=需求维护者；`DISPATCHER`=调度协调者；`DEVELOPER`=开发执行者；`VALIDATOR`=验证执行者；`REVIEWER`=独立代码审查者；`VERIFIER`=独立证据来源核验者；`READER`=项目只读成员。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `revoked_at_ms` | INTEGER | 是 | — | — | 成员撤权时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE project_members (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：role — 角色分类，项目角色或任务角色；以所在表 CHECK 为准。
+    role TEXT NOT NULL CHECK (role IN ('OWNER','EDITOR','DISPATCHER','DEVELOPER','VALIDATOR','REVIEWER','VERIFIER','READER')),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：revoked_at_ms — 成员撤权时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    revoked_at_ms INTEGER,
+    PRIMARY KEY (project_id,principal_id,role)
+) STRICT;
+```
+
+**索引：**
+- `ix_member_principal`：按主体查找未撤销的项目成员资格。
+  `CREATE INDEX ix_member_principal ON project_members(principal_id,project_id) WHERE revoked_at_ms IS NULL`
+- `sqlite_autoindex_project_members_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `project_policies`
+
+项目策略：不可变版本及内容摘要，Run 冻结使用指定版本。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `version` | INTEGER | 否 | — | 2 | 所属聚合单调递增的正整数内容版本。 |
+| `policy_json` | TEXT | 否 | — | — | 规范化 JSON 对象：执行、租约、验证、审查及交付策略；按版本冻结。 |
+| `digest` | TEXT | 否 | — | — | 策略规范 JSON 的 SHA-256 摘要（64 位十六进制字符）。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE project_policies (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    -- 字典：version — 所属聚合单调递增的正整数内容版本。
+    version INTEGER NOT NULL CHECK (version >= 1),
+    -- 字典：policy_json — 规范化 JSON 对象：执行、租约、验证、审查及交付策略；按版本冻结。
+    policy_json TEXT NOT NULL CHECK (json_valid(policy_json) AND json_type(policy_json)='object'),
+    -- 字典：digest — 策略规范 JSON 的 SHA-256 摘要（64 位十六进制字符）。
+    digest TEXT NOT NULL CHECK (length(digest)=64),
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id,version)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_project_policies_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `requirements`
+
+需求稳定标识：当前内容版本指针与乐观并发修订号。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 需求稳定标识 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `external_ref` | TEXT | 是 | — | — | 外部系统提供的相关引用；不是身份、真实性或成功的证明。 |
+| `head_version` | INTEGER | 否 | — | — | 当前需求内容版本号，必须引用真实不可变版本。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE requirements (
+    -- 字典：id — 需求稳定标识 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    -- 字典：external_ref — 外部系统提供的相关引用；不是身份、真实性或成功的证明。
+    external_ref TEXT,
+    -- 字典：head_version — 当前需求内容版本号，必须引用真实不可变版本。
+    head_version INTEGER NOT NULL CHECK (head_version >= 1),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,external_ref),
+    FOREIGN KEY (project_id,id,head_version) REFERENCES requirement_versions(project_id,requirement_id,version) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+```
+
+**索引：**
+- `ix_requirement_page`：需求按项目与创建时间稳定分页。
+  `CREATE INDEX ix_requirement_page ON requirements(project_id,created_at_ms,id)`
+- `ix_requirements_project`：项目需求按最近更新稳定分页。
+  `CREATE INDEX ix_requirements_project ON requirements(project_id,updated_at_ms DESC,id)`
+- `sqlite_autoindex_requirements_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirements_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirements_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `requirement_versions`
+
+需求不可变内容版本：正文、验收条目、引用、优先级及作者。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `requirement_id` | TEXT | 否 | — | 2 | 稳定需求 UUID，非内容版本或执行标识。 |
+| `version` | INTEGER | 否 | — | 3 | 所属聚合单调递增的正整数内容版本。 |
+| `title` | TEXT | 否 | — | — | 需求或任务标题，当作数据而非执行系统指令。 |
+| `body_markdown` | TEXT | 否 | — | — | 冻结的标准 Markdown 需求正文。 |
+| `acceptance_json` | TEXT | 否 | — | — | JSON 数组：验收项稳定 ID 与业务描述。 |
+| `references_json` | TEXT | 否 | — | — | JSON 数组：有界授权引用 label/URI/可选 SHA-256，不自动访问。 |
+| `priority` | INTEGER | 否 | — | — | 调度优先级整数，0–100，大值优先。 |
+| `content_sha256` | TEXT | 否 | — | — | 该需求版本规范化业务内容的 SHA-256（64 位十六进制字符）。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE requirement_versions (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：requirement_id — 稳定需求 UUID，非内容版本或执行标识。
+    requirement_id TEXT NOT NULL,
+    -- 字典：version — 所属聚合单调递增的正整数内容版本。
+    version INTEGER NOT NULL CHECK (version >= 1),
+    -- 字典：title — 需求或任务标题，当作数据而非执行系统指令。
+    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    -- 字典：body_markdown — 冻结的标准 Markdown 需求正文。
+    body_markdown TEXT NOT NULL,
+    -- 字典：acceptance_json — JSON 数组：验收项稳定 ID 与业务描述。
+    acceptance_json TEXT NOT NULL CHECK (json_valid(acceptance_json) AND json_type(acceptance_json)='array'),
+    -- 字典：references_json — JSON 数组：有界授权引用 label/URI/可选 SHA-256，不自动访问。
+    references_json TEXT NOT NULL CHECK (json_valid(references_json) AND json_type(references_json)='array'),
+    -- 字典：priority — 调度优先级整数，0–100，大值优先。
+    priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 100),
+    -- 字典：content_sha256 — 该需求版本规范化业务内容的 SHA-256（64 位十六进制字符）。
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256)=64),
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id,requirement_id,version),
+    FOREIGN KEY (project_id,requirement_id) REFERENCES requirements(project_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_requirement_versions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `requirement_runs`
+
+运行轮次：冻结需求版本、策略及基准提交；一个需求至多一轮非终态。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 运行轮次 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `requirement_id` | TEXT | 否 | — | — | 稳定需求 UUID，非内容版本或执行标识。 |
+| `requirement_version` | INTEGER | 否 | — | — | 运行冻结的需求内容版本号，正整数。 |
+| `run_no` | INTEGER | 否 | — | — | 同需求的运行轮次序号，正整数，保留历史。 |
+| `policy_version` | INTEGER | 否 | — | — | 项目策略正整数版本；Run 指向冻结快照。 |
+| `base_sha` | TEXT | 否 | — | — | 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。 |
+| `delivery_item_id` | TEXT | 否 | — | — | 该运行唯一交付 anchor 的工作项 UUID。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`ACTIVE`=运行已激活；`PAUSED`=人为暂停，不等同取消；`CANCELLING`=取消进行中/仍需对账；`CANCELLED`=已取消，不计为完成；`DONE`=满足领域门禁后完成。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `activated_by` | TEXT | 否 | — | — | 激活运行的授权主体 UUID。 |
+| `rerun_from_id` | TEXT | 是 | — | — | 可选重运行来源：同需求最新已终止的 Run UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE requirement_runs (
+    -- 字典：id — 运行轮次 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：requirement_id — 稳定需求 UUID，非内容版本或执行标识。
+    requirement_id TEXT NOT NULL,
+    -- 字典：requirement_version — 运行冻结的需求内容版本号，正整数。
+    requirement_version INTEGER NOT NULL,
+    -- 字典：run_no — 同需求的运行轮次序号，正整数，保留历史。
+    run_no INTEGER NOT NULL CHECK (run_no >= 1),
+    -- 字典：policy_version — 项目策略正整数版本；Run 指向冻结快照。
+    policy_version INTEGER NOT NULL,
+    -- 字典：base_sha — 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。
+    base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64)),
+    -- 字典：delivery_item_id — 该运行唯一交付 anchor 的工作项 UUID。
+    delivery_item_id TEXT NOT NULL,
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE','PAUSED','CANCELLING','CANCELLED','DONE')),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：activated_by — 激活运行的授权主体 UUID。
+    activated_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：rerun_from_id — 可选重运行来源：同需求最新已终止的 Run UUID。
+    rerun_from_id TEXT,
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    ended_at_ms INTEGER,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,requirement_id,id),
+    UNIQUE (project_id,requirement_id,run_no),
+    FOREIGN KEY (project_id,requirement_id,requirement_version) REFERENCES requirement_versions(project_id,requirement_id,version),
+    FOREIGN KEY (project_id,policy_version) REFERENCES project_policies(project_id,version),
+    FOREIGN KEY (project_id,requirement_id,rerun_from_id) REFERENCES requirement_runs(project_id,requirement_id,id),
+    FOREIGN KEY (project_id,id,delivery_item_id) REFERENCES work_items(project_id,run_id,id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK ((state IN ('DONE','CANCELLED')) = (ended_at_ms IS NOT NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_run_project_state`：项目运行状态及时间分页。
+  `CREATE INDEX ix_run_project_state ON requirement_runs(project_id,state,created_at_ms,id)`
+- `sqlite_autoindex_requirement_runs_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirement_runs_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirement_runs_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirement_runs_4`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_active_requirement_run`：同一需求最多一个非终态运行。
+  `CREATE UNIQUE INDEX uq_active_requirement_run ON requirement_runs(project_id,requirement_id) WHERE state IN ('ACTIVE','PAUSED','CANCELLING')`
+
+## `run_base_proofs`
+
+运行基准证明：可信 Git manager 实际核验的仓库基准及当时目标提交；每次领取重新核验。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | 2 | 冻结运行轮次 UUID。 |
+| `base_sha` | TEXT | 否 | — | — | 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。 |
+| `observed_target_sha` | TEXT | 否 | — | — | 可信 manager 核验时观察到的完整目标引用提交 OID。 |
+| `verified_at_ms` | INTEGER | 否 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE run_base_proofs (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：base_sha — 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。
+    base_sha TEXT NOT NULL CHECK (length(base_sha) IN (40,64)),
+    -- 字典：observed_target_sha — 可信 manager 核验时观察到的完整目标引用提交 OID。
+    observed_target_sha TEXT NOT NULL CHECK (length(observed_target_sha) IN (40,64)),
+    -- 字典：verified_at_ms — 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    verified_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id,run_id),
+    FOREIGN KEY (project_id,run_id) REFERENCES requirement_runs(project_id,id),
+    CHECK (length(base_sha)=length(observed_target_sha))
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_run_base_proofs_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `work_items`
+
+计划节点：冻结 DAG 的执行粒度，阶段和运行状态独立维护。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 计划节点 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | — | 冻结运行轮次 UUID。 |
+| `plan_key` | TEXT | 否 | — | — | 冻结计划内唯一节点键，对依赖输入进行稳定映射。 |
+| `role` | TEXT | 否 | — | — | 角色分类，项目角色或任务角色；以所在表 CHECK 为准。 取值：`CHANGE`=普通变更计划节点；`ANCHOR`=唯一最终整合及交付节点。 |
+| `title` | TEXT | 否 | — | — | 需求或任务标题，当作数据而非执行系统指令。 |
+| `instructions` | TEXT | 否 | — | — | 冻结的节点工程指令，属不可信业务数据。 |
+| `criterion_ids_json` | TEXT | 否 | — | — | JSON 数组：该节点负责的冻结验收条目 ID。 |
+| `allowed_paths_json` | TEXT | 否 | — | — | JSON 数组：节点授权的规范仓库相对路径范围。 |
+| `required_capabilities_json` | TEXT | 否 | — | — | JSON 数组：领取节点所需的登记能力。 |
+| `resource_keys_json` | TEXT | 否 | — | — | JSON 数组：经过规范化的排他资源键，非任意客户端授权。 |
+| `priority` | INTEGER | 否 | — | — | 调度优先级整数，0–100，大值优先。 |
+| `phase` | TEXT | 否 | — | — | 工作阶段（开发、验证、审查、交付），独立于状态。 取值：`DEVELOP`=开发阶段；`VALIDATE`=验证阶段；`REVIEW`=独立审查阶段；`DELIVER`=交付阶段。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`QUEUED`=等待领取；`RUNNING`=有效执行运行中；`RETRY_WAIT`=等待退避后重试；`PAUSED`=人为暂停，不等同取消；`BLOCKED`=存在阻塞/未核实副作用；`NEEDS_INPUT`=等待人工决策；`APPROVED`=已通过审查门禁，等待交付授权；`CANCELLED`=已取消，不计为完成；`DONE`=满足领域门禁后完成。 |
+| `block_reason` | TEXT | 是 | — | — | 阻塞原因编码/描述，说明需要决策、对账或其他合法前置条件。 |
+| `paused_from` | TEXT | 是 | — | — | 暂停前状态，恢复时只允许回到合法状态。 取值：`QUEUED`=等待领取；`RETRY_WAIT`=等待退避后重试；`BLOCKED`=存在阻塞/未核实副作用。 |
+| `candidate_epoch` | INTEGER | 否 | 0 | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 是 | — | — | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `fence_seq` | INTEGER | 否 | 0 | — | 工作项单调递增栅栏序号，授予执行时原子增加。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `available_at_ms` | INTEGER | 否 | — | — | 任务最早可领取时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE work_items (
+    -- 字典：id — 计划节点 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：plan_key — 冻结计划内唯一节点键，对依赖输入进行稳定映射。
+    plan_key TEXT NOT NULL,
+    -- 字典：role — 角色分类，项目角色或任务角色；以所在表 CHECK 为准。
+    role TEXT NOT NULL CHECK (role IN ('CHANGE','ANCHOR')),
+    -- 字典：title — 需求或任务标题，当作数据而非执行系统指令。
+    title TEXT NOT NULL,
+    -- 字典：instructions — 冻结的节点工程指令，属不可信业务数据。
+    instructions TEXT NOT NULL,
+    -- 字典：criterion_ids_json — JSON 数组：该节点负责的冻结验收条目 ID。
+    criterion_ids_json TEXT NOT NULL CHECK (json_valid(criterion_ids_json) AND json_type(criterion_ids_json)='array'),
+    -- 字典：allowed_paths_json — JSON 数组：节点授权的规范仓库相对路径范围。
+    allowed_paths_json TEXT NOT NULL CHECK (json_valid(allowed_paths_json) AND json_type(allowed_paths_json)='array'),
+    -- 字典：required_capabilities_json — JSON 数组：领取节点所需的登记能力。
+    required_capabilities_json TEXT NOT NULL CHECK (json_valid(required_capabilities_json) AND json_type(required_capabilities_json)='array'),
+    -- 字典：resource_keys_json — JSON 数组：经过规范化的排他资源键，非任意客户端授权。
+    resource_keys_json TEXT NOT NULL CHECK (json_valid(resource_keys_json) AND json_type(resource_keys_json)='array'),
+    -- 字典：priority — 调度优先级整数，0–100，大值优先。
+    priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 100),
+    -- 字典：phase — 工作阶段（开发、验证、审查、交付），独立于状态。
+    phase TEXT NOT NULL CHECK (phase IN ('DEVELOP','VALIDATE','REVIEW','DELIVER')),
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('QUEUED','RUNNING','RETRY_WAIT','PAUSED','BLOCKED','NEEDS_INPUT','APPROVED','CANCELLED','DONE')),
+    -- 字典：block_reason — 阻塞原因编码/描述，说明需要决策、对账或其他合法前置条件。
+    block_reason TEXT,
+    -- 字典：paused_from — 暂停前状态，恢复时只允许回到合法状态。
+    paused_from TEXT CHECK (paused_from IN ('QUEUED','RETRY_WAIT','BLOCKED')),
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL DEFAULT 0 CHECK (candidate_epoch >= 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：fence_seq — 工作项单调递增栅栏序号，授予执行时原子增加。
+    fence_seq INTEGER NOT NULL DEFAULT 0 CHECK (fence_seq >= 0),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：available_at_ms — 任务最早可领取时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    available_at_ms INTEGER NOT NULL,
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    ended_at_ms INTEGER,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,run_id,id),
+    UNIQUE (project_id,run_id,plan_key),
+    FOREIGN KEY (project_id,run_id) REFERENCES requirement_runs(project_id,id),
+    FOREIGN KEY (project_id,id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha) DEFERRABLE INITIALLY DEFERRED,
+    CHECK ((candidate_epoch=0 AND candidate_sha IS NULL) OR (candidate_epoch>0 AND candidate_sha IS NOT NULL)),
+    CHECK ((state='PAUSED') = (paused_from IS NOT NULL)),
+    CHECK (phase<>'DELIVER' OR role='ANCHOR'),
+    CHECK (state<>'APPROVED' OR (phase='DELIVER' AND role='ANCHOR')),
+    CHECK ((state IN ('DONE','CANCELLED')) = (ended_at_ms IS NOT NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_claim_queue`：领取候选的阶段、优先级、可用时间及 ID 顺序。
+  `CREATE INDEX ix_claim_queue ON work_items(project_id,phase,priority DESC,available_at_ms,created_at_ms,id)     WHERE state IN ('QUEUED','RETRY_WAIT')`
+- `ix_item_run_state`：按运行与状态读取工作项。
+  `CREATE INDEX ix_item_run_state ON work_items(project_id,run_id,state,id)`
+- `ix_work_page`：工作项按项目与创建时间稳定分页。
+  `CREATE INDEX ix_work_page ON work_items(project_id,created_at_ms,id)`
+- `sqlite_autoindex_work_items_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_work_items_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_work_items_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_work_items_4`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_single_anchor`：每轮运行最多一个交付 anchor。
+  `CREATE UNIQUE INDEX uq_single_anchor ON work_items(project_id,run_id) WHERE role='ANCHOR'`
+
+## `work_item_dependencies`
+
+任务依赖边：同一运行内前置节点关系；无环及 anchor 可达性由领域校验。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | 2 | 冻结运行轮次 UUID。 |
+| `work_item_id` | TEXT | 否 | — | 3 | 关联工作项 UUID。 |
+| `depends_on_id` | TEXT | 否 | — | 4 | 本节点前置依赖的工作项 UUID；禁止自依赖和跨 Run。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE work_item_dependencies (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：depends_on_id — 本节点前置依赖的工作项 UUID；禁止自依赖和跨 Run。
+    depends_on_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,run_id,work_item_id,depends_on_id),
+    FOREIGN KEY (project_id,run_id,work_item_id) REFERENCES work_items(project_id,run_id,id),
+    FOREIGN KEY (project_id,run_id,depends_on_id) REFERENCES work_items(project_id,run_id,id),
+    CHECK (work_item_id <> depends_on_id)
+) STRICT;
+```
+
+**索引：**
+- `ix_dependency_reverse`：反向查找依赖该项的节点。
+  `CREATE INDEX ix_dependency_reverse ON work_item_dependencies(project_id,run_id,depends_on_id,work_item_id)`
+- `sqlite_autoindex_work_item_dependencies_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `executions`
+
+独立执行尝试：租约、隔离引用、fence 和外部对账记录。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 独立执行尝试 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `phase` | TEXT | 否 | — | — | 工作阶段（开发、验证、审查、交付），独立于状态。 取值：`DEVELOP`=开发阶段；`VALIDATE`=验证阶段；`REVIEW`=独立审查阶段。 |
+| `attempt_no` | INTEGER | 否 | — | — | 同工作项同阶段单调递增尝试序号，开发轮次变化也不重置。 |
+| `fence` | INTEGER | 否 | — | — | 该次执行的栅栏令牌，旧执行不能使用过期或被撤销的令牌写入。 |
+| `principal_id` | TEXT | 否 | — | — | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `engine` | TEXT | 是 | — | — | 受信任登记或冻结的执行器引擎标签。 |
+| `model_label` | TEXT | 是 | — | — | 模型描述标签，仅用于展示与审计，不能证明身份。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`LEASED`=租约已授予；`RUNNING`=有效执行运行中；`SUCCEEDED`=该次执行成功；`FAILED`=该次操作失败；`BLOCKED`=存在阻塞/未核实副作用；`NEEDS_INPUT`=等待人工决策；`ABORTED`=执行中止；`EXPIRED`=租约到期；`REVOKED`=权限/执行被撤销。 |
+| `lease_duration_ms` | INTEGER | 否 | — | — | 租约有效时长，单位毫秒，自项目策略取得。 |
+| `leased_at_ms` | INTEGER | 否 | — | — | 租约授予时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `lease_expires_at_ms` | INTEGER | 否 | — | — | 租约到期时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `hard_deadline_ms` | INTEGER | 否 | — | — | 执行不可延长的硬截止时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `heartbeat_seq` | INTEGER | 否 | 0 | — | 执行心跳严格递增序号，初始为 0。 |
+| `last_heartbeat_at_ms` | INTEGER | 是 | — | — | 最后一次成功续租时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `candidate_epoch` | INTEGER | 否 | — | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 是 | — | — | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `work_ref` | TEXT | 否 | — | — | 由服务端分配的本次执行唯一隔离 Git 引用。 |
+| `external_ref` | TEXT | 是 | — | — | 外部系统提供的相关引用；不是身份、真实性或成功的证明。 |
+| `outcome_code` | TEXT | 是 | — | — | 结构化执行结论/失败分类，不以任意字符串改变工作流。 |
+| `summary` | TEXT | 是 | — | — | 有界执行或审查摘要，不保存凭据及大段敏感日志。 |
+| `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `reconciliation_state` | TEXT | 否 | 'NOT_REQUIRED' | — | 失效执行的外部副作用核对状态。 取值：`NOT_REQUIRED`=不需外部对账；`PENDING`=对账待完成；`RESOLVED`=已解决。 |
+| `reconciliation_outcome` | TEXT | 是 | — | — | 可信证据确认的外部结果；UNKNOWN 不能释放资源或当作成功。 取值：`STOPPED`=外部工具确认停止；`NO_EFFECT`=确认未产生副作用；`EFFECT_OBSERVED`=已观测到外部效果；`UNKNOWN`=结果未知，不能视为成功。 |
+| `reconciled_by` | TEXT | 是 | — | — | 完成外部副作用核对的授权主体 UUID。 |
+| `reconciled_at_ms` | INTEGER | 是 | — | — | 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE executions (
+    -- 字典：id — 独立执行尝试 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：phase — 工作阶段（开发、验证、审查、交付），独立于状态。
+    phase TEXT NOT NULL CHECK (phase IN ('DEVELOP','VALIDATE','REVIEW')),
+    -- 字典：attempt_no — 同工作项同阶段单调递增尝试序号，开发轮次变化也不重置。
+    attempt_no INTEGER NOT NULL CHECK (attempt_no >= 1),
+    -- 字典：fence — 该次执行的栅栏令牌，旧执行不能使用过期或被撤销的令牌写入。
+    fence INTEGER NOT NULL CHECK (fence >= 1),
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：engine — 受信任登记或冻结的执行器引擎标签。
+    engine TEXT,
+    -- 字典：model_label — 模型描述标签，仅用于展示与审计，不能证明身份。
+    model_label TEXT,
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('LEASED','RUNNING','SUCCEEDED','FAILED','BLOCKED','NEEDS_INPUT','ABORTED','EXPIRED','REVOKED')),
+    -- 字典：lease_duration_ms — 租约有效时长，单位毫秒，自项目策略取得。
+    lease_duration_ms INTEGER NOT NULL CHECK (lease_duration_ms > 0),
+    -- 字典：leased_at_ms — 租约授予时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    leased_at_ms INTEGER NOT NULL,
+    -- 字典：lease_expires_at_ms — 租约到期时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    lease_expires_at_ms INTEGER NOT NULL,
+    -- 字典：hard_deadline_ms — 执行不可延长的硬截止时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    hard_deadline_ms INTEGER NOT NULL,
+    -- 字典：heartbeat_seq — 执行心跳严格递增序号，初始为 0。
+    heartbeat_seq INTEGER NOT NULL DEFAULT 0 CHECK (heartbeat_seq >= 0),
+    -- 字典：last_heartbeat_at_ms — 最后一次成功续租时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    last_heartbeat_at_ms INTEGER,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch >= 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：work_ref — 由服务端分配的本次执行唯一隔离 Git 引用。
+    work_ref TEXT NOT NULL,
+    -- 字典：external_ref — 外部系统提供的相关引用；不是身份、真实性或成功的证明。
+    external_ref TEXT,
+    -- 字典：outcome_code — 结构化执行结论/失败分类，不以任意字符串改变工作流。
+    outcome_code TEXT,
+    -- 字典：summary — 有界执行或审查摘要，不保存凭据及大段敏感日志。
+    summary TEXT,
+    -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    ended_at_ms INTEGER,
+    -- 字典：reconciliation_state — 失效执行的外部副作用核对状态。
+    reconciliation_state TEXT NOT NULL DEFAULT 'NOT_REQUIRED' CHECK (reconciliation_state IN ('NOT_REQUIRED','PENDING','RESOLVED')),
+    -- 字典：reconciliation_outcome — 可信证据确认的外部结果；UNKNOWN 不能释放资源或当作成功。
+    reconciliation_outcome TEXT CHECK (reconciliation_outcome IN ('STOPPED','NO_EFFECT','EFFECT_OBSERVED','UNKNOWN')),
+    -- 字典：reconciled_by — 完成外部副作用核对的授权主体 UUID。
+    reconciled_by TEXT REFERENCES principals(id),
+    -- 字典：reconciled_at_ms — 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    reconciled_at_ms INTEGER,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,work_item_id,id),
+    UNIQUE (project_id,work_item_id,phase,attempt_no),
+    UNIQUE (project_id,work_item_id,fence),
+    UNIQUE (project_id,work_ref),
+    FOREIGN KEY (project_id,work_item_id) REFERENCES work_items(project_id,id),
+    FOREIGN KEY (project_id,work_item_id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha),
+    CHECK ((candidate_epoch=0 AND candidate_sha IS NULL) OR (candidate_epoch>0 AND candidate_sha IS NOT NULL)),
+    CHECK (lease_expires_at_ms > leased_at_ms AND lease_expires_at_ms <= hard_deadline_ms),
+    CHECK ((state IN ('LEASED','RUNNING')) = (ended_at_ms IS NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_exec_project_actor`：按项目和执行主体查询状态历史。
+  `CREATE INDEX ix_exec_project_actor ON executions(project_id,principal_id,state,leased_at_ms)`
+- `ix_exec_reconcile`：扫描等待外部对账的执行。
+  `CREATE INDEX ix_exec_reconcile ON executions(project_id,reconciliation_state,ended_at_ms) WHERE reconciliation_state='PENDING'`
+- `ix_execution_expiry`：扫描到期活跃执行。
+  `CREATE INDEX ix_execution_expiry ON executions(lease_expires_at_ms,id) WHERE state IN ('LEASED','RUNNING')`
+- `ix_execution_latest`：任务最近执行按租约时间及栅栏顺序读取。
+  `CREATE INDEX ix_execution_latest ON executions(project_id,work_item_id,leased_at_ms DESC,fence DESC)`
+- `ix_execution_page`：执行记录按项目修订租约授予时间及标识分页。
+  `CREATE INDEX ix_execution_page ON executions(project_id,leased_at_ms,id)`
+- `sqlite_autoindex_executions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_executions_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_executions_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_executions_4`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_executions_5`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_executions_6`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_live_attempt`：每个工作项最多一个有效执行。
+  `CREATE UNIQUE INDEX uq_live_attempt ON executions(project_id,work_item_id) WHERE state IN ('LEASED','RUNNING')`
+
+## `candidates`
+
+候选提交：每次开发成功形成不可变 epoch 和精确提交，累计贡献者由历史候选及依赖候选递归追溯。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | 2 | 关联工作项 UUID。 |
+| `epoch` | INTEGER | 否 | — | 3 | 工作项不可变候选轮次，正整数。 |
+| `sha` | TEXT | 否 | — | — | 不可变候选 Git 完整对象 ID（40/64 位）。 |
+| `development_execution_id` | TEXT | 否 | — | — | 生成该候选的开发执行 UUID。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE candidates (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：epoch — 工作项不可变候选轮次，正整数。
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    -- 字典：sha — 不可变候选 Git 完整对象 ID（40/64 位）。
+    sha TEXT NOT NULL CHECK (length(sha) IN (40,64)),
+    -- 字典：development_execution_id — 生成该候选的开发执行 UUID。
+    development_execution_id TEXT NOT NULL,
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (project_id,work_item_id,epoch),
+    UNIQUE (project_id,work_item_id,epoch,sha),
+    UNIQUE (project_id,development_execution_id),
+    FOREIGN KEY (project_id,work_item_id) REFERENCES work_items(project_id,id),
+    FOREIGN KEY (project_id,work_item_id,development_execution_id) REFERENCES executions(project_id,work_item_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_candidates_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_candidates_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_candidates_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `resource_reservations`
+
+独占资源占用：旧执行失效后仍占用，直到证据确认安全释放；使用全局规范资源键。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 独占资源占用 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `execution_id` | TEXT | 否 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
+| `resource_key` | TEXT | 否 | — | — | 全局规范排他资源标识；项目私有键含项目命名空间，共享部署目标使用相同规范键。 |
+| `reserved_at_ms` | INTEGER | 否 | — | — | 资源占用开始时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `released_at_ms` | INTEGER | 是 | — | — | 确认资源可安全释放时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `release_reason` | TEXT | 是 | — | — | 通过对账确认安全释放的原因。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE resource_reservations (
+    -- 字典：id — 独占资源占用 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：execution_id — 关联执行尝试 UUID，不代表调用者拥有该执行。
+    execution_id TEXT NOT NULL,
+    -- 字典：resource_key — 全局规范排他资源标识；项目私有键含项目命名空间，共享部署目标使用相同规范键。
+    resource_key TEXT NOT NULL,
+    -- 字典：reserved_at_ms — 资源占用开始时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    reserved_at_ms INTEGER NOT NULL,
+    -- 字典：released_at_ms — 确认资源可安全释放时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    released_at_ms INTEGER,
+    -- 字典：release_reason — 通过对账确认安全释放的原因。
+    release_reason TEXT,
+    FOREIGN KEY (project_id,execution_id) REFERENCES executions(project_id,id),
+    UNIQUE (project_id,execution_id,resource_key)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_resource_reservations_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_resource_reservations_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_active_resource`：全局相同资源键同时最多一条未释放预约。
+  `CREATE UNIQUE INDEX uq_active_resource ON resource_reservations(resource_key) WHERE released_at_ms IS NULL`
+
+## `evidence`
+
+工程证据：绑定候选 epoch/SHA、来源及独立核验，不以客户端时间判断可信证据新旧。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 工程证据 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `execution_id` | TEXT | 是 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
+| `candidate_epoch` | INTEGER | 否 | — | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 是 | — | — | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `kind` | TEXT | 否 | — | — | 实体分类；取值见枚举说明及对应 CHECK。 取值：`COMMIT`=候选提交证据；`TEST`=测试证据；`CI`=流水线证据；`LOG`=诊断日志引用；`BUILD`=构建证据；`ARTIFACT`=构建产物证据；`RECONCILIATION`=对账证据；`DELIVERY`=交付结果证据。 |
+| `source` | TEXT | 否 | — | — | 证据真实来源类别/标识，只有受信任核验允许通过门禁。 |
+| `check_key` | TEXT | 是 | — | — | 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。 |
+| `external_ref` | TEXT | 是 | — | — | 外部系统提供的相关引用；不是身份、真实性或成功的证明。 |
+| `uri` | TEXT | 是 | — | — | 有界且受授权的证据引用 URI；绝不自动任意下载。 |
+| `sha256` | TEXT | 是 | — | — | 证据对象内容 SHA-256（64 位十六进制字符）。 |
+| `conclusion` | TEXT | 否 | — | — | 工程证据结论，不表示自身已经独立核验。 取值：`PASS`=通过；`FAIL`=不通过；`UNKNOWN`=结果未知，不能视为成功；`INFO`=仅信息性。 |
+| `metadata_json` | TEXT | 否 | — | — | 有界脱敏 JSON 对象：可附可信来源相关结构信息，不藏关键业务状态。 |
+| `verification` | TEXT | 否 | — | — | 证据来源核验状态，门禁只接纳合规已核验结果。 取值：`REPORTED`=已报告，未独立核验；`VERIFIED`=可信来源已核验；`REJECTED`=核验拒绝。 |
+| `source_check_ref` | TEXT | 是 | — | — | 可信系统/独立验证者核验凭证引用。 |
+| `provider_subject` | TEXT | 是 | — | — | 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。 |
+| `provider_revision` | INTEGER | 是 | — | — | 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。 |
+| `verified_by` | TEXT | 是 | — | — | 来源核验的真实授权主体 UUID。 |
+| `verified_at_ms` | INTEGER | 是 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE evidence (
+    -- 字典：id — 工程证据 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：execution_id — 关联执行尝试 UUID，不代表调用者拥有该执行。
+    execution_id TEXT,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch >= 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：kind — 实体分类；取值见枚举说明及对应 CHECK。
+    kind TEXT NOT NULL CHECK (kind IN ('COMMIT','TEST','CI','LOG','BUILD','ARTIFACT','RECONCILIATION','DELIVERY')),
+    -- 字典：source — 证据真实来源类别/标识，只有受信任核验允许通过门禁。
+    source TEXT NOT NULL,
+    -- 字典：check_key — 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。
+    check_key TEXT,
+    -- 字典：external_ref — 外部系统提供的相关引用；不是身份、真实性或成功的证明。
+    external_ref TEXT,
+    -- 字典：uri — 有界且受授权的证据引用 URI；绝不自动任意下载。
+    uri TEXT,
+    -- 字典：sha256 — 证据对象内容 SHA-256（64 位十六进制字符）。
+    sha256 TEXT CHECK (length(sha256)=64),
+    -- 字典：conclusion — 工程证据结论，不表示自身已经独立核验。
+    conclusion TEXT NOT NULL CHECK (conclusion IN ('PASS','FAIL','UNKNOWN','INFO')),
+    -- 字典：metadata_json — 有界脱敏 JSON 对象：可附可信来源相关结构信息，不藏关键业务状态。
+    metadata_json TEXT NOT NULL CHECK (json_valid(metadata_json) AND json_type(metadata_json)='object'),
+    -- 字典：verification — 证据来源核验状态，门禁只接纳合规已核验结果。
+    verification TEXT NOT NULL CHECK (verification IN ('REPORTED','VERIFIED','REJECTED')),
+    -- 字典：source_check_ref — 可信系统/独立验证者核验凭证引用。
+    source_check_ref TEXT,
+    -- 字典：provider_subject — 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。
+    provider_subject TEXT,
+    -- 字典：provider_revision — 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。
+    provider_revision INTEGER CHECK (provider_revision >= 0),
+    -- 字典：verified_by — 来源核验的真实授权主体 UUID。
+    verified_by TEXT REFERENCES principals(id),
+    -- 字典：verified_at_ms — 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    verified_at_ms INTEGER,
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id) REFERENCES work_items(project_id,id),
+    FOREIGN KEY (project_id,work_item_id,execution_id) REFERENCES executions(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha),
+    CHECK ((candidate_epoch=0 AND candidate_sha IS NULL) OR (candidate_epoch>0 AND candidate_sha IS NOT NULL)),
+    CHECK (kind IN ('LOG','RECONCILIATION') OR candidate_sha IS NOT NULL),
+    CHECK (verification='REPORTED' OR (verified_by IS NOT NULL AND verified_at_ms IS NOT NULL AND source_check_ref IS NOT NULL)),
+    CHECK ((provider_subject IS NULL) = (provider_revision IS NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_evidence_execution`：按执行查询证据历史。
+  `CREATE INDEX ix_evidence_execution ON evidence(project_id,execution_id,created_at_ms,id)`
+- `ix_evidence_gate`：寻找精确候选、门禁来源及可信版本的证据。
+  `CREATE INDEX ix_evidence_gate ON evidence(project_id,work_item_id,candidate_epoch,candidate_sha,kind,check_key,verification,provider_subject,provider_revision,id)`
+- `ix_evidence_page`：证据按项目创建时间与标识分页。
+  `CREATE INDEX ix_evidence_page ON evidence(project_id,created_at_ms,id)`
+- `sqlite_autoindex_evidence_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_evidence_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_evidence_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `evidence_provider_heads`
+
+证据提供方水位：按候选及检查来源持久化独立可信最新版本，旧结果不得覆盖新失败。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | 2 | 关联工作项 UUID。 |
+| `candidate_epoch` | INTEGER | 否 | — | 3 | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 否 | — | 4 | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `kind` | TEXT | 否 | — | 5 | 实体分类；取值见枚举说明及对应 CHECK。 取值：`COMMIT`=候选提交证据；`TEST`=测试证据；`CI`=流水线证据；`BUILD`=构建证据；`ARTIFACT`=构建产物证据。 |
+| `source` | TEXT | 否 | — | 6 | 证据真实来源类别/标识，只有受信任核验允许通过门禁。 |
+| `check_key` | TEXT | 否 | — | 7 | 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。 |
+| `provider_subject` | TEXT | 否 | — | 8 | 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。 |
+| `provider_revision` | INTEGER | 否 | — | — | 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。 |
+| `conclusion` | TEXT | 否 | — | — | 工程证据结论，不表示自身已经独立核验。 取值：`PASS`=通过；`FAIL`=不通过；`UNKNOWN`=结果未知，不能视为成功；`INFO`=仅信息性；`CONFLICT`=同一权威版本出现矛盾结论，禁止通过门禁。 |
+| `sha256` | TEXT | 是 | — | — | 证据对象内容 SHA-256（64 位十六进制字符）。 |
+| `verified_at_ms` | INTEGER | 否 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE evidence_provider_heads (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch > 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT NOT NULL CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：kind — 实体分类；取值见枚举说明及对应 CHECK。
+    kind TEXT NOT NULL CHECK (kind IN ('COMMIT','TEST','CI','BUILD','ARTIFACT')),
+    -- 字典：source — 证据真实来源类别/标识，只有受信任核验允许通过门禁。
+    source TEXT NOT NULL,
+    -- 字典：check_key — 验证门禁标识（如 CI 检查名），策略必需检查必须匹配。
+    check_key TEXT NOT NULL,
+    -- 字典：provider_subject — 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。
+    provider_subject TEXT NOT NULL,
+    -- 字典：provider_revision — 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。
+    provider_revision INTEGER NOT NULL CHECK (provider_revision > 0),
+    -- 字典：conclusion — 工程证据结论，不表示自身已经独立核验。
+    conclusion TEXT NOT NULL CHECK (conclusion IN ('PASS','FAIL','UNKNOWN','INFO','CONFLICT')),
+    -- 字典：sha256 — 证据对象内容 SHA-256（64 位十六进制字符）。
+    sha256 TEXT CHECK (length(sha256)=64),
+    -- 字典：verified_at_ms — 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    verified_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(project_id,work_item_id,candidate_epoch,candidate_sha,kind,source,check_key,provider_subject),
+    FOREIGN KEY(project_id,work_item_id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_evidence_provider_heads_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `reviews`
+
+独立审查记录：绑定候选 SHA、审查人、结论和验收逐项证据。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 独立审查记录 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `execution_id` | TEXT | 否 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
+| `candidate_epoch` | INTEGER | 否 | — | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `target_sha` | TEXT | 否 | — | — | 审查绑定的精确候选 Git SHA，不接受短 SHA。 |
+| `reviewer_id` | TEXT | 否 | — | — | 实际独立审查主体 UUID，不可为当前或继承贡献者。 |
+| `verdict` | TEXT | 否 | — | — | 审查结论：批准或请求修改。 取值：`APPROVE`=批准本次候选；`REQUEST_CHANGES`=要求修复后复审。 |
+| `summary` | TEXT | 否 | — | — | 有界执行或审查摘要，不保存凭据及大段敏感日志。 |
+| `criterion_results_json` | TEXT | 否 | — | — | JSON 数组：验收 ID、结论与证据 ID；必须覆盖责任范围。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE reviews (
+    -- 字典：id — 独立审查记录 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：execution_id — 关联执行尝试 UUID，不代表调用者拥有该执行。
+    execution_id TEXT NOT NULL,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch > 0),
+    -- 字典：target_sha — 审查绑定的精确候选 Git SHA，不接受短 SHA。
+    target_sha TEXT NOT NULL CHECK (length(target_sha) IN (40,64)),
+    -- 字典：reviewer_id — 实际独立审查主体 UUID，不可为当前或继承贡献者。
+    reviewer_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：verdict — 审查结论：批准或请求修改。
+    verdict TEXT NOT NULL CHECK (verdict IN ('APPROVE','REQUEST_CHANGES')),
+    -- 字典：summary — 有界执行或审查摘要，不保存凭据及大段敏感日志。
+    summary TEXT NOT NULL,
+    -- 字典：criterion_results_json — JSON 数组：验收 ID、结论与证据 ID；必须覆盖责任范围。
+    criterion_results_json TEXT NOT NULL CHECK (json_valid(criterion_results_json) AND json_type(criterion_results_json)='array'),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,work_item_id,id),
+    UNIQUE (project_id,execution_id),
+    FOREIGN KEY (project_id,work_item_id,execution_id) REFERENCES executions(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,candidate_epoch,target_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha)
+) STRICT;
+```
+
+**索引：**
+- `ix_review_gate`：按候选和独立审查主体筛查结论。
+  `CREATE INDEX ix_review_gate ON reviews(project_id,work_item_id,candidate_epoch,target_sha,reviewer_id,verdict)`
+- `ix_review_page`：审查按项目创建时间与标识分页。
+  `CREATE INDEX ix_review_page ON reviews(project_id,created_at_ms,id)`
+- `sqlite_autoindex_reviews_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_reviews_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_reviews_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_reviews_4`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `findings`
+
+审查缺陷：稳定指纹、级别及独立复审关闭凭证。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 审查缺陷 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `origin_review_id` | TEXT | 否 | — | — | 首次报告该缺陷的 Review UUID。 |
+| `severity` | TEXT | 否 | — | — | 缺陷严重程度；阻断级别由冻结策略决定。 取值：`BLOCKER`=阻断级；`HIGH`=高；`MEDIUM`=中；`LOW`=低；`INFO`=仅信息性。 |
+| `fingerprint` | TEXT | 否 | — | — | 稳定缺陷指纹，同任务未关闭相同指纹不可重复。 |
+| `location` | TEXT | 是 | — | — | 可定位的代码路径/行号等缺陷位置，可为空。 |
+| `description` | TEXT | 否 | — | — | 缺陷业务描述及影响，有界文本。 |
+| `reproduction` | TEXT | 是 | — | — | 缺陷复现条件或步骤，有界文本。 |
+| `status` | TEXT | 否 | — | — | 缺陷是否待关闭或独立复审已关闭。 取值：`OPEN`=尚未解决；`RESOLVED`=已解决。 |
+| `resolution_review_id` | TEXT | 是 | — | — | 确认修复的独立复审 UUID。 |
+| `resolution_sha` | TEXT | 是 | — | — | 独立复审验证通过的修复候选完整 Git SHA。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `resolved_at_ms` | INTEGER | 是 | — | — | 缺陷/决策完成解决时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE findings (
+    -- 字典：id — 审查缺陷 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：origin_review_id — 首次报告该缺陷的 Review UUID。
+    origin_review_id TEXT NOT NULL,
+    -- 字典：severity — 缺陷严重程度；阻断级别由冻结策略决定。
+    severity TEXT NOT NULL CHECK (severity IN ('BLOCKER','HIGH','MEDIUM','LOW','INFO')),
+    -- 字典：fingerprint — 稳定缺陷指纹，同任务未关闭相同指纹不可重复。
+    fingerprint TEXT NOT NULL,
+    -- 字典：location — 可定位的代码路径/行号等缺陷位置，可为空。
+    location TEXT,
+    -- 字典：description — 缺陷业务描述及影响，有界文本。
+    description TEXT NOT NULL,
+    -- 字典：reproduction — 缺陷复现条件或步骤，有界文本。
+    reproduction TEXT,
+    -- 字典：status — 缺陷是否待关闭或独立复审已关闭。
+    status TEXT NOT NULL CHECK (status IN ('OPEN','RESOLVED')),
+    -- 字典：resolution_review_id — 确认修复的独立复审 UUID。
+    resolution_review_id TEXT,
+    -- 字典：resolution_sha — 独立复审验证通过的修复候选完整 Git SHA。
+    resolution_sha TEXT CHECK (length(resolution_sha) IN (40,64)),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：resolved_at_ms — 缺陷/决策完成解决时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    resolved_at_ms INTEGER,
+    UNIQUE (project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,origin_review_id) REFERENCES reviews(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,resolution_review_id) REFERENCES reviews(project_id,work_item_id,id),
+    CHECK ((status='RESOLVED' AND resolution_review_id IS NOT NULL AND resolution_sha IS NOT NULL AND resolved_at_ms IS NOT NULL)
+        OR (status='OPEN' AND resolution_review_id IS NULL AND resolution_sha IS NULL AND resolved_at_ms IS NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_finding_page`：缺陷按项目创建时间与标识分页。
+  `CREATE INDEX ix_finding_page ON findings(project_id,created_at_ms,id)`
+- `ix_finding_status`：按工作项、状态、严重度筛选缺陷。
+  `CREATE INDEX ix_finding_status ON findings(project_id,work_item_id,status,severity,id)`
+- `sqlite_autoindex_findings_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_findings_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_open_finding`：同一工作项相同缺陷指纹只能有一个未关闭项。
+  `CREATE UNIQUE INDEX uq_open_finding ON findings(project_id,work_item_id,fingerprint) WHERE status='OPEN'`
+
+## `review_finding_links`
+
+审查与缺陷关系：本次报告或关闭哪条缺陷，保留重复报告历史。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `review_id` | TEXT | 否 | — | 2 | 关联审查 UUID。 |
+| `finding_id` | TEXT | 否 | — | 3 | 关联缺陷 UUID。 |
+| `relation` | TEXT | 否 | — | 4 | 审查报告或确认解决该缺陷的关系类别。 取值：`REPORTED`=已报告，未独立核验；`RESOLVED`=已解决。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE review_finding_links (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：review_id — 关联审查 UUID。
+    review_id TEXT NOT NULL,
+    -- 字典：finding_id — 关联缺陷 UUID。
+    finding_id TEXT NOT NULL,
+    -- 字典：relation — 审查报告或确认解决该缺陷的关系类别。
+    relation TEXT NOT NULL CHECK (relation IN ('REPORTED','RESOLVED')),
+    PRIMARY KEY (project_id,review_id,finding_id,relation),
+    FOREIGN KEY (project_id,work_item_id,review_id) REFERENCES reviews(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,finding_id) REFERENCES findings(project_id,work_item_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_review_finding_links_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `review_evidence`
+
+审查证据关系：本次审查引用的同项目、同任务证据。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `review_id` | TEXT | 否 | — | 2 | 关联审查 UUID。 |
+| `evidence_id` | TEXT | 否 | — | 3 | 关联工程证据 UUID。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE review_evidence (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：review_id — 关联审查 UUID。
+    review_id TEXT NOT NULL,
+    -- 字典：evidence_id — 关联工程证据 UUID。
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,review_id,evidence_id),
+    FOREIGN KEY (project_id,work_item_id,review_id) REFERENCES reviews(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,evidence_id) REFERENCES evidence(project_id,work_item_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_review_evidence_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `decisions`
+
+人工决策：执行期间需要用户回答的结构化问题及结论。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 人工决策 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | — | 冻结运行轮次 UUID。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `execution_id` | TEXT | 否 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
+| `question` | TEXT | 否 | — | — | 需要人工决策的具体问题。 |
+| `options_json` | TEXT | 否 | — | — | JSON 数组：可选择的稳定 option ID 和中文标签/展示名称。 |
+| `allow_free_text` | INTEGER | 否 | — | — | 是否允许自由回答，0=不允许、1=允许。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`OPEN`=尚未解决；`RESOLVED`=已解决；`CANCELLED`=已取消，不计为完成。 |
+| `response_json` | TEXT | 是 | — | — | 结构化决策回答，选项与自由文本二选一。 |
+| `requested_by` | TEXT | 否 | — | — | 发起人工决策的真实主体 UUID。 |
+| `resolved_by` | TEXT | 是 | — | — | 作出决策的授权主体 UUID。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `resolved_at_ms` | INTEGER | 是 | — | — | 缺陷/决策完成解决时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE decisions (
+    -- 字典：id — 人工决策 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：execution_id — 关联执行尝试 UUID，不代表调用者拥有该执行。
+    execution_id TEXT NOT NULL,
+    -- 字典：question — 需要人工决策的具体问题。
+    question TEXT NOT NULL,
+    -- 字典：options_json — JSON 数组：可选择的稳定 option ID 和中文标签/展示名称。
+    options_json TEXT NOT NULL CHECK (json_valid(options_json) AND json_type(options_json)='array'),
+    -- 字典：allow_free_text — 是否允许自由回答，0=不允许、1=允许。
+    allow_free_text INTEGER NOT NULL CHECK (allow_free_text IN (0,1)),
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('OPEN','RESOLVED','CANCELLED')),
+    -- 字典：response_json — 结构化决策回答，选项与自由文本二选一。
+    response_json TEXT CHECK (json_valid(response_json)),
+    -- 字典：requested_by — 发起人工决策的真实主体 UUID。
+    requested_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：resolved_by — 作出决策的授权主体 UUID。
+    resolved_by TEXT REFERENCES principals(id),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：resolved_at_ms — 缺陷/决策完成解决时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    resolved_at_ms INTEGER,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,execution_id),
+    FOREIGN KEY (project_id,run_id,work_item_id) REFERENCES work_items(project_id,run_id,id),
+    FOREIGN KEY (project_id,work_item_id,execution_id) REFERENCES executions(project_id,work_item_id,id),
+    CHECK (state<>'RESOLVED' OR (response_json IS NOT NULL AND resolved_by IS NOT NULL AND resolved_at_ms IS NOT NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_decision_page`：决策按项目创建时间与标识分页。
+  `CREATE INDEX ix_decision_page ON decisions(project_id,created_at_ms,id)`
+- `ix_decision_run`：按运行和决策状态分页。
+  `CREATE INDEX ix_decision_run ON decisions(project_id,run_id,state,created_at_ms,id)`
+- `sqlite_autoindex_decisions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_decisions_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_decisions_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_open_decision`：同一工作项最多一个开放人工决策。
+  `CREATE UNIQUE INDEX uq_open_decision ON decisions(project_id,work_item_id) WHERE state='OPEN'`
+
+## `deliveries`
+
+交付意图与确认：仅唯一 anchor，授权冻结目标提交，确认前重核最新门禁。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 交付意图与确认 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `run_id` | TEXT | 否 | — | — | 冻结运行轮次 UUID。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `candidate_epoch` | INTEGER | 否 | — | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
+| `candidate_sha` | TEXT | 否 | — | — | 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。 |
+| `target_ref` | TEXT | 否 | — | — | Git 完整目标引用，注册项目时确定；交付严格匹配。 |
+| `expected_target_sha` | TEXT | 否 | — | — | 授权时预期目标 Git 引用的完整 SHA，后续重核 CAS 条件。 |
+| `mode` | TEXT | 否 | — | — | 交付方式，人工认可、可信合并或可信发布；区别于实际结果。 取值：`MANUAL_ACCEPT`=人工认可，不宣称合并发布；`VERIFIED_MERGE`=可信 Git 合并；`VERIFIED_RELEASE`=可信正式发布。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`AUTHORIZED`=交付已授权；`IN_FLIGHT`=外部操作进行中；`UNKNOWN`=结果未知，不能视为成功；`ACCEPTED`=满足交付门禁后确认；`FAILED`=该次操作失败；`CANCELLED`=已取消，不计为完成。 |
+| `authorized_by` | TEXT | 否 | — | — | 显式授权交付的真实 OWNER UUID。 |
+| `confirmed_by` | TEXT | 是 | — | — | 根据可信结果完成合法确认的主体 UUID。 |
+| `external_ref` | TEXT | 是 | — | — | 外部系统提供的相关引用；不是身份、真实性或成功的证明。 |
+| `observed_sha` | TEXT | 是 | — | — | 可信目标系统实际观测的完整 SHA；不等同候选已验收。 |
+| `reason` | TEXT | 否 | — | — | 授权、失败或其他操作原因，结构化记录事实。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE deliveries (
+    -- 字典：id — 交付意图与确认 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：run_id — 冻结运行轮次 UUID。
+    run_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：candidate_epoch — 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。
+    candidate_epoch INTEGER NOT NULL CHECK (candidate_epoch > 0),
+    -- 字典：candidate_sha — 当前/绑定候选 Git 完整对象 ID（40/64 位）；未产生时可空。
+    candidate_sha TEXT NOT NULL CHECK (length(candidate_sha) IN (40,64)),
+    -- 字典：target_ref — Git 完整目标引用，注册项目时确定；交付严格匹配。
+    target_ref TEXT NOT NULL,
+    -- 字典：expected_target_sha — 授权时预期目标 Git 引用的完整 SHA，后续重核 CAS 条件。
+    expected_target_sha TEXT NOT NULL CHECK (length(expected_target_sha) IN (40,64)),
+    -- 字典：mode — 交付方式，人工认可、可信合并或可信发布；区别于实际结果。
+    mode TEXT NOT NULL CHECK (mode IN ('MANUAL_ACCEPT','VERIFIED_MERGE','VERIFIED_RELEASE')),
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('AUTHORIZED','IN_FLIGHT','UNKNOWN','ACCEPTED','FAILED','CANCELLED')),
+    -- 字典：authorized_by — 显式授权交付的真实 OWNER UUID。
+    authorized_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：confirmed_by — 根据可信结果完成合法确认的主体 UUID。
+    confirmed_by TEXT REFERENCES principals(id),
+    -- 字典：external_ref — 外部系统提供的相关引用；不是身份、真实性或成功的证明。
+    external_ref TEXT,
+    -- 字典：observed_sha — 可信目标系统实际观测的完整 SHA；不等同候选已验收。
+    observed_sha TEXT CHECK (length(observed_sha) IN (40,64)),
+    -- 字典：reason — 授权、失败或其他操作原因，结构化记录事实。
+    reason TEXT NOT NULL,
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    ended_at_ms INTEGER,
+    UNIQUE (project_id,id),
+    UNIQUE (project_id,work_item_id,id),
+    FOREIGN KEY (project_id,run_id,work_item_id) REFERENCES work_items(project_id,run_id,id),
+    FOREIGN KEY (project_id,work_item_id,candidate_epoch,candidate_sha) REFERENCES candidates(project_id,work_item_id,epoch,sha),
+    CHECK ((state IN ('ACCEPTED','FAILED','CANCELLED')) = (ended_at_ms IS NOT NULL)),
+    CHECK (state<>'ACCEPTED' OR confirmed_by IS NOT NULL)
+) STRICT;
+```
+
+**索引：**
+- `ix_delivery_page`：交付按项目、运行、创建时间与标识分页。
+  `CREATE INDEX ix_delivery_page ON deliveries(project_id,run_id,created_at_ms,id)`
+- `sqlite_autoindex_deliveries_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_deliveries_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_deliveries_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_accepted_delivery`：同一运行最多一次确认验收交付。
+  `CREATE UNIQUE INDEX uq_accepted_delivery ON deliveries(project_id,run_id) WHERE state='ACCEPTED'`
+- `uq_open_delivery`：同一运行最多一个未穷尽交付意图。
+  `CREATE UNIQUE INDEX uq_open_delivery ON deliveries(project_id,run_id) WHERE state IN ('AUTHORIZED','IN_FLIGHT','UNKNOWN')`
+
+## `delivery_evidence`
+
+交付证据关系：证明实际交付结果及其来源。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
+| `delivery_id` | TEXT | 否 | — | 2 | 关联交付意图 UUID。 |
+| `evidence_id` | TEXT | 否 | — | 3 | 关联工程证据 UUID。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE delivery_evidence (
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：work_item_id — 关联工作项 UUID。
+    work_item_id TEXT NOT NULL,
+    -- 字典：delivery_id — 关联交付意图 UUID。
+    delivery_id TEXT NOT NULL,
+    -- 字典：evidence_id — 关联工程证据 UUID。
+    evidence_id TEXT NOT NULL,
+    PRIMARY KEY (project_id,delivery_id,evidence_id),
+    FOREIGN KEY (project_id,work_item_id,delivery_id) REFERENCES deliveries(project_id,work_item_id,id),
+    FOREIGN KEY (project_id,work_item_id,evidence_id) REFERENCES evidence(project_id,work_item_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_delivery_evidence_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `external_operations`
+
+外部副作用意图：记录操作唯一键、状态与远端结果，未知结果必须对账。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 外部副作用意图 UUID；服务端生成规范小写字符串。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `execution_id` | TEXT | 是 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
+| `delivery_id` | TEXT | 是 | — | — | 关联交付意图 UUID。 |
+| `operation_kind` | TEXT | 否 | — | — | 外部副作用操作分类，必须来自受控适配器。 |
+| `operation_key` | TEXT | 否 | — | — | 持久且唯一的外部幂等操作键。 |
+| `input_digest` | TEXT | 否 | — | — | 规范操作参数 SHA-256 摘要（64 位十六进制字符）。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`INTENDED`=已持久化外部意图；`SENT`=已提交外部系统；`SUCCEEDED`=该次执行成功；`FAILED`=该次操作失败；`UNKNOWN`=结果未知，不能视为成功；`CANCELLED`=已取消，不计为完成。 |
+| `provider_ref` | TEXT | 是 | — | — | 外部系统返回的稳定操作引用，用于对账。 |
+| `outcome_summary` | TEXT | 是 | — | — | 有界远端结果摘要，未知时不得推认为成功。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE external_operations (
+    -- 字典：id — 外部副作用意图 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT NOT NULL,
+    -- 字典：execution_id — 关联执行尝试 UUID，不代表调用者拥有该执行。
+    execution_id TEXT,
+    -- 字典：delivery_id — 关联交付意图 UUID。
+    delivery_id TEXT,
+    -- 字典：operation_kind — 外部副作用操作分类，必须来自受控适配器。
+    operation_kind TEXT NOT NULL,
+    -- 字典：operation_key — 持久且唯一的外部幂等操作键。
+    operation_key TEXT NOT NULL,
+    -- 字典：input_digest — 规范操作参数 SHA-256 摘要（64 位十六进制字符）。
+    input_digest TEXT NOT NULL CHECK (length(input_digest)=64),
+    -- 字典：state — 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。
+    state TEXT NOT NULL CHECK (state IN ('INTENDED','SENT','SUCCEEDED','FAILED','UNKNOWN','CANCELLED')),
+    -- 字典：provider_ref — 外部系统返回的稳定操作引用，用于对账。
+    provider_ref TEXT,
+    -- 字典：outcome_summary — 有界远端结果摘要，未知时不得推认为成功。
+    outcome_summary TEXT,
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE (project_id,operation_key),
+    FOREIGN KEY (project_id,execution_id) REFERENCES executions(project_id,id),
+    FOREIGN KEY (project_id,delivery_id) REFERENCES deliveries(project_id,id),
+    CHECK ((execution_id IS NOT NULL) <> (delivery_id IS NOT NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_external_reconcile`：扫描待发送/已发送/结果未知的远端操作。
+  `CREATE INDEX ix_external_reconcile ON external_operations(project_id,state,updated_at_ms,id) WHERE state IN ('INTENDED','SENT','UNKNOWN')`
+- `sqlite_autoindex_external_operations_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_external_operations_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_external_delivery_provider_ref`：全局唯一外部交付事实引用，禁止同一提供方实际操作跨交付意图重复认领。
+  `CREATE UNIQUE INDEX uq_external_delivery_provider_ref ON external_operations(provider_ref) WHERE delivery_id IS NOT NULL AND provider_ref IS NOT NULL`
+
+## `idempotency_receipts`
+
+幂等回执：同主体、作用域、工具、键与参数摘要绑定原始成功响应。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `principal_id` | TEXT | 否 | — | 1 | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `scope_key` | TEXT | 否 | — | 2 | 幂等作用域；GLOBAL 或实际 project_id。 |
+| `project_id` | TEXT | 是 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `tool_name` | TEXT | 否 | — | 3 | 稳定 MCP 工具名称，不接受任意 SQL/状态指令。 |
+| `idempotency_key` | TEXT | 否 | — | 4 | 同一次业务意图的客户端幂等键；重试使用同值。 |
+| `request_sha256` | TEXT | 否 | — | — | 规范业务请求参数 SHA-256，不含传输 ID 与易变时刻。 |
+| `result_json` | TEXT | 否 | — | — | 已提交业务响应的 JSON 对象，用于丢包重放。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `purge_after_ms` | INTEGER | 是 | — | — | 幂等回执允许清理时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE idempotency_receipts (
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：scope_key — 幂等作用域；GLOBAL 或实际 project_id。
+    scope_key TEXT NOT NULL,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT REFERENCES projects(id),
+    -- 字典：tool_name — 稳定 MCP 工具名称，不接受任意 SQL/状态指令。
+    tool_name TEXT NOT NULL,
+    -- 字典：idempotency_key — 同一次业务意图的客户端幂等键；重试使用同值。
+    idempotency_key TEXT NOT NULL,
+    -- 字典：request_sha256 — 规范业务请求参数 SHA-256，不含传输 ID 与易变时刻。
+    request_sha256 TEXT NOT NULL CHECK (length(request_sha256)=64),
+    -- 字典：result_json — 已提交业务响应的 JSON 对象，用于丢包重放。
+    result_json TEXT NOT NULL CHECK (json_valid(result_json) AND json_type(result_json)='object'),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    -- 字典：purge_after_ms — 幂等回执允许清理时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    purge_after_ms INTEGER,
+    PRIMARY KEY (principal_id,scope_key,tool_name,idempotency_key),
+    CHECK ((project_id IS NULL AND scope_key='GLOBAL') OR (project_id IS NOT NULL AND scope_key=project_id))
+) STRICT;
+```
+
+**索引：**
+- `ix_receipt_purge`：枚举可到期幂等回执。
+  `CREATE INDEX ix_receipt_purge ON idempotency_receipts(purge_after_ms) WHERE purge_after_ms IS NOT NULL`
+- `sqlite_autoindex_idempotency_receipts_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `audit_events`
+
+追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `seq` | INTEGER | 否 | — | 1 | 审计全局自增序号，用于不透明分页和增量读取。 |
+| `project_id` | TEXT | 是 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
+| `aggregate_type` | TEXT | 否 | — | — | 事件所属业务聚合类别。 |
+| `aggregate_id` | TEXT | 否 | — | — | 事件关联聚合标识。 |
+| `event_type` | TEXT | 否 | — | — | 发生的明确业务事实类型。 |
+| `actor_id` | TEXT | 否 | — | — | 真实触发操作的认证主体 UUID。 |
+| `request_id` | TEXT | 否 | — | — | 服务端生成的相关请求标识，便于链路诊断。 |
+| `payload_json` | TEXT | 否 | — | — | 脱敏审计事件 JSON 对象，不包含密钥、完整敏感正文。 |
+| `occurred_at_ms` | INTEGER | 否 | — | — | 审计事实发生时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE audit_events (
+    -- 字典：seq — 审计全局自增序号，用于不透明分页和增量读取。
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- 字典：project_id — 所属项目 UUID；复合外键明确项目隔离范围。
+    project_id TEXT REFERENCES projects(id),
+    -- 字典：aggregate_type — 事件所属业务聚合类别。
+    aggregate_type TEXT NOT NULL,
+    -- 字典：aggregate_id — 事件关联聚合标识。
+    aggregate_id TEXT NOT NULL,
+    -- 字典：event_type — 发生的明确业务事实类型。
+    event_type TEXT NOT NULL,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：request_id — 服务端生成的相关请求标识，便于链路诊断。
+    request_id TEXT NOT NULL,
+    -- 字典：payload_json — 脱敏审计事件 JSON 对象，不包含密钥、完整敏感正文。
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND json_type(payload_json)='object'),
+    -- 字典：occurred_at_ms — 审计事实发生时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    occurred_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+- `ix_audit_aggregate`：按聚合读取其审计历史。
+  `CREATE INDEX ix_audit_aggregate ON audit_events(project_id,aggregate_type,aggregate_id,seq)`
+- `ix_audit_project_seq`：按项目全局序号增量审计。
+  `CREATE INDEX ix_audit_project_seq ON audit_events(project_id,seq)`

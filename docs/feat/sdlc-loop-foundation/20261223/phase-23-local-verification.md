@@ -1,0 +1,5 @@
+# 23：真实受认证HTTP和自动reaper异常隔离
+- 官方 RMCP 3.17.0 Streamable HTTP /mcp（Axum0.8.9）、stateless 兼容握手，JWT RS256成熟库10.4.0，实际独立 Socket HTTP测试通过。资源元数据发现、可信issuer/subject预配DB身份映射、每请求独立验签、签发算法/at+jwt类型/可信key id/issuer/audience精确resource/exp/nbf/iat/1h lifetime/scope均验证；公共JWKS仅来自受信operator文件，不接纳token指定keys/URL。管理员需issuer可信scope、预配human及明确subject allowlist；SYSTEM/SCHEDULER保留身份不能伪装MCP主体。Authorization原始token从HTTP request metadata移除，不传给工具/执行者/日志。
+- 实测独立RSA临时签名fixture（非生产IdP）：错签名、类型、issuer、aud、多个aud、exp、nbf、iat、key、未知subject、scope皆拒；真实initialize与41 tools/list、持久授权及原回执；32个HTTP请求由16并行workers跨主体隔离、全局admin无额外数据读权、伪actor拒；Host/Origin/1MiB body过滤；单主体8真实慢请求占满后第9个HTTP 429，另一主体仍正常处理，关闭慢请求恢复。限全局32并发、每主体8并发、60秒请求deadline；回环绑定强制真实外部部署经TLS反代，真实IdP/TLS接入仍未验。
+- reaper每expired行独立短事务，错误不释放资源，keyset每128有界扫描，异常行不会阻塞后续有效行；脱敏聚合故障诊断。补真实32同EXECUTOR身份不同进程barrier；两个实际项目私有资源锁与两个detached worktree；第三项目真实lease故障注入仅改工作项状态为不一致（不改时钟），该早期异常行安全保留，后续两项实际60s过期重启仍正确EXPIRED/PENDING，真实锁3条均未释放；纠正第三fixture状态后可单独回收，旧heartbeat/report/evidence拒。独立文档明确前一轮无实际锁不冒称有。
+- Rust42/42、fmt、clippy、41真实stdio+82 schema、独立实际HTTP验签+限额、真实并发/崩溃/重启/异常隔离、架构8负例、27表字典及实际DDL检查全部通过。本地候选，未远端CI、未合并发布；可信外部执行/CI及MERGE/RELEASE真实provider仍待接入。

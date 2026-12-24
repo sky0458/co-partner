@@ -1,0 +1,323 @@
+//! Application use-case entry points, delegating behavior to Domain only.
+use co_partner_contracts::v1::*;
+use co_partner_domain::ControlDomain;
+
+/// Services for durable project and requirement use cases.
+#[derive(Clone)]
+pub struct ControlService {
+    domain: ControlDomain,
+}
+impl ControlService {
+    pub fn new(domain: ControlDomain) -> Self {
+        Self { domain }
+    }
+    pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
+        self.domain.provision_local_human(human).await
+    }
+    pub async fn provision_local_executor(&self, executor: LocalExecutor) -> ControlResult<()> {
+        self.domain.provision_local_executor(executor).await
+    }
+    pub async fn executor_register(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorRegister,
+    ) -> ControlResult<ApiSuccess<PrincipalProfile>> {
+        self.domain.executor_register(actor, input).await
+    }
+    pub async fn project_member_set(
+        &self,
+        actor: &AuthContext,
+        input: ProjectMemberSet,
+    ) -> ControlResult<ApiSuccess<MembershipResult>> {
+        self.domain.project_member_set(actor, input).await
+    }
+    pub async fn reap_expired(&self) -> ControlResult<(usize, usize)> {
+        self.domain.reap_expired().await
+    }
+    pub async fn authenticate_remote_subject(
+        &self,
+        issuer: &str,
+        subject: &str,
+        admin_scope: bool,
+    ) -> ControlResult<AuthContext> {
+        self.domain
+            .authenticate_remote_subject(issuer, subject, admin_scope)
+            .await
+    }
+    pub async fn check_local_identity(&self, actor: &AuthContext) -> ControlResult<()> {
+        self.domain.check_local_identity(actor).await
+    }
+    pub async fn project_register(
+        &self,
+        actor: &AuthContext,
+        input: ProjectRegister,
+    ) -> ControlResult<ApiSuccess<ProjectResult>> {
+        self.domain.project_register(actor, input).await
+    }
+    pub async fn project_get(
+        &self,
+        actor: &AuthContext,
+        input: ProjectGet,
+    ) -> ControlResult<ProjectDetails> {
+        self.domain.project_get(actor, &input.project_id).await
+    }
+    pub async fn project_policy_update(
+        &self,
+        actor: &AuthContext,
+        input: ProjectPolicyUpdate,
+    ) -> ControlResult<ApiSuccess<ProjectResult>> {
+        self.domain.project_policy_update(actor, input).await
+    }
+    pub async fn project_set_enabled(
+        &self,
+        actor: &AuthContext,
+        input: ProjectSetEnabled,
+    ) -> ControlResult<ApiSuccess<Project>> {
+        self.domain.project_set_enabled(actor, input).await
+    }
+    pub async fn requirement_create(
+        &self,
+        actor: &AuthContext,
+        input: RequirementCreate,
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
+        self.domain.requirement_create(actor, input).await
+    }
+    pub async fn requirement_update(
+        &self,
+        actor: &AuthContext,
+        input: RequirementUpdate,
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
+        self.domain.requirement_update(actor, input).await
+    }
+    pub async fn requirement_activate(
+        &self,
+        actor: &AuthContext,
+        input: RequirementActivate,
+    ) -> ControlResult<ApiSuccess<ActivationResult>> {
+        self.domain.requirement_activate(actor, input).await
+    }
+    pub async fn work_item_claim(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemClaim,
+    ) -> ControlResult<ApiSuccess<ClaimResult>> {
+        self.domain.work_item_claim(actor, input).await
+    }
+    pub async fn execution_heartbeat(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionHeartbeat,
+    ) -> ControlResult<ApiSuccess<Execution>> {
+        self.domain.execution_heartbeat(actor, input).await
+    }
+    pub async fn execution_report(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionReport,
+    ) -> ControlResult<ApiSuccess<ExecutionReportResult>> {
+        self.domain.execution_report(actor, input).await
+    }
+    pub async fn evidence_add(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAdd,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_add(actor, input).await
+    }
+    pub async fn evidence_verify(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceVerify,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_verify(actor, input).await
+    }
+    pub async fn evidence_attest(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceAttest,
+    ) -> ControlResult<ApiSuccess<Evidence>> {
+        self.domain.evidence_attest(actor, input).await
+    }
+    pub async fn review_submit(
+        &self,
+        actor: &AuthContext,
+        input: ReviewSubmit,
+    ) -> ControlResult<ApiSuccess<ReviewResult>> {
+        self.domain.review_submit(actor, input).await
+    }
+    pub async fn delivery_prepare(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryPrepare,
+    ) -> ControlResult<ApiSuccess<Delivery>> {
+        self.domain.delivery_prepare(actor, input).await
+    }
+    pub async fn delivery_confirm(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryConfirm,
+    ) -> ControlResult<ApiSuccess<DeliveryResult>> {
+        self.domain.delivery_confirm(actor, input).await
+    }
+    pub async fn execution_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionList,
+    ) -> ControlResult<ListPage<Execution>> {
+        self.domain.execution_list(actor, input).await
+    }
+    pub async fn evidence_list(
+        &self,
+        actor: &AuthContext,
+        input: EvidenceList,
+    ) -> ControlResult<ListPage<Evidence>> {
+        self.domain.evidence_list(actor, input).await
+    }
+    pub async fn delivery_get(
+        &self,
+        actor: &AuthContext,
+        input: DeliveryGet,
+    ) -> ControlResult<ListPage<Delivery>> {
+        self.domain.delivery_get(actor, input).await
+    }
+    pub async fn project_list(
+        &self,
+        actor: &AuthContext,
+        input: ProjectList,
+    ) -> ControlResult<ListPage<Project>> {
+        self.domain.project_list(actor, input).await
+    }
+    pub async fn work_item_cancel(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_cancel(actor, input).await
+    }
+    pub async fn work_item_resume(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_resume(actor, input).await
+    }
+    pub async fn work_item_pause(
+        &self,
+        actor: &AuthContext,
+        input: WorkControl,
+    ) -> ControlResult<ApiSuccess<WorkItem>> {
+        self.domain.work_item_pause(actor, input).await
+    }
+    pub async fn requirement_cancel(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<RunCancelResult>> {
+        self.domain.requirement_cancel(actor, input).await
+    }
+    pub async fn requirement_resume(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.domain.requirement_resume(actor, input).await
+    }
+    pub async fn requirement_pause(
+        &self,
+        actor: &AuthContext,
+        input: RunControl,
+    ) -> ControlResult<ApiSuccess<Run>> {
+        self.domain.requirement_pause(actor, input).await
+    }
+    pub async fn execution_reconcile(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionReconcile,
+    ) -> ControlResult<ApiSuccess<ReconcileResult>> {
+        self.domain.execution_reconcile(actor, input).await
+    }
+    pub async fn decision_resolve(
+        &self,
+        actor: &AuthContext,
+        input: DecisionResolve,
+    ) -> ControlResult<ApiSuccess<DecisionResult>> {
+        self.domain.decision_resolve(actor, input).await
+    }
+    pub async fn decision_list(
+        &self,
+        actor: &AuthContext,
+        input: DecisionList,
+    ) -> ControlResult<ListPage<Decision>> {
+        self.domain.decision_list(actor, input).await
+    }
+    pub async fn audit_list(
+        &self,
+        actor: &AuthContext,
+        input: AuditList,
+    ) -> ControlResult<ListPage<AuditEvent>> {
+        self.domain.audit_list(actor, input).await
+    }
+    pub async fn finding_list(
+        &self,
+        actor: &AuthContext,
+        input: FindingList,
+    ) -> ControlResult<ListPage<Finding>> {
+        self.domain.finding_list(actor, input).await
+    }
+    pub async fn review_list(
+        &self,
+        actor: &AuthContext,
+        input: ReviewList,
+    ) -> ControlResult<ListPage<Review>> {
+        self.domain.review_list(actor, input).await
+    }
+    pub async fn execution_get(
+        &self,
+        actor: &AuthContext,
+        input: ExecutionGet,
+    ) -> ControlResult<ExecutionDetails> {
+        self.domain.execution_get(actor, input).await
+    }
+    pub async fn work_item_get(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemGet,
+    ) -> ControlResult<WorkItemDetails> {
+        self.domain.work_item_get(actor, input).await
+    }
+    pub async fn work_item_list(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemList,
+    ) -> ControlResult<ListPage<WorkItem>> {
+        self.domain.work_item_list(actor, input).await
+    }
+    pub async fn requirement_history(
+        &self,
+        actor: &AuthContext,
+        input: RequirementHistory,
+    ) -> ControlResult<HistoryPage> {
+        self.domain.requirement_history(actor, input).await
+    }
+    pub async fn requirement_list(
+        &self,
+        actor: &AuthContext,
+        input: RequirementList,
+    ) -> ControlResult<ListPage<Requirement>> {
+        self.domain.requirement_list(actor, input).await
+    }
+    pub async fn executor_list(
+        &self,
+        actor: &AuthContext,
+        input: ExecutorList,
+    ) -> ControlResult<ListPage<PrincipalProfile>> {
+        self.domain.executor_list(actor, input).await
+    }
+    pub async fn requirement_get(
+        &self,
+        actor: &AuthContext,
+        input: RequirementGet,
+    ) -> ControlResult<RequirementResult> {
+        self.domain.requirement_get(actor, input).await
+    }
+}

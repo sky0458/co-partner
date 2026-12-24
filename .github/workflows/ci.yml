@@ -1,0 +1,33 @@
+name: Engineering gates
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node.js 24)
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - run: python3 scripts/architecture_gate.py
+      - run: python3 scripts/data_dictionary.py --check
+      - run: python3 docs/feat/sdlc-loop-foundation/20261223/verify-schema-design.py
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node.js 24)
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo test --locked --workspace
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --locked -p co-partner-bootstrap
+      - run: python3 -m venv /tmp/co-partner-smoke-venv && /tmp/co-partner-smoke-venv/bin/pip install jsonschema==4.26.0 PyJWT==2.13.0 cryptography==50.0.0
+      - run: /tmp/co-partner-smoke-venv/bin/python scripts/mcp_stdio_smoke.py target/debug/co-partner --validate-schema
+      - run: python3 scripts/mcp_concurrent_reaper.py target/debug/co-partner
+      - run: /tmp/co-partner-smoke-venv/bin/python scripts/mcp_http_smoke.py target/debug/co-partner

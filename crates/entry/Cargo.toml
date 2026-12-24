@@ -1,0 +1,26 @@
+[package]
+name = "co-partner-entry"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.co-partner]
+layer = "entry"
+
+[dependencies]
+co-partner-contracts = { path = "../contracts" }
+co-partner-service = { path = "../service" }
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+tower = { version = "0.5", features = ["limit", "util"] }
+
+url = "2"
+base64 = "0.22"
+[target.'cfg(unix)'.dependencies]
+rustix = {version = "1", features = ["process"]}

@@ -1,0 +1,5 @@
+# Phase 32 — revoked global lease and exhausted retry budget
+- Trusted principal provisioning now shares BEGIN IMMEDIATE + persisted generation check; old repository cannot insert principals/executors after configuration CAS. Pre-0007 old binaries must be stopped before migration.
+- Real shared-resource generation allow→deny while validator holds lease: current instance heartbeat REVOKED/PENDING, old process SERVICE_UNAVAILABLE, exact reservation remains held. New generation regrant does not revive old execution or claim; independent authorized STOPPED reconciliation alone releases the exact reservation. All actual multi-node integration and global lock competition still pass.
+- Actual transient failure under one-attempt frozen policy, independent STOPPED reconciliation marks work BLOCKED/ATTEMPT_LIMIT_REACHED. Resume/claim of old exhausted work fail. Explicit owner cancellation and new Run referencing original yields new eligible lease; no lowering frozen budget or silently retrying.
+- Real 32 process/60s reaper rerun after registry generation migration passed: one claim, stable old fence denial, persisted locks, anomaly isolation and restart recovery.

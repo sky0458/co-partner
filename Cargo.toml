@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/contracts", "crates/infrastructure", "crates/domain", "crates/service", "crates/entry", "crates/bootstrap"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.3"
+edition = "2021"
