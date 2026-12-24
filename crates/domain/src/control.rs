@@ -31,6 +31,55 @@ pub struct ControlDomain {
     reaper_position: Arc<Mutex<Option<PagePosition>>>,
 }
 impl ControlDomain {
+    pub async fn wait_observation(&self, seen: u64) -> u64 {
+        self.store.wait_observation(seen).await
+    }
+    pub async fn observation_stamp(&self, actor: &AuthContext) -> ControlResult<(i64, i64)> {
+        let mut tx = self.store.begin_read().await?;
+        authenticate(&mut *tx, actor).await?;
+        tx.observation_stamp(&actor.principal_id).await
+    }
+    pub async fn observe(
+        &self,
+        actor: &AuthContext,
+        q: &co_partner_contracts::observer::Observation,
+    ) -> ControlResult<co_partner_contracts::observer::ObservationPage> {
+        use co_partner_contracts::observer::Topic;
+        if !(1..=100).contains(&q.limit)
+            || q.page > 100_000
+            || q.priority.is_some_and(|v| v > 100)
+            || q.keyword.as_ref().is_some_and(|v| v.len() > 200)
+            || q.agent.as_ref().is_some_and(|v| !canonical_uuid(v))
+            || q.status.as_deref().is_some_and(|s| {
+                !matches!(
+                    s,
+                    "DRAFT"
+                        | "READY"
+                        | "ACTIVE"
+                        | "PAUSED"
+                        | "CANCELLING"
+                        | "CANCELLED"
+                        | "DONE"
+                        | "ATTENTION"
+                )
+            })
+        {
+            return Err(invalid("query"));
+        }
+        if q.topic == Topic::Detail
+            && (q.project.is_none() || !q.requirement.as_deref().is_some_and(canonical_uuid))
+        {
+            return Err(invalid("requirement"));
+        }
+        let mut tx = self.store.begin_read().await?;
+        if let Some(project) = &q.project {
+            authorize(&mut *tx, actor, project, &[]).await?
+        } else {
+            authenticate(&mut *tx, actor).await?
+        }
+        tx.observe(&actor.principal_id, q, Utc::now().timestamp_millis())
+            .await
+    }
     /// Construct the domain independently of the concrete database implementation.
     pub fn new(store: Arc<dyn ControlStore>) -> Self {
         Self {

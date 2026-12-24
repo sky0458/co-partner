@@ -58,6 +58,7 @@ pub struct SqliteHealth {
 #[derive(Clone)]
 pub struct SqliteRepository {
     pub(crate) pool: SqlitePool,
+    pub(crate) observer_wake: tokio::sync::watch::Sender<u64>,
     pub(crate) resource_registry: Option<(i64, String)>,
 }
 
@@ -171,6 +172,7 @@ impl SqliteRepository {
             .await?;
         let repository = Self {
             pool,
+            observer_wake: tokio::sync::watch::channel(0).0,
             resource_registry: None,
         };
         // SQLite STRICT requires 3.37+. Check before migration to give a stable startup failure.

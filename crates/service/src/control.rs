@@ -8,6 +8,49 @@ pub struct ControlService {
     domain: ControlDomain,
 }
 impl ControlService {
+    pub async fn wait_observation(&self, seen: u64) -> u64 {
+        self.domain.wait_observation(seen).await
+    }
+    pub async fn observation_stamp(&self, actor: &AuthContext) -> ControlResult<(i64, i64)> {
+        self.domain.observation_stamp(actor).await
+    }
+    pub async fn observe(
+        &self,
+        actor: &AuthContext,
+        q: &co_partner_contracts::observer::Observation,
+    ) -> ControlResult<co_partner_contracts::observer::ObservationPage> {
+        let mut page = self.domain.observe(actor, q).await?;
+        if let (co_partner_contracts::observer::Topic::Detail, Some(project)) =
+            (q.topic, q.project.as_ref())
+        {
+            let eligible = self
+                .domain
+                .work_item_list(
+                    actor,
+                    WorkItemList {
+                        project_id: project.clone(),
+                        limit: Some(100),
+                        cursor: None,
+                        run_id: None,
+                        requirement_id: q.requirement.clone(),
+                        phase: None,
+                        state: None,
+                        eligible_only: Some(true),
+                        capabilities: None,
+                    },
+                )
+                .await?;
+            page.meta["claimability"] = if !eligible.items.is_empty() {
+                "ELIGIBLE"
+            } else if eligible.next_cursor.is_some() {
+                "UNKNOWN"
+            } else {
+                "NOT_ELIGIBLE"
+            }
+            .into();
+        }
+        Ok(page)
+    }
     pub fn new(domain: ControlDomain) -> Self {
         Self { domain }
     }

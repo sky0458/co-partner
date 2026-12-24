@@ -1,0 +1,555 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import { Button, Badge } from "flowbite-svelte";
+  import {
+    LiveDesk,
+    initial,
+    type Query,
+    type View,
+    type Row,
+  } from "$lib/live";
+  import "./workbench.css";
+  let desk = new LiveDesk(),
+    ready = $state(false),
+    token = $state(""),
+    logged = $state(false);
+  let nav = $state<"tasks" | "projects" | "agents">("tasks"),
+    collapsed = $state(false),
+    layout = $state<"list" | "board">("list"),
+    theme = $state("system");
+  let project = $state(""),
+    agent = $state(""),
+    status = $state(""),
+    priority = $state(""),
+    keyword = $state(""),
+    term = $state(""),
+    sort = $state<Query["sort"]>("recent"),
+    page = $state(0),
+    limit = 24;
+  let picked = $state<{ id: string; project: string } | null>(null),
+    detailPage = $state(0),
+    detailNode = $state<HTMLElement>(),
+    returnFocus: HTMLElement | null = null;
+  let tasks = $state<View>(initial()),
+    projects = $state<View>(initial()),
+    agents = $state<View>(initial()),
+    detail = $state<View>(initial());
+  let catalogPage = $state(0),
+    catalog = $state<View>(initial());
+  let mobileMenu = $state(false);
+  const statuses: Record<string, string> = {
+    DRAFT: "草稿",
+    READY: "待执行",
+    ACTIVE: "进行中",
+    PAUSED: "已暂停",
+    CANCELLING: "取消中",
+    CANCELLED: "已取消",
+    DONE: "已完成",
+  };
+  const names = { tasks: "任务总览", projects: "项目", agents: "代理" };
+  const fields: Record<string, string> = {
+    requirement: "当前需求",
+    criterion: "验收条件",
+    version: "版本",
+    run: "执行轮次",
+    item: "工作项",
+    execution: "执行记录",
+    evidence: "证据 / CI",
+    candidate: "候选提交",
+    finding: "审阅发现",
+    review: "审阅",
+    delivery: "交付",
+    decision: "待决事项",
+    audit: "审计事件",
+  };
+  const fieldNames: Record<string, string> = {
+    title: "标题",
+    id: "编号",
+    text: "说明",
+  };
+  const modes = { system: "随系统", light: "亮色", dark: "暗色" };
+  const appearance = ["system", "light", "dark"] as const;
+  function titleOf(s: View) {
+    return {
+      loading: "正在读取",
+      live: "实时连接",
+      stale: "重连中 · 上次快照",
+      forbidden: "无权查看",
+      error: "读取失败",
+      signedOut: "未连接",
+    }[s.state];
+  }
+  const timeFormat = new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  function when(t: unknown) {
+    return typeof t === "number" && t > 0 ? timeFormat.format(t) : "—";
+  }
+  function selectNav(n: "tasks" | "projects" | "agents") {
+    nav = n;
+    catalogPage = 0;
+    mobileMenu = false;
+    clearDetail();
+    if (ready) history.replaceState(null, "", n === "tasks" ? "/" : "/" + n);
+  }
+  function filter(k: "status" | "project" | "agent", v: string) {
+    nav = "tasks";
+    page = 0;
+    clearDetail();
+    if (k === "status") status = v;
+    if (k === "project") project = v;
+    if (k === "agent") agent = v;
+    mobileMenu = false;
+  }
+  function clearFilters() {
+    project = "";
+    agent = "";
+    status = "";
+    priority = "";
+    keyword = "";
+    term = "";
+    page = 0;
+    clearDetail();
+  }
+  function choose(row: Row, event: Event) {
+    returnFocus = event.currentTarget as HTMLElement;
+    picked = { id: row.id, project: row.projectId };
+    detailPage = 0;
+    void tick().then(() => detailNode?.focus());
+  }
+  function clearDetail() {
+    if (!picked) return;
+    picked = null;
+    void tick().then(() => {
+      if (returnFocus?.isConnected) returnFocus.focus();
+    });
+  }
+  function connect() {
+    if (!token.trim()) return;
+    logged = true;
+    desk.login(token);
+    token = "";
+  }
+  function signout() {
+    desk.logout();
+    logged = false;
+    picked = null;
+  }
+  onMount(() => {
+    ready = true;
+    const path = location.pathname.slice(1);
+    if (path === "projects" || path === "agents") nav = path;
+    const saved = localStorage.getItem("cp:theme");
+    if (saved && Object.hasOwn(modes, saved)) theme = saved;
+    return () => desk.logout();
+  });
+  $effect(() => {
+    if (ready) {
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem("cp:theme", theme);
+    }
+  });
+  $effect(() => {
+    const value = keyword;
+    if (value === term) return;
+    const timer = setTimeout(() => {
+      term = value;
+      page = 0;
+      clearDetail();
+    }, 12);
+    return () => clearTimeout(timer);
+  });
+  $effect(() => {
+    if (!ready) return;
+    return desk.observe(
+      {
+        topic: "tasks",
+        project: project || undefined,
+        agent: agent || undefined,
+        status: status || undefined,
+        priority: priority === "" ? undefined : Number(priority),
+        keyword: term.trim() || undefined,
+        sort,
+        page,
+        limit,
+      },
+      (v) => (tasks = v),
+    );
+  });
+  $effect(() => {
+    if (!ready) return;
+    return desk.observe(
+      { topic: "projects", limit: 100 },
+      (v) => (projects = v),
+    );
+  });
+  $effect(() => {
+    if (!ready) return;
+    return desk.observe(
+      { topic: "agents", project: project || undefined, limit: 100 },
+      (v) => (agents = v),
+    );
+  });
+  $effect(() => {
+    if (!ready || nav === "tasks") return;
+    return desk.observe(
+      { topic: nav, limit: 24, page: catalogPage },
+      (v) => (catalog = v),
+    );
+  });
+  $effect(() => {
+    if (!ready || !picked) return;
+    return desk.observe(
+      {
+        topic: "detail",
+        project: picked.project,
+        requirement: picked.id,
+        limit: 40,
+        page: detailPage,
+      },
+      (v) => {
+        detail = v;
+        if (v.state === "forbidden" || v.state === "signedOut") clearDetail();
+      },
+    );
+  });
+  const current = $derived(nav === "tasks" ? tasks : catalog);
+  const isAuth = $derived(logged && tasks.state !== "signedOut");
+  const count = (s: string): number => tasks.meta.counts?.[s] ?? 0;
+</script>
+
+<svelte:head
+  ><title>Co-Partner · 任务工作台</title><meta
+    name="description"
+    content="研发需求、执行进度与交付证据的只读工作台"
+  /></svelte:head
+>
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape") {
+      if (picked) clearDetail();
+      else mobileMenu = false;
+    }
+  }}
+/>
+<div class={["app", { condensed: collapsed }]}>
+  <aside class={["rail", { open: mobileMenu }]} aria-label="侧边导航">
+    <div class="brand">
+      <div class="mark">C</div>
+      <div class="railtext">
+        <strong>Co-Partner</strong><small>SDLC Loop</small>
+      </div>
+    </div>
+    <div class="railtext railcaption">工作台</div>
+    {#each ["tasks", "projects", "agents"] as const as item, i}
+      <button
+        class={["navbtn", { chosen: nav === item }]}
+        onclick={() => selectNav(item)}
+        aria-label={names[item]}
+        aria-current={nav === item ? "page" : undefined}
+        ><i>{["▦", "▱", "◉"][i]}</i><span class="railtext">{names[item]}</span
+        ></button
+      >
+    {/each}
+    <div class="railtext railcaption">项目</div>
+    {#each projects.rows.slice(0, 7) as p (p.id)}<button
+        class="railproject railtext"
+        onclick={() => filter("project", p.id)}
+        ><span class="projectdot"></span>{p.label}</button
+      >{/each}
+    <div class="railfoot railtext">
+      <b>手动执行模式</b><small>观察面板不领取或执行任务</small>
+    </div>
+  </aside>
+  <main>
+    <header class="top">
+      <button
+        aria-label="收展导航"
+        class="icon"
+        onclick={() => {
+          if (matchMedia("(max-width:720px)").matches) mobileMenu = !mobileMenu;
+          else collapsed = !collapsed;
+        }}>☰</button
+      ><span class="crumb">工作台 / <b>{names[nav]}</b></span><span
+        class="spacer"
+      ></span><span class="conn" data-state={current.state}
+        >{titleOf(current)}</span
+      ><select class="appearance" aria-label="外观" bind:value={theme}
+        >{#each appearance as m}<option value={m}>{modes[m]}</option
+          >{/each}</select
+      >{#if isAuth}<button class="textbtn" onclick={signout}>退出</button>{/if}
+    </header>
+    <div class="body">
+      <p class="eyebrow">研发控制台 <span> / </span> OBSERVER</p>
+      <h1>{nav === "tasks" ? "任务工作台" : names[nav] + "目录"}</h1>
+      <p class="subtitle">
+        {nav === "tasks"
+          ? "查看需求、执行阶段与交付证据。"
+          : "查看你有权访问的" + names[nav] + "，选择一项筛选任务。"}
+      </p>
+      {#if !isAuth}<form
+          class="login"
+          onsubmit={(e) => {
+            e.preventDefault();
+            connect();
+          }}
+        >
+          <div>
+            <b>连接工作台</b>
+            <p>
+              使用当前服务签发的访问令牌。令牌只在本页内存中使用，关闭页面即清除。
+            </p>
+          </div>
+          <label
+            >访问令牌<input
+              type="password"
+              bind:value={token}
+              autocomplete="off"
+              placeholder="粘贴访问令牌"
+              required
+            /></label
+          ><Button type="submit" size="sm">连接</Button>
+        </form>{/if}
+      {#if current.state === "stale"}<p role="status" class="notice">
+          连接中断。保留的是上次快照，不代表此刻的状态。
+        </p>{/if}
+      {#if nav === "tasks"}
+        <div class="metrics">
+          {#each [["", "全部需求"], ["READY", "待执行"], ["ACTIVE", "进行中"], ["ATTENTION", "需要处理"], ["DONE", "已完成"]] as metric, i}<button
+              class={{ active: status === metric[0] }}
+              data-metric={i}
+              onclick={() => filter("status", metric[0])}
+              ><small>{metric[1]}</small><strong
+                >{tasks.state === "live" || tasks.state === "stale"
+                  ? metric[0]
+                    ? metric[0] === "ATTENTION"
+                      ? (tasks.meta.attention ?? 0)
+                      : count(metric[0])
+                    : Object.values(tasks.meta.counts ?? {}).reduce(
+                        (a, b) => a + b,
+                        0,
+                      )
+                  : "—"}</strong
+              ></button
+            >{/each}
+        </div>
+        <section class="panel">
+          <div class="panelhead">
+            <h2>任务列表</h2>
+            <div class="seg">
+              <button
+                aria-pressed={layout === "list"}
+                onclick={() => (layout = "list")}>列表</button
+              ><button
+                aria-pressed={layout === "board"}
+                onclick={() => (layout = "board")}>看板</button
+              >
+            </div>
+          </div>
+          <div class="filters">
+            <label class="search"
+              >搜索需求<input
+                aria-label="搜索需求"
+                placeholder="标题或外部引用"
+                bind:value={keyword}
+              /></label
+            >
+            <label
+              >项目<select
+                value={project}
+                onchange={(e) => filter("project", e.currentTarget.value)}
+                ><option value="">全部项目</option
+                >{#each projects.rows as p}<option value={p.id}
+                    >{p.label}</option
+                  >{/each}</select
+              ></label
+            >
+            <label
+              >状态<select
+                value={status}
+                onchange={(e) => filter("status", e.currentTarget.value)}
+                ><option value="">全部状态</option><option value="ATTENTION"
+                  >需要处理</option
+                >{#each Object.entries(statuses) as [key, v]}<option value={key}
+                    >{v}</option
+                  >{/each}</select
+              ></label
+            >
+            <label
+              >代理<select
+                value={agent}
+                onchange={(e) => filter("agent", e.currentTarget.value)}
+                ><option value="">全部代理</option
+                >{#each agents.rows as a}<option value={a.id}>{a.label}</option
+                  >{/each}</select
+              ></label
+            >
+            <label
+              >优先级<input
+                type="number"
+                min="0"
+                max="100"
+                placeholder="0–100"
+                value={priority}
+                oninput={(e) => {
+                  priority = e.currentTarget.value;
+                  page = 0;
+                  clearDetail();
+                }}
+              /></label
+            >
+            <label
+              >排序<select bind:value={sort} onchange={() => (page = 0)}
+                ><option value="recent">最近更新</option><option
+                  value="priority">优先级</option
+                ><option value="title">标题</option></select
+              ></label
+            ><button class="textbtn" onclick={clearFilters}>重置</button>
+          </div>
+          {#if tasks.rows.length}{#if layout === "list"}<div class="tablewrap">
+                <table>
+                  <thead
+                    ><tr
+                      ><th>需求</th><th>项目</th><th>需求状态</th><th>优先级</th
+                      ><th>更新</th></tr
+                    ></thead
+                  ><tbody
+                    >{#each tasks.rows as t (t.id)}<tr
+                        class={{ selected: picked?.id === t.id }}
+                        ><td
+                          ><button
+                            class="tasktitle"
+                            onclick={(e) => choose(t, e)}>{t.title}</button
+                          ><small
+                            >v{t.version} · {t.id.slice(0, 8)}
+                            {t.attention ? "· 需要处理" : ""}
+                            {t.phases ? "· " + t.phases : ""}
+                            {t.agents ? "· " + t.agents : ""}</small
+                          ></td
+                        ><td>{t.project}</td><td
+                          ><span class="pill" data-s={t.status}
+                            >{statuses[t.status] ?? t.status}</span
+                          ></td
+                        ><td>{t.priority}</td><td>{when(t.updated)}</td></tr
+                      >{/each}</tbody
+                  >
+                </table>
+              </div>
+            {:else}<div class="board">
+                {#each Object.entries(statuses).filter( ([s]) => tasks.rows.some((r) => r.status === s) ) as [key, label]}<section
+                  >
+                    <h3>{label}</h3>
+                    {#each tasks.rows.filter((r) => r.status === key) as t (t.id)}<button
+                        class={{ selected: picked?.id === t.id }}
+                        onclick={(e) => choose(t, e)}
+                        >{t.title}<small>{t.project} · P{t.priority}</small
+                        ></button
+                      >{/each}
+                  </section>{/each}
+              </div>{/if}
+          {:else}<div class="empty">
+              <strong
+                >{tasks.state === "live"
+                  ? "没有匹配的需求"
+                  : titleOf(tasks)}</strong
+              >
+              <p>
+                {tasks.state === "live"
+                  ? "调整条件即可查看其他需求。"
+                  : "此处只展示服务已确认的数据。"}
+              </p>
+            </div>{/if}
+          <footer>
+            <span>共 {tasks.meta.total ?? "—"} 条 · 每页 {limit} 条</span>
+            <div>
+              <button disabled={!page} onclick={() => page--}>上一页</button>
+              {page + 1}
+              <button
+                disabled={(page + 1) * limit >= (tasks.meta.total ?? 0)}
+                onclick={() => page++}>下一页</button
+              >
+            </div>
+          </footer>
+        </section>
+      {:else}<section class="panel">
+          <div class="panelhead">
+            <h2>{names[nav]}目录</h2>
+            <Badge color="gray">{catalog.meta.total ?? "—"}</Badge>
+          </div>
+          <div class="directory">
+            {#each catalog.rows as r (r.id)}<button
+                onclick={() =>
+                  filter(nav === "agents" ? "agent" : "project", r.id)}
+                ><strong>{r.label}</strong><span>{r.ref ?? "未提供"}</span
+                ><small
+                  >{r.enabled ? "启用" : "停用"} · 活跃执行 {r.inflight}{typeof r.requirements ===
+                  "number"
+                    ? " · 需求 " + r.requirements
+                    : ""}{r.model ? " · " + r.model : ""}</small
+                ></button
+              >{:else}<p>
+                {catalog.state === "live" ? "没有可见记录" : titleOf(catalog)}
+              </p>{/each}
+          </div>
+          <footer>
+            <span>第 {catalogPage + 1} 页</span>
+            <div>
+              <button disabled={!catalogPage} onclick={() => catalogPage--}
+                >上一页</button
+              ><button
+                disabled={(catalogPage + 1) * 24 >= (catalog.meta.total ?? 0)}
+                onclick={() => catalogPage++}>下一页</button
+              >
+            </div>
+          </footer>
+        </section>{/if}
+    </div>
+  </main>
+  {#if picked}<aside
+      tabindex="-1"
+      class="detail"
+      aria-label="需求详情"
+      bind:this={detailNode}
+    >
+      <div class="panelhead">
+        <h2>需求详情</h2>
+        <button aria-label="关闭详情" onclick={clearDetail}>×</button>
+      </div>
+      <p class="detailid">{picked.id}</p>
+      {#if detail.meta.claimability}<p class="muted">
+          当前身份：{detail.meta.claimability === "ELIGIBLE"
+            ? "存在可领取工作项"
+            : detail.meta.claimability === "UNKNOWN"
+              ? "待确认"
+              : "无可领取工作项"}。本页只读。
+        </p>{/if}{#each detail.rows as fact (fact.id)}<article>
+          <small
+            >{fields[fact.kind] ?? fact.kind}
+            {fact.at ? when(fact.at) : ""}</small
+          >{#each Object.entries(fact.data ?? {}) as [k, v]}{#if v !== null}<p>
+                <b>{fieldNames[k] ?? k}</b>
+                {String(v)}
+              </p>{/if}{/each}
+        </article>{:else}<p>
+          {detail.state === "live" ? "无记录" : titleOf(detail)}
+        </p>{/each}
+      <p class="muted">未列出的事项没有当前可展示的记录；不代表验收通过。</p>
+      <footer>
+        <button disabled={!detailPage} onclick={() => detailPage--}
+          >上一页</button
+        ><button disabled={!detail.meta.more} onclick={() => detailPage++}
+          >更多记录</button
+        >
+      </footer>
+    </aside>{/if}
+  <nav class="bottom" aria-label="移动端导航">
+    {#each ["tasks", "projects", "agents"] as const as n}<button
+        class={{ chosen: nav === n }}
+        onclick={() => selectNav(n)}>{names[n]}</button
+      >{/each}
+  </nav>
+</div>

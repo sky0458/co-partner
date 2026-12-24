@@ -7,6 +7,9 @@ use co_partner_contracts::v1::{records::*, ControlError, ControlResult, ErrorCod
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, Transaction};
 
 use crate::SqliteRepository;
+#[path = "observer.rs"]
+mod observer;
+use co_partner_contracts::observer::{Observation, ObservationPage};
 
 /// Aggregated database facts; interpretation of lifecycle labels is a domain responsibility.
 #[derive(Default)]
@@ -22,6 +25,13 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)>;
+    async fn observe(
+        &mut self,
+        actor: &str,
+        q: &Observation,
+        now: i64,
+    ) -> ControlResult<ObservationPage>;
     async fn principal_by_subject(
         &mut self,
         issuer: &str,
@@ -520,6 +530,8 @@ pub trait ControlTransaction: Send {
 /// Backend-neutral transaction factory; later PostgreSQL implements the same boundary.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
+    /// A coalesced change hint, never an authorization or an event payload.
+    async fn wait_observation(&self, seen: u64) -> u64;
     /// Provision a trusted deployment identity, separate from tool authorization.
     async fn provision_human(
         &self,
@@ -540,6 +552,7 @@ pub trait ControlStore: Send + Sync {
 }
 
 struct SqliteControlTransaction {
+    after_commit: Option<tokio::sync::watch::Sender<u64>>,
     tx: Transaction<'static, Sqlite>,
 }
 
@@ -589,6 +602,16 @@ fn storage(error: sqlx::Error) -> ControlError {
 
 #[async_trait]
 impl ControlStore for SqliteRepository {
+    async fn wait_observation(&self, seen: u64) -> u64 {
+        let mut watch = self.observer_wake.subscribe();
+        let current = *watch.borrow_and_update();
+        if current != seen {
+            return current;
+        }
+        let _ = watch.changed().await;
+        let next = *watch.borrow();
+        next
+    }
     async fn provision_human(
         &self,
         id: &str,
@@ -612,7 +635,10 @@ impl ControlStore for SqliteRepository {
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
         self.verify_registry(&mut tx).await?;
-        Ok(Box::new(SqliteControlTransaction { tx }))
+        Ok(Box::new(SqliteControlTransaction {
+            tx,
+            after_commit: None,
+        }))
     }
 
     async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>> {
@@ -623,7 +649,10 @@ impl ControlStore for SqliteRepository {
             .await
             .map_err(storage)?;
         self.verify_registry(&mut tx).await?;
-        Ok(Box::new(SqliteControlTransaction { tx }))
+        Ok(Box::new(SqliteControlTransaction {
+            tx,
+            after_commit: Some(self.observer_wake.clone()),
+        }))
     }
 }
 
@@ -1009,6 +1038,17 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
+        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn observe(
+        &mut self,
+        actor: &str,
+        q: &Observation,
+        now: i64,
+    ) -> ControlResult<ObservationPage> {
+        self.observer_read(actor, q, now).await
+    }
     async fn principal_by_subject(
         &mut self,
         issuer: &str,
@@ -2002,6 +2042,10 @@ impl ControlTransaction for SqliteControlTransaction {
         })
     }
     async fn commit(self: Box<Self>) -> ControlResult<()> {
-        self.tx.commit().await.map_err(storage)
+        self.tx.commit().await.map_err(storage)?;
+        if let Some(wake) = self.after_commit {
+            wake.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(())
     }
 }

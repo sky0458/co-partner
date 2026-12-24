@@ -836,6 +836,8 @@ async fn authenticate_http(
     }
 }
 
+#[path = "workbench.rs"]
+mod workbench;
 pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> Result<(), String> {
     use axum::{middleware, routing::get, Json, Router};
     use rmcp::transport::streamable_http_server::{
@@ -882,8 +884,16 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
     };
     let app = Router::new()
         .route_service("/mcp", sdk)
-        .route_layer(middleware::from_fn_with_state(state, authenticate_http))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            authenticate_http,
+        ))
         .route("/.well-known/oauth-protected-resource/mcp", get(meta));
+    let app = if let Some(path) = std::env::var_os("CO_PARTNER_WORKBENCH_ASSETS") {
+        app.merge(workbench::routes(state, path.into())?)
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .map_err(|_| "HTTP loopback bind failed.")?;
@@ -904,6 +914,10 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
                 _ => {}
             }
         }
+    });
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
     });
     let result = axum::serve(listener, app)
         .await

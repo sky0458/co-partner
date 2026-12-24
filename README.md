@@ -4,6 +4,20 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Actual production GitHub, IdP/TLS, external physical fencing and authorization chain remain required; not ready to publish.
 
+## 任务观察台候选 · 2026-12-24
+
+Svelte 5 + TypeScript 的独立只读工作台：需求列表/看板、项目、代理、验收与事件详情。业务查询和增量走 WebSocket；身份会话、静态文件及现有操作走 HTTP。原 MCP 41 工具不变，不开启自动执行。
+
+独立前端构建目录：`frontend-svelte/`。唯一正式构建命令：`npm ci && npm run build`（Node 24）；生成 `build/`。唯一集成运行入口仍是仓库根构建的 Rust 二进制，不需要启动 Node 或前端开发服务器：
+
+```sh
+cargo build --locked --release -p co-partner-bootstrap
+# 在原有可信 HTTPS 反代、OAuth issuer/JWKS、loopback 等 serve-http 配置下：
+CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partner serve-http /absolute/private/control.db
+```
+
+不设 `CO_PARTNER_WORKBENCH_ASSETS` 时保持原服务行为。工作台访问同源 `/`，登录使用已有身份签发的访问令牌，不把令牌放入链接。部署前核对[接口与验收说明](docs/co-partner/1a23345f-766d-47f7-ad7f-86388609f32f/5c64bcbb-e404-4f61-bf16-e466bcb5a7a0/23fe49bb-c3d3-42f1-9ce4-0273f4c1c9ff/20261224/workbench.md)，云端/CI、独立实例与正式发布分别验收。
+
 ## 历史开发阶段快照（以下条目仅表示当时的实现状态）
 
 ### 0.1.3 独立审查与整改闭环 — 2026-12-24

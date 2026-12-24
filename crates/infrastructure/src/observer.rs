@@ -1,0 +1,127 @@
+//! Bounded read-only projections; every invocation runs inside the domain authorization transaction.
+use super::{storage, SqliteControlTransaction};
+use co_partner_contracts::{
+    observer::{Observation, ObservationPage, Ordering, Topic},
+    v1::{ControlError, ControlResult, ErrorCode},
+};
+use serde_json::{json, Value};
+fn invalid_row() -> ControlError {
+    ControlError {
+        code: ErrorCode::InternalError,
+        message: "Observation unavailable.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
+fn decode(raw: Vec<String>) -> ControlResult<Vec<Value>> {
+    raw.iter()
+        .map(|row| serde_json::from_str(row).map_err(|_| invalid_row()))
+        .collect()
+}
+impl SqliteControlTransaction {
+    pub(super) async fn observer_read(
+        &mut self,
+        actor: &str,
+        q: &Observation,
+        now: i64,
+    ) -> ControlResult<ObservationPage> {
+        let n = i64::from(q.limit);
+        let offset = n * i64::from(q.page);
+        let result = match q.topic {
+            Topic::Projects | Topic::Agents => {
+                let rel = if q.topic == Topic::Projects {
+                    "SELECT p.id,p.name AS label,p.enabled, p.target_ref AS ref,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2)"
+                } else {
+                    "SELECT DISTINCT p.id,p.display_name AS label,(p.enabled AND ep.enabled) AS enabled,ep.engine AS ref,ep.model_label AS model FROM executor_profiles ep JOIN principals p ON p.id=ep.principal_id JOIN project_members pm ON pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND pm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') WHERE EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL) AND (?2 IS NULL OR pm.project_id=?2)"
+                };
+                // Limit the directory before looking up per-row counts. Executor totals may
+                // only cover visible projects, even when an agent also belongs to other teams.
+                let (requirements, inflight) = if q.topic == Topic::Projects {
+                    ("(SELECT count(*) FROM requirements r WHERE r.project_id=d.id)",
+                     "(SELECT count(*) FROM executions e WHERE e.project_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?5)")
+                } else {
+                    ("NULL",
+                     "(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?5 AND (?2 IS NULL OR e.project_id=?2) AND EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=e.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL))")
+                };
+                let sql=format!("WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY label,id LIMIT ?3 OFFSET ?4) SELECT json_object('id',id,'label',label,'enabled',enabled,'ref',ref,'model',model,'requirements',{requirements},'inflight',{inflight}) FROM d ORDER BY label,id");
+                let raw = sqlx::query_scalar(&sql)
+                    .bind(actor)
+                    .bind(&q.project)
+                    .bind(n)
+                    .bind(offset)
+                    .bind(now)
+                    .fetch_all(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                    .bind(actor)
+                    .bind(&q.project)
+                    .fetch_one(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                ObservationPage {
+                    rows: decode(raw)?,
+                    meta: json!({"total":total}),
+                }
+            }
+            Topic::Tasks => {
+                let cte = include_str!("observer/tasks.sql");
+                let order = match q.sort {
+                    Ordering::Recent => "updated_at_ms DESC,id",
+                    Ordering::Priority => "priority DESC,updated_at_ms DESC,id",
+                    Ordering::Title => "title COLLATE NOCASE,id",
+                };
+                // Search title and external ID independently. This avoids looking up the
+                // current revision of every requirement before evaluating a selective term.
+                // SQLite CROSS JOIN preserves this selective order instead of scanning all
+                // requirements first and then probing a tiny materialized match set.
+                let (matches, source) = if q.keyword.is_some() {
+                    ("matches AS MATERIALIZED (SELECT v.project_id,v.requirement_id AS id,v.version FROM permitted pm CROSS JOIN requirement_versions v ON v.project_id=pm.project_id WHERE instr(lower(v.title),lower(?4))>0 UNION SELECT r.project_id,r.id,r.head_version FROM permitted pm CROSS JOIN requirements r ON r.project_id=pm.project_id WHERE r.external_ref IS NOT NULL AND instr(lower(r.external_ref),lower(?4))>0),",
+                     "matches hit CROSS JOIN requirements r ON (r.project_id,r.id,r.head_version)=(hit.project_id,hit.id,hit.version)")
+                } else {
+                    (
+                        "",
+                        "permitted pm CROSS JOIN requirements r ON pm.project_id=r.project_id",
+                    )
+                };
+                let query = cte
+                    .replace("__ORDER__", order)
+                    .replace("__MATCHES__", matches)
+                    .replace("__SOURCE__", source);
+                let raw: String = sqlx::query_scalar(&query)
+                    .bind(actor)
+                    .bind(&q.project)
+                    .bind(q.priority.map(i64::from))
+                    .bind(&q.keyword)
+                    .bind(&q.agent)
+                    .bind(&q.status)
+                    .bind(n)
+                    .bind(offset)
+                    .bind(now)
+                    .fetch_one(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                serde_json::from_str(&raw).map_err(|_| invalid_row())?
+            }
+            Topic::Detail => {
+                let raw: Vec<String> = sqlx::query_scalar(include_str!("observer/detail.sql"))
+                    .bind(&q.project)
+                    .bind(&q.requirement)
+                    .bind(now)
+                    .bind(n + 1)
+                    .bind(offset)
+                    .fetch_all(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                let more = raw.len() > q.limit as usize;
+                let mut rows = decode(raw)?;
+                rows.truncate(q.limit as usize);
+                ObservationPage {
+                    rows,
+                    meta: json!({"more":more}),
+                }
+            }
+        };
+        Ok(result)
+    }
+}

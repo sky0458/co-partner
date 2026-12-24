@@ -16,7 +16,7 @@ schemars = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 tower = { version = "0.5", features = ["limit", "util"] }
 

@@ -1,0 +1,27 @@
+name: Workbench entry qualification
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  static-and-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: {node-version: '24', cache: npm, cache-dependency-path: frontend-svelte/package-lock.json}
+      - name: Frontend quality and static build
+        working-directory: frontend-svelte
+        run: |
+          npm ci
+          npm run check
+          npm run lint
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+      - run: cargo build --locked --release -p co-partner-bootstrap
+      - name: Real browser over same-origin TLS and two authenticated scopes
+        run: |
+          python3 -m venv /tmp/co-observer-ci
+          /tmp/co-observer-ci/bin/pip install jsonschema==4.26.0 PyJWT==2.13.0 cryptography==50.0.0
+          /tmp/co-observer-ci/bin/python scripts/observer_browser_e2e.py target/release/co-partner --performance
