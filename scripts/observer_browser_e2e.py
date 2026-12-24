@@ -311,14 +311,35 @@ def main():
                 )
                 assert changed["requirement"]["derived_status"] == "DRAFT"
                 histories.append({"id": rid, "terminal": terminal, "run": ar["id"]})
+            # Valid worst-case legal acceptance text: JSON expansion can be six times UTF-8 bytes.
+            # Place the 31 highest-expansion rows first in the stable SQL criterion ordering.
+            # All 100 items are 4096 bytes, while the MCP request remains under its 1MiB wire cap.
+            heavy = set(sorted(range(100), key=str)[:31])
+            criteria = [
+                {"id": f"wide-{i:03}", "text": "\0" * 4088 + "甲😀x" if i in heavy else "x" * 4088 + "甲😀x"}
+                for i in range(100)
+            ]
+            assert all(len(c["text"].encode()) == 4096 for c in criteria)
+            wide = require(
+                owner.tool(
+                    "co_partner_requirement_create",
+                    {
+                        "project_id": first,
+                        "idempotency_key": key(559),
+                        "title": "Wide criteria",
+                        "body_markdown": "Every criterion is readable.",
+                        "acceptance_criteria": criteria,
+                    },
+                )
+            )["requirement"]["id"]
             if a.performance:
                 # Only the 10k performance dataset uses direct transactional seeding. It never touches the acceptance server/104.
                 with sqlite3.connect(db) as c:
                     c.execute("PRAGMA foreign_keys=ON")
                     now = int(time.time() * 1000) - 30000
                     sample = c.execute(
-                        "SELECT * FROM requirement_versions WHERE project_id=? LIMIT 1",
-                        (first,),
+                        "SELECT * FROM requirement_versions WHERE project_id=? AND requirement_id=? AND version=1",
+                        (first, row["requirement"]["id"]),
                     ).fetchone()
                     assert sample
                     for n in range(10000):
@@ -413,6 +434,8 @@ def main():
                     "otherProject": second,
                     "history": histories,
                     "body": body,
+                    "wideRequirement": wide,
+                    "criteria": criteria,
                     "performance": a.performance,
                     "screenshots": str(a.screenshots.resolve())
                     if a.screenshots

@@ -14,6 +14,12 @@ fn invalid_row() -> ControlError {
     }
 }
 const BODY_PAGE_CHARS: usize = 8192;
+// Detail rows are limited by their legal source field bounds (largest: 8192 bytes
+// escaped to at most 6x, plus row metadata). A large Git target reference is
+// explicitly split in SQL. Grouping by cumulative wire bytes may straddle one
+// row at a boundary, so leave one whole row and framing/delta overhead.
+const DETAIL_GROUP_WIRE_BYTES: i64 = 512 * 1024;
+const DETAIL_MAX_WIRE_BYTES: usize = 640 * 1024;
 fn absent() -> ControlError {
     ControlError {
         code: ErrorCode::NotFound,
@@ -122,18 +128,25 @@ impl SqliteControlTransaction {
                 .await
                 .map_err(storage)?
                 .ok_or_else(absent)?;
-                let raw: Vec<String> = sqlx::query_scalar(include_str!("observer/detail.sql"))
+                let raw: Vec<(String, bool)> = sqlx::query_as(include_str!("observer/detail.sql"))
                     .bind(&q.project)
                     .bind(&q.requirement)
                     .bind(now)
-                    .bind(n + 1)
-                    .bind(offset)
+                    .bind(n)
+                    .bind(i64::from(q.page))
+                    .bind(DETAIL_GROUP_WIRE_BYTES)
                     .fetch_all(&mut *self.tx)
                     .await
                     .map_err(storage)?;
-                let more = raw.len() > q.limit as usize;
-                let mut rows = decode(raw)?;
-                rows.truncate(q.limit as usize);
+                let more = raw.first().is_some_and(|(_, more)| *more);
+                let rows = decode(raw.into_iter().map(|(row, _)| row).collect())?;
+                // Check the actual encoding, not character counts; malformed or unbounded
+                // storage content is an explicit error rather than an oversized WS frame.
+                if serde_json::to_vec(&rows).map_err(|_| invalid_row())?.len()
+                    > DETAIL_MAX_WIRE_BYTES
+                {
+                    return Err(invalid_row());
+                }
                 ObservationPage {
                     rows,
                     meta: json!({"more":more, "bodyVersion":version.to_string()}),

@@ -395,6 +395,132 @@ try {
   console.log(
     "Two shared-context tabs, delayed old exchange, concurrent tickets, replay, nonce mismatch and cancellation verified.",
   );
+  // A legal 100-criterion requirement with maximum-size control-heavy text must
+  // remain readable under the frame cap, not reconnect or truncate its evidence.
+  await page
+    .getByRole("button", { name: "Wide criteria", exact: true })
+    .click();
+  await page
+    .getByText("Every criterion is readable.", { exact: true })
+    .waitFor();
+  await page.getByText("wide-000", { exact: false }).first().waitFor();
+  const visibleIds = new Set();
+  const detailPanel = page.getByRole("complementary", { name: "需求详情" });
+  for (let n = 0; n < 10; n++) {
+    await detailPanel.locator("article[data-fact-kind]").first().waitFor();
+    const ids = await detailPanel
+      .locator('article[data-fact-kind="criterion"]')
+      .evaluateAll((rows) =>
+        rows.map((row) => row.textContent.match(/wide-\d{3}/)?.[0]),
+      );
+    for (const id of ids) {
+      assert.ok(id);
+      assert.ok(!visibleIds.has(id));
+      visibleIds.add(id);
+    }
+    const next = detailPanel.getByRole("button", { name: "更多记录" });
+    if (await next.isDisabled()) break;
+    const before = await detailPanel
+      .locator("article[data-fact-kind]")
+      .first()
+      .textContent();
+    await next.click();
+    await page.waitForFunction((prior) => {
+      const first = document.querySelector("article[data-fact-kind]");
+      return !!first && first.textContent !== prior;
+    }, before);
+  }
+  assert.equal(
+    visibleIds.size,
+    100,
+    "all criterion IDs are accessible through actual UI pagination",
+  );
+  const fetched = await page.evaluate(
+    async ({ owner, project, id }) => {
+      const attempt = crypto.randomUUID();
+      const r = await fetch("/ui/session", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + owner,
+          "X-Co-Partner-Attempt": attempt,
+        },
+      });
+      if (r.status !== 201) throw Error("fixture login failed");
+      const t = await r.json();
+      const u = new URL("/observe", location.href);
+      u.protocol = "wss:";
+      const ws = new WebSocket(u, [
+        "co-partner.observe.v1",
+        "cp-attempt." + attempt,
+        "cp-proof." + t.proof,
+      ]);
+      return new Promise((resolve, reject) => {
+        let page = 0,
+          maxBytes = 0;
+        const found = [];
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(Error("bounded detail timed out"));
+        }, 10000);
+        const next = () =>
+          ws.send(
+            JSON.stringify({
+              op: "subscribe",
+              id: "detail" + page,
+              request: "detail" + page,
+              query: {
+                topic: "detail",
+                project,
+                requirement: id,
+                page,
+                limit: 40,
+              },
+            }),
+          );
+        ws.onopen = next;
+        ws.onclose = () => {
+          clearTimeout(timer);
+          reject(Error("detail socket closed before full read"));
+        };
+        ws.onmessage = (ev) => {
+          const f = JSON.parse(ev.data);
+          if (f.type !== "snapshot") return;
+          maxBytes = Math.max(
+            maxBytes,
+            new TextEncoder().encode(ev.data).length,
+          );
+          found.push(
+            ...f.rows.filter((x) => x.kind === "criterion").map((x) => x.data),
+          );
+          ws.send(JSON.stringify({ op: "unsubscribe", id: "detail" + page }));
+          if (f.meta.more) {
+            page++;
+            next();
+            return;
+          }
+          clearTimeout(timer);
+          resolve({ found, maxBytes, pages: page + 1 });
+          ws.close();
+        };
+      });
+    },
+    { owner: cfg.owner, project: cfg.project, id: cfg.wideRequirement },
+  );
+  assert.equal(fetched.found.length, 100);
+  assert.deepEqual(
+    fetched.found.sort((a, b) => a.id.localeCompare(b.id)),
+    cfg.criteria,
+  );
+  assert.ok(fetched.maxBytes < 600000);
+  assert.ok(fetched.pages >= 3);
+  console.log(
+    "100 legal maximum-byte criteria fully read; max snapshot " +
+      fetched.maxBytes +
+      " B over " +
+      fetched.pages +
+      " pages.",
+  );
+  await page.keyboard.press("Escape");
   // Start a real browser MutationObserver before stimulus; wait for the next paint frame.
   async function paint(text, only, term) {
     return page.evaluate(

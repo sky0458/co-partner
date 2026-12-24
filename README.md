@@ -8,6 +8,7 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 - 登录与重连使用每次独立的随机 nonce 和短期单次 proof；不再使用共享 Cookie 识别观察会话。注销取消尚未完成的换票，拒绝错绑/重放。
 - 当前需求状态按 head_version 的 Run 计算，保留历史执行记录。正文通过版本绑定的 WebSocket 按页读取，支持完整 256KiB UTF-8 内容；切换、撤权和断线时隐藏不再确认的正文。
+- 详情按JSON UTF-8序列化预算及稳定行顺序分页，确保合法的100条大验收项完整可读，避免超长WS消息触发的反复断线。
 - 此候选仅为开发及独立验证输入；未完成私有实例、独立审查及正式交付。
 
 ## 任务观察台候选 · 2026-12-24

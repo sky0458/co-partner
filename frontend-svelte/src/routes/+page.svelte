@@ -61,6 +61,7 @@
     finding: "审阅发现",
     review: "审阅",
     delivery: "交付",
+    delivery_ref: "目标引用分片",
     decision: "待决事项",
     audit: "审计事件",
   };
@@ -223,6 +224,7 @@
       (v) =>
         untrack(() => {
           if (detail.meta.bodyVersion !== v.meta.bodyVersion) {
+            if (detail.meta.bodyVersion && v.meta.bodyVersion) detailPage = 0;
             bodyPage = 0;
             body = initial();
           }
@@ -582,7 +584,9 @@
             : detail.meta.claimability === "UNKNOWN"
               ? "待确认"
               : "无可领取工作项"}。本页只读。
-        </p>{/if}{#each detail.rows as fact (fact.id)}<article>
+        </p>{/if}{#each detail.rows as fact (fact.id)}<article
+          data-fact-kind={fact.kind}
+        >
           <small
             >{fields[fact.kind] ?? fact.kind}
             {fact.at ? when(fact.at) : ""}</small
