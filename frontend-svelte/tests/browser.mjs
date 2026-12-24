@@ -1094,6 +1094,15 @@ try {
   );
   assert.equal(budget.result, "LIMIT_EXCEEDED");
   assert.equal(budget.recovery, "snapshot");
+  await reader
+    .getByRole("combobox", { name: "项目", exact: true })
+    .selectOption(cfg.stressProject);
+  await reader
+    .getByRole("combobox", { name: "代理", exact: true })
+    .selectOption(cfg.stressAgents[0]);
+  await reader.waitForFunction(
+    () => document.querySelectorAll("tbody .tasktitle").length === 24,
+  );
   await reader.locator("tbody .tasktitle").first().click();
   await reader.getByText("Wide logical packet task", { exact: true }).waitFor();
   await reader.getByRole("article", { name: "当前活跃代理" }).waitFor();
@@ -1104,6 +1113,27 @@ try {
   await reader
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
+  assert.equal(
+    await reader
+      .getByRole("combobox", { name: "项目", exact: true })
+      .inputValue(),
+    "",
+  );
+  assert.equal(
+    await reader
+      .getByRole("combobox", { name: "代理", exact: true })
+      .inputValue(),
+    "",
+  );
+  assert.equal(
+    await reader.getByText("Wide project 000", { exact: false }).count(),
+    0,
+  );
+  assert.equal(
+    await reader.getByText("Wide agent 000", { exact: false }).count(),
+    0,
+  );
+
   assert.ok(
     await reader
       .locator("tbody .tasktitle")
@@ -1128,6 +1158,44 @@ try {
       parts: wideWire.parts + readerWire.parts,
       budget,
     }),
+  );
+  await lastDirectory(wide, "项目");
+  await wide
+    .locator(".directory-card")
+    .filter({ hasText: "Wide project 100" })
+    .getByRole("button")
+    .first()
+    .click();
+  await wide.getByLabel("搜索需求").fill("private prior search");
+  await wide.getByRole("button", { name: "退出", exact: true }).click();
+  await wide.getByLabel("访问令牌").fill(cfg.other);
+  await wide.getByRole("button", { name: "连接", exact: true }).click();
+  await wide
+    .getByRole("button", { name: "Other workspace", exact: true })
+    .waitFor();
+  assert.equal(await wide.getByLabel("搜索需求").inputValue(), "");
+  assert.equal(
+    await wide
+      .getByRole("combobox", { name: "项目", exact: true })
+      .inputValue(),
+    "",
+  );
+  assert.equal(
+    await wide
+      .getByRole("combobox", { name: "代理", exact: true })
+      .inputValue(),
+    "",
+  );
+  assert.equal(
+    await wide.getByText("Wide project 100", { exact: false }).count(),
+    0,
+  );
+  assert.equal(
+    await wide.getByText("Wide agent 100", { exact: false }).count(),
+    0,
+  );
+  console.log(
+    "Same-tab identity transition and scoped revocation clear private selection IDs, labels, detail and keyword.",
   );
   await reader.close();
   await wide.close();

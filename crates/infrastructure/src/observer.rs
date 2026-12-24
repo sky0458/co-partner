@@ -68,23 +68,24 @@ impl SqliteControlTransaction {
         let result = match q.topic {
             Topic::Projects | Topic::Agents => {
                 let rel = if q.topic == Topic::Projects {
-                    "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2)"
+                    "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2) AND ?3 IS NULL"
                 } else {
-                    "SELECT DISTINCT p.id,p.display_name AS label,(p.enabled AND ep.enabled) AS enabled,ep.engine AS ref,0 AS refPaged,ep.model_label AS model FROM executor_profiles ep JOIN principals p ON p.id=ep.principal_id JOIN project_members pm ON pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND pm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') WHERE EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL) AND (?2 IS NULL OR pm.project_id=?2)"
+                    "SELECT DISTINCT p.id,p.display_name AS label,(p.enabled AND ep.enabled) AS enabled,ep.engine AS ref,0 AS refPaged,ep.model_label AS model FROM executor_profiles ep JOIN principals p ON p.id=ep.principal_id JOIN project_members pm ON pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND pm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') WHERE EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL) AND (?2 IS NULL OR pm.project_id=?2) AND (?3 IS NULL OR p.id=?3)"
                 };
                 // Limit the directory before looking up per-row counts. Executor totals may
                 // only cover visible projects, even when an agent also belongs to other teams.
                 let (requirements, inflight) = if q.topic == Topic::Projects {
                     ("(SELECT count(*) FROM requirements r WHERE r.project_id=d.id)",
-                     "(SELECT count(*) FROM executions e WHERE e.project_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?5)")
+                     "(SELECT count(*) FROM executions e WHERE e.project_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?6)")
                 } else {
                     ("NULL",
-                     "(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?5 AND (?2 IS NULL OR e.project_id=?2) AND EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=e.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL))")
+                     "(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?6 AND (?2 IS NULL OR e.project_id=?2) AND EXISTS(SELECT 1 FROM project_members me WHERE me.project_id=e.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL))")
                 };
-                let sql=format!("WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY label,id LIMIT ?3 OFFSET ?4) SELECT json_object('id',id,'label',label,'enabled',enabled,'ref',ref,'refPaged',refPaged,'model',model,'requirements',{requirements},'inflight',{inflight}) FROM d ORDER BY label,id");
+                let sql=format!("WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY label,id LIMIT ?4 OFFSET ?5) SELECT json_object('id',id,'label',label,'enabled',enabled,'ref',ref,'refPaged',refPaged,'model',model,'requirements',{requirements},'inflight',{inflight}) FROM d ORDER BY label,id");
                 let raw = sqlx::query_scalar(&sql)
                     .bind(actor)
                     .bind(&q.project)
+                    .bind(&q.agent)
                     .bind(n)
                     .bind(offset)
                     .bind(now)
@@ -94,6 +95,7 @@ impl SqliteControlTransaction {
                 let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
                     .bind(actor)
                     .bind(&q.project)
+                    .bind(&q.agent)
                     .fetch_one(&mut *self.tx)
                     .await
                     .map_err(storage)?;

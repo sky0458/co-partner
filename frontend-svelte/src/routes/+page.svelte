@@ -44,8 +44,6 @@
   let fullRef = $state<{ id: string; label: string } | null>(null),
     refPage = $state(0),
     refContent = $state<View>(initial());
-  let selectedProjectLabel = $state(""),
-    selectedAgentLabel = $state("");
 
   const statuses: Record<string, string> = {
     DRAFT: "草稿",
@@ -112,33 +110,19 @@
     fullRef = null;
     if (ready) history.replaceState(null, "", n === "tasks" ? "/" : "/" + n);
   }
-  function filter(
-    k: "status" | "project" | "agent",
-    v: string,
-    label?: string,
-  ) {
+  function filter(k: "status" | "project" | "agent", v: string) {
     nav = "tasks";
     page = 0;
     clearDetail();
     if (k === "status") status = v;
-    if (k === "project") {
-      project = v;
-      selectedProjectLabel =
-        label ?? projects.rows.find((r) => r.id === v)?.label ?? v;
-    }
-    if (k === "agent") {
-      agent = v;
-      selectedAgentLabel =
-        label ?? agents.rows.find((r) => r.id === v)?.label ?? v;
-    }
+    if (k === "project") project = v;
+    if (k === "agent") agent = v;
     fullRef = null;
     mobileMenu = false;
   }
   function clearFilters() {
     project = "";
     agent = "";
-    selectedProjectLabel = "";
-    selectedAgentLabel = "";
     status = "";
     priority = "";
     keyword = "";
@@ -148,7 +132,7 @@
   }
   function selectDirectory(k: "project" | "agent", row: Row) {
     clearFilters();
-    filter(k, row.id, row.label);
+    filter(k, row.id);
   }
   function choose(row: Row, event: Event) {
     returnFocus = event.currentTarget as HTMLElement;
@@ -174,17 +158,29 @@
       if (returnFocus?.isConnected) returnFocus.focus();
     });
   }
-  function connect() {
-    if (!token.trim()) return;
-    logged = true;
-    desk.login(token);
+  function resetIdentityScope() {
+    clearFilters();
+    fullRef = null;
+    refContent = initial();
+    refPage = 0;
+    catalogPage = 0;
+    detail = initial();
+    body = initial();
+    activeAgents = initial();
+    returnFocus = null;
     token = "";
   }
+  function connect() {
+    if (!token.trim()) return;
+    const credential = token;
+    resetIdentityScope();
+    desk.login(credential);
+    logged = true;
+  }
   function signout() {
+    resetIdentityScope();
     desk.logout();
     logged = false;
-    fullRef = null;
-    clearDetail();
   }
   onMount(() => {
     ready = true;
@@ -204,6 +200,7 @@
     const value = keyword;
     if (value === term) return;
     const timer = setTimeout(() => {
+      if (value !== keyword || !logged) return;
       term = value;
       page = 0;
       clearDetail();
@@ -224,7 +221,14 @@
         page,
         limit,
       },
-      (v) => (tasks = v),
+      (v) =>
+        untrack(() => {
+          tasks = v;
+          if (v.state === "signedOut") {
+            logged = false;
+            resetIdentityScope();
+          }
+        }),
     );
   });
   $effect(() => {
@@ -239,6 +243,54 @@
     return desk.observe(
       { topic: "agents", project: project || undefined, limit: 100 },
       (v) => (agents = v),
+    );
+  });
+  $effect(() => {
+    const selected = project;
+    if (!ready || !selected) return;
+    return desk.observe(
+      { topic: "projects", project: selected, limit: 1 },
+      (v) =>
+        untrack(() => {
+          if (project !== selected) return;
+          if (
+            v.state === "forbidden" ||
+            (v.state === "live" &&
+              !v.rows.some((r) => r.id === selected && r.enabled))
+          ) {
+            project = "";
+            agent = "";
+            page = 0;
+            fullRef = null;
+            clearDetail();
+          }
+        }),
+    );
+  });
+  $effect(() => {
+    const selected = agent,
+      scope = project;
+    if (!ready || !selected) return;
+    return desk.observe(
+      {
+        topic: "agents",
+        project: scope || undefined,
+        agent: selected,
+        limit: 1,
+      },
+      (v) =>
+        untrack(() => {
+          if (agent !== selected || project !== scope) return;
+          if (
+            v.state === "forbidden" ||
+            (v.state === "live" &&
+              !v.rows.some((r) => r.id === selected && r.enabled))
+          ) {
+            agent = "";
+            page = 0;
+            clearDetail();
+          }
+        }),
     );
   });
   $effect(() => {
@@ -497,7 +549,7 @@
                 onchange={(e) => filter("project", e.currentTarget.value)}
                 ><option value="">全部项目</option
                 >{#if project && !projects.rows.some((p) => p.id === project)}<option
-                    value={project}>{selectedProjectLabel}</option
+                    value={project}>已选项目（目录）</option
                   >{/if}
                 {#each projects.rows as p (p.id)}<option value={p.id}
                     >{p.label}</option
@@ -523,7 +575,7 @@
                 onchange={(e) => filter("agent", e.currentTarget.value)}
                 ><option value="">全部代理</option
                 >{#if agent && !agents.rows.some((a) => a.id === agent)}<option
-                    value={agent}>{selectedAgentLabel}</option
+                    value={agent}>已选代理（目录）</option
                   >{/if}
                 {#each agents.rows as a (a.id)}<option value={a.id}
                     >{a.label}</option
