@@ -94,7 +94,7 @@ def key(n): return "wire-test-"+str(n).zfill(20)
 
 def policy():
     return {
-        "allowed_engines":["test-engine"],"allowed_capabilities":["develop","validate","review"],
+        "allowed_engines":["test-engine","human-review"] if getattr(Client,"human_browser",False) else ["test-engine"],"allowed_capabilities":["develop","validate","review"],
         "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":12 if Client.enable_local_merge or Client.extended_review else 8,
         "max_failed_attempts_per_item":10,
         "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
@@ -108,6 +108,7 @@ def policy():
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("binary")
+    parser.add_argument("--human-browser",action="store_true",help="Run the real browser review on isolated fixture identities only")
     parser.add_argument("--write-snapshot",action="store_true")
     parser.add_argument("--validate-schema",action="store_true")
     parser.add_argument("--verified-local-merge",action="store_true")
@@ -120,6 +121,7 @@ def main():
     parser.add_argument("--expire-review",action="store_true")
     parser.add_argument("--validate-failure",action="store_true")
     args=parser.parse_args()
+    Client.human_browser=args.human_browser
     Client.extended_review=args.expire_review
     Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect or args.external_cancel_pending or args.external_crash_after_fact or args.external_concurrent_confirm
     binary=str(Path(args.binary).resolve())
@@ -132,7 +134,7 @@ def main():
         subprocess.run([binary,"provision-executor",db,EXECUTOR,"local-test-issuer","worker","worker"],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,VALIDATOR,"local-test-issuer","validator","validator"],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,FIXER,"local-test-issuer","fixer","fixer"],env=env,check=True,capture_output=True)
-        subprocess.run([binary,"provision-executor",db,REVIEWER2,"local-test-issuer","reviewer2","reviewer2"],env=env,check=True,capture_output=True)
+        subprocess.run([binary,"provision-human" if args.human_browser else "provision-executor",db,REVIEWER2,"https://isolated-human-review.example.invalid" if args.human_browser else "local-test-issuer","reviewer2","reviewer2"],env=env,check=True,capture_output=True)
         registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
             "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
             "owner_principal_id":OWNER,"policy":policy()}
@@ -454,7 +456,7 @@ def main():
         with Client(binary,db,ADMIN,admin=True) as admin:
             assert admin.tool("co_partner_executor_register",{"principal_id":FIXER,"idempotency_key":key(47),"engine":"test-engine","capabilities":["develop","review"],"enabled":True,"reason":"maintenance"})["ok"]
         with Client(binary,db,ADMIN,admin=True) as admin:
-            assert admin.tool("co_partner_executor_register",{"principal_id":REVIEWER2,"idempotency_key":key(60),"engine":"test-engine","capabilities":["review"],"enabled":True,"reason":"maintenance"})["ok"]
+            assert admin.tool("co_partner_executor_register",{"principal_id":REVIEWER2,"idempotency_key":key(60),"engine":"human-review" if args.human_browser else "test-engine","capabilities":["review"],"enabled":True,"reason":"maintenance"})["ok"]
         with Client(binary,db,OWNER) as owner:
             for rev,k,principal,roles in [("7",48,FIXER,["DEVELOPER","REVIEWER"]),("8",49,EXECUTOR,["DEVELOPER","REVIEWER"]),("9",61,REVIEWER2,["REVIEWER"])]:
                 added=owner.tool("co_partner_project_member_set",{"project_id":project,"principal_id":principal,"idempotency_key":key(k),"expected_revision":rev,"roles":roles,"enabled":True,"reason":"maintenance"})
@@ -512,6 +514,16 @@ def main():
             assert worker.tool("co_partner_review_submit",approve)==approved
             repeat=worker.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(62),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
             assert repeat["ok"] and not repeat["result"]["claimed"]
+        if args.human_browser:
+            from human_review_browser import exercise
+            receipt=exercise(binary,db,registration["repository_url"],repo,trusted_records,project,third["result"]["requirement"]["id"],fixed_candidate,temp)
+            with Client(binary,db,OWNER,evidence_root=trusted_records) as owner:
+                facts=owner.tool("co_partner_review_list",{"project_id":project,"work_item_id":receipt["work_item_id"],"target_sha":fixed_candidate})
+                assert facts["ok"],facts.get("error")
+                assert receipt["work_item_id"]==val2["work_item"]["id"] and receipt["reviewer_id"]==REVIEWER2
+                assert any(r["id"]==receipt["id"] and r["target_sha"]==fixed_candidate and r["verdict"]=="APPROVE" for r in facts["result"]["items"]),(receipt["id"],[(r["id"],r["verdict"]) for r in facts["result"]["items"]])
+                print("PASS: real Chromium TLS/WSS selected exact candidate, inspected native evidence, recorded explicit independent synthetic reviewer decision. Separate owner process re-read the SAME persisted review ID and SHA.")
+            return
         with Client(binary,db,REVIEWER2,git_config=(registration["repository_url"],str(repo)),evidence_root=trusted_records) as reviewer2:
             second_review=reviewer2.tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":key(63),"work_item_id":val2["work_item"]["id"],"phase":"REVIEW"})
             assert second_review["ok"] and second_review["result"]["claimed"],second_review

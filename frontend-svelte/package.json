@@ -25,5 +25,8 @@
     "tailwindcss": "^4",
     "typescript": "^5",
     "vite": "^7"
+  },
+  "dependencies": {
+    "oauth4webapi": "3.8.9"
   }
 }

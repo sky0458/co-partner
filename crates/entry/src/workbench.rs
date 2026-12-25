@@ -67,6 +67,9 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     };
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
+        .route("/ui/review/claim", post(human_review_claim))
+        .route("/ui/review/submit", post(human_review_submit))
+        .route("/ui/review/evidence", post(human_review_evidence))
         .route_layer(axum::middleware::from_fn_with_state(
             http,
             authenticate_http,
@@ -76,13 +79,173 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         .fallback(get(asset))
         .with_state(d))
 }
-fn from_site(d: &Desk, h: &HeaderMap) -> bool {
-    let Ok(expected) = url::Url::parse(&d.http.config.origin) else {
-        return false;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanClaim {
+    project_id: String,
+    work_item_id: String,
+    idempotency_key: String,
+}
+fn business_failure(err: co_partner_contracts::v1::ControlError) -> Response {
+    // Domain messages are bounded descriptions; never reflect evidence, credentials or decision text.
+    (
+        match err.code {
+            co_partner_contracts::v1::ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+            co_partner_contracts::v1::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            co_partner_contracts::v1::ErrorCode::AuthenticationRequired => StatusCode::UNAUTHORIZED,
+            co_partner_contracts::v1::ErrorCode::InvalidArgument
+            | co_partner_contracts::v1::ErrorCode::LimitExceeded => StatusCode::BAD_REQUEST,
+            _ if err.retryable => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::CONFLICT,
+        },
+        Json(json!({"code":err.code,"message":err.message})),
+    )
+        .into_response()
+}
+async fn human_review_claim(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<HumanClaim>,
+) -> Response {
+    use co_partner_contracts::v1::*;
+    if !from_site(&d, &h) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let svc = &d.http.service;
+    if let Err(e) = svc.check_human_reviewer(&auth.actor, &cmd.project_id).await {
+        return business_failure(e);
+    }
+    let claim = WorkItemClaim {
+        project_id: cmd.project_id.clone(),
+        idempotency_key: cmd.idempotency_key,
+        work_item_id: Some(cmd.work_item_id.clone()),
+        phase: Some(WorkPhase::Review),
+        capabilities: None,
+        lease_seconds: None,
     };
-    h.get_all(header::ORIGIN).iter().count() == 1
-        && h.get(header::ORIGIN).and_then(|x| x.to_str().ok())
-            == Some(expected.origin().ascii_serialization().as_str())
+    let assignment = match svc.work_item_claim(&auth.actor, claim).await {
+        Ok(ApiSuccess {
+            result: ClaimResult::Claimed { assignment, .. },
+            ..
+        }) => assignment,
+        Ok(ApiSuccess {
+            result: ClaimResult::NotClaimed { reason, .. },
+            ..
+        }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"NOT_CLAIMED","message":reason})),
+            )
+                .into_response()
+        }
+        Err(e) => return business_failure(e),
+    };
+    let query = EvidenceList {
+        project_id: cmd.project_id,
+        limit: Some(100),
+        cursor: None,
+        work_item_id: Some(cmd.work_item_id),
+        execution_id: None,
+        candidate_sha: assignment.execution.candidate_sha.clone(),
+        kind: None,
+        verification: Some(EvidenceVerification::Verified),
+    };
+    let ev = match svc.evidence_list(&auth.actor, query).await {
+        Ok(v) => v,
+        Err(e) => return business_failure(e),
+    };
+    Json(json!({"execution":assignment.execution,"criteria":assignment.requirement_version.acceptance_criteria.iter().filter(|c|assignment.work_item.criterion_ids.contains(&c.id)).collect::<Vec<_>>(),"evidence":ev.items,"next_cursor":ev.next_cursor,"findings":assignment.unresolved_findings})).into_response()
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewEvidencePage {
+    project_id: String,
+    execution_id: String,
+    cursor: String,
+}
+async fn human_review_evidence(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<ReviewEvidencePage>,
+) -> Response {
+    use co_partner_contracts::v1::*;
+    if !from_site(&d, &h) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let service = &d.http.service;
+    if let Err(e) = service
+        .check_human_reviewer(&auth.actor, &cmd.project_id)
+        .await
+    {
+        return business_failure(e);
+    }
+    let ex = match service
+        .execution_get(
+            &auth.actor,
+            ExecutionGet {
+                project_id: cmd.project_id.clone(),
+                execution_id: cmd.execution_id,
+            },
+        )
+        .await
+    {
+        Ok(x) => x.execution,
+        Err(e) => return business_failure(e),
+    };
+    if ex.actor_id != auth.actor.principal_id
+        || ex.phase != WorkPhase::Review
+        || !matches!(ex.state, ExecutionState::Leased | ExecutionState::Running)
+        || ex.candidate_sha.is_none()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match service
+        .evidence_list(
+            &auth.actor,
+            EvidenceList {
+                project_id: cmd.project_id,
+                limit: Some(100),
+                cursor: Some(cmd.cursor),
+                work_item_id: Some(ex.work_item_id),
+                execution_id: None,
+                candidate_sha: ex.candidate_sha,
+                kind: None,
+                verification: Some(EvidenceVerification::Verified),
+            },
+        )
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => business_failure(e),
+    }
+}
+async fn human_review_submit(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<co_partner_contracts::v1::ReviewSubmit>,
+) -> Response {
+    if !from_site(&d, &h) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(e) = d
+        .http
+        .service
+        .check_human_reviewer(&auth.actor, &cmd.project_id)
+        .await
+    {
+        return business_failure(e);
+    }
+    match d.http.service.review_submit(&auth.actor, cmd).await {
+        Ok(v) => Json(v.result).into_response(),
+        Err(e) => business_failure(e),
+    }
+}
+
+fn from_site(d: &Desk, h: &HeaderMap) -> bool {
+    h.get_all(header::ORIGIN).iter().count() == 1 && super::external_lane(h, &d.http).is_ok()
 }
 fn random_id(s: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(s).ok()?;
@@ -209,7 +372,10 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
         Ok(mut m) => {
             prune_tickets(&mut m, Instant::now());
             m.get_mut(&attempt).and_then(|t| {
-                if t.proof != Some(proof) {
+                if t.proof != Some(proof)
+                    || super::external_lane(&h, &d.http).ok()
+                        != Some(t.auth.federated_credential.is_some())
+                {
                     return None;
                 }
                 t.proof = None;
@@ -222,7 +388,9 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // Recheck the principal before accepting even an otherwise valid, recently minted proof.
-    if d.http.service.observation_stamp(&auth.actor).await.is_err() {
+    if !still_authorized(&d.http.service, &auth).await
+        || d.http.service.observation_stamp(&auth.actor).await.is_err()
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(global) = d.sockets.clone().try_acquire_owned() else {
@@ -372,7 +540,18 @@ fn tag(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 /// Connection-local state. Subscriptions, identity and cached facts never cross peers.
+async fn still_authorized(service: &ControlService, auth: &HttpAuthorization) -> bool {
+    if let Some(token) = &auth.federated_credential {
+        service
+            .federated_auth(token)
+            .await
+            .is_ok_and(|(a, e)| a.principal_id == auth.actor.principal_id && e == auth.expires_at)
+    } else {
+        true
+    }
+}
 struct ObserverConnection {
+    last_introspection: Instant,
     service: ControlService,
     auth: HttpAuthorization,
     subscriptions: BTreeMap<String, Sub>,
@@ -559,6 +738,14 @@ impl ObserverConnection {
         }
     }
     async fn refresh(&mut self, s: &mut WebSocket) -> bool {
+        if self.auth.federated_credential.is_some()
+            && self.last_introspection.elapsed() >= Duration::from_secs(3)
+        {
+            if !still_authorized(&self.service, &self.auth).await {
+                return false;
+            }
+            self.last_introspection = Instant::now();
+        }
         if self.last_input.elapsed() > Duration::from_secs(50) {
             return false;
         }
@@ -599,6 +786,7 @@ async fn connection(
     let signal = service.clone();
     let mut seen = 0;
     let mut conn = ObserverConnection {
+        last_introspection: Instant::now(),
         service,
         auth,
         subscriptions: BTreeMap::new(),
@@ -625,7 +813,29 @@ async fn connection(
     }
     let _ = send(&mut s, json!({"type":"expired"})).await;
 }
-async fn asset(State(d): State<Desk>, uri: Uri) -> Response {
+// Vite's static CSP stays restrictive for the legacy lane. Only the configured issuer
+// origin may be added for browser OAuth discovery/token/revocation; never reflect Host/Origin.
+fn scoped_index_csp(body: Vec<u8>, issuer: &str) -> Option<Vec<u8>> {
+    let u = url::Url::parse(issuer).ok()?;
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.host_str().is_none()
+    {
+        return None;
+    }
+    let origin = u.origin().ascii_serialization();
+    let html = String::from_utf8(body).ok()?;
+    let original = "connect-src 'self';";
+    if html.matches(original).count() != 1 {
+        return None;
+    }
+    Some(
+        html.replacen(original, &format!("connect-src 'self' {origin};"), 1)
+            .into_bytes(),
+    )
+}
+async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
     let raw = uri.path();
     let relative = raw.trim_start_matches('/');
     if !raw.is_ascii()
@@ -637,7 +847,7 @@ async fn asset(State(d): State<Desk>, uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let name = match relative {
-        "" | "tasks" | "projects" | "agents" | "overview" => "index.html",
+        "" | "tasks" | "projects" | "agents" | "oauth/callback" | "overview" => "index.html",
         v if v.starts_with("_app/") => v,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -666,6 +876,21 @@ async fn asset(State(d): State<Desk>, uri: Uri) -> Response {
     let Ok(body) = tokio::fs::read(real).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let body = if name == "index.html" && d.http.service.federated_profile().is_some() {
+        match super::external_lane(&h, &d.http) {
+            Err(()) => return StatusCode::FORBIDDEN.into_response(),
+            Ok(false) => body,
+            Ok(true) => {
+                let p = d.http.service.federated_profile().expect("configured");
+                let Some(scoped) = scoped_index_csp(body, &p.issuer) else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                scoped
+            }
+        }
+    } else {
+        body
+    };
     let cache = if name.starts_with("_app/immutable/") {
         "public,max-age=31536000,immutable"
     } else {
@@ -689,8 +914,27 @@ mod tests {
     use super::*;
     use co_partner_contracts::v1::AuthContext;
 
+    #[test]
+    fn browser_csp_only_admits_pinned_https_origin_for_federation() {
+        let html=b"<meta content=\"default-src 'self'; connect-src 'self'; script-src 'self' 'sha256-valid';\">";
+        let s = String::from_utf8(
+            scoped_index_csp(html.to_vec(), "https://idp.example:9443/realms/family").unwrap(),
+        )
+        .unwrap();
+        assert!(s.contains(
+            "connect-src 'self' https://idp.example:9443; script-src 'self' 'sha256-valid'"
+        ));
+        assert!(!s.contains("/realms"));
+        assert!(scoped_index_csp(html.to_vec(), "http://idp.example").is_none());
+        assert!(
+            scoped_index_csp(b"unchanged format required".to_vec(), "https://idp.example")
+                .is_none()
+        );
+    }
+
     fn auth(id: &str, expire: i64) -> HttpAuthorization {
         HttpAuthorization {
+            federated_credential: None,
             actor: AuthContext {
                 principal_id: id.to_owned(),
                 global_admin: false,

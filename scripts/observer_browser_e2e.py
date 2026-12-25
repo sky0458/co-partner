@@ -367,7 +367,7 @@ def main():
                         row[3] = f"Load item {n:05}"
                         row[7] = n % 100
                         c.execute(
-                            "INSERT INTO requirement_versions VALUES("
+                            "INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES("
                             + ",".join("?" * len(row))
                             + ")",
                             row,

@@ -13,6 +13,22 @@ pub struct AuthContext {
     pub request_id: String,
 }
 
+/// 资源方公开的受信 OAuth 接入参数；不包含凭据。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FederatedProfile {
+    pub issuer: String,
+    pub resource: String,
+    pub origin: String,
+    pub workbench_client_id: String,
+}
+/// 已由授权服务器在线核实、还须经本地身份与角色授权的结果。
+pub struct FederatedSubject {
+    pub independently_enrolled_admin: bool,
+    pub issuer: String,
+    pub subject: String,
+    pub kind: String,
+    pub expires_at: i64,
+}
 /// Reserved internal scheduler identity, provisioned only by the trusted persistence bootstrap.
 pub const LEASE_REAPER_PRINCIPAL: &str = "00000000-0000-4000-8000-0000000000ff";
 
@@ -360,10 +376,20 @@ pub struct RequirementReference {
     pub uri: String,
     pub sha256: Option<String>,
 }
+/// 仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryBase {
+    pub repository_url: String,
+    pub base_ref: String,
+}
 /// Create a draft requirement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementCreate {
+    /// 需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_base: Option<RepositoryBase>,
     /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
     #[schemars(regex(
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -394,6 +420,9 @@ pub struct RequirementCreate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementUpdate {
+    /// 需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_base: Option<RepositoryBase>,
     /// 所属项目的规范小写 UUID；身份和权限由服务端验证。
     #[schemars(regex(
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -476,6 +505,9 @@ pub struct Requirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequirementVersion {
+    /// 需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_base: Option<RepositoryBase>,
     pub project_id: String,
     pub requirement_id: String,
     pub version: String,
@@ -506,6 +538,9 @@ pub enum RunState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
+    /// 需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_base: Option<RepositoryBase>,
     pub id: String,
     pub project_id: String,
     pub requirement_id: String,
@@ -566,8 +601,20 @@ pub struct PlanItemInput {
     #[schemars(length(max = 100))]
     pub depends_on: Vec<String>,
     pub required_capabilities: Vec<String>,
+    /// 可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_required_capabilities: Option<PhaseCapabilities>,
     pub allowed_paths: Vec<String>,
     pub resource_keys: Vec<String>,
+}
+/// 每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
+pub struct PhaseCapabilities {
+    pub develop: Vec<String>,
+    pub validate: Vec<String>,
+    pub review: Vec<String>,
+    pub deliver: Vec<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -609,6 +656,9 @@ pub struct WorkItem {
     pub dependency_ids: Vec<String>,
     pub allowed_paths: Vec<String>,
     pub required_capabilities: Vec<String>,
+    /// 可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_required_capabilities: Option<PhaseCapabilities>,
     pub resource_keys: Vec<String>,
     pub role: WorkRole,
     pub phase: WorkPhase,
@@ -699,6 +749,9 @@ pub struct DependencyOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
+    /// 服务端从执行标识派生，领取成功且已创建目录后返回。客户端不得提交此值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub repository_url: String,
     pub target_ref: String,
     pub base_sha: String,
@@ -1458,6 +1511,7 @@ pub mod records {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct VersionRow {
+        pub repository_base_json: Option<String>,
         pub project_id: String,
         pub requirement_id: String,
         pub version: i64,
@@ -1472,6 +1526,7 @@ pub mod records {
     }
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct RunRow {
+        pub repository_base_json: Option<String>,
         pub id: String,
         pub project_id: String,
         pub requirement_id: String,
@@ -1500,6 +1555,7 @@ pub mod records {
         pub criterion_ids_json: String,
         pub allowed_paths_json: String,
         pub required_capabilities_json: String,
+        pub phase_required_capabilities_json: Option<String>,
         pub resource_keys_json: String,
         pub priority: i64,
         pub phase: String,

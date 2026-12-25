@@ -214,6 +214,32 @@ type Slot = {
 };
 export class LiveDesk {
   private token = "";
+  /** Explicit human action only; keep the credential private and never follow redirects with it. */
+  async review(operation: "claim" | "submit" | "evidence", body: object) {
+    if (!this.token) throw new Error("请先登录");
+    const epoch = this.epoch;
+    const r = await fetch("/ui/review/" + operation, {
+      method: "POST",
+      redirect: "error",
+      cache: "no-store",
+      credentials: "omit",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + this.token,
+      },
+      body: JSON.stringify(body),
+    });
+    if (epoch !== this.epoch) throw new Error("登录身份已更换");
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok)
+      throw new Error(
+        out.code
+          ? out.code + "：" + (out.message || "")
+          : "审核请求失败：" + r.status,
+      );
+    return out;
+  }
+
   private sock?: WebSocket;
   private connecting?: { attempt: string; controller: AbortController };
   private slots = new Map<string, Slot>();

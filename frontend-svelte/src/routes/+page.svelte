@@ -1,5 +1,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import * as oauthLogin from "$lib/oauth";
+  let oauthProfile = $state<oauthLogin.Profile | null>(null),
+    oauthStatus = $state("");
+  import HumanReview from "$lib/HumanReview.svelte";
   import { Button, Badge } from "flowbite-svelte";
   import {
     LiveDesk,
@@ -178,17 +182,56 @@
     logged = true;
   }
   function signout() {
+    void oauthLogin.end().catch(() => {
+      oauthStatus = "本页已退出；授权服务器未确认撤销，请在账户授权页核对。";
+    });
+
     resetIdentityScope();
     desk.logout();
     logged = false;
   }
   onMount(() => {
     ready = true;
+    const cb =
+      location.pathname === "/oauth/callback" ? new URL(location.href) : null;
+    if (cb) history.replaceState(null, "", "/");
+    let alive = true;
+    void oauthLogin
+      .getProfile()
+      .then(async (p) => {
+        if (!alive) return;
+        oauthProfile = p;
+        if (cb && p)
+          await oauthLogin.complete(
+            p,
+            cb,
+            (t) => {
+              if (alive) {
+                desk.login(t);
+                logged = true;
+              }
+            },
+            () => {
+              if (alive) {
+                desk.logout();
+                logged = false;
+                oauthStatus = "授权过期或已撤销，请重新登录";
+              }
+            },
+          );
+      })
+      .catch(() => {
+        if (alive) oauthStatus = "无法完成 OAuth 登录，请重新发起";
+      });
+
     const path = location.pathname.slice(1);
     if (path === "projects" || path === "agents") nav = path;
     const saved = localStorage.getItem("cp:theme");
     if (saved && Object.hasOwn(modes, saved)) theme = saved;
-    return () => desk.logout();
+    return () => {
+      alive = false;
+      desk.logout();
+    };
   });
   $effect(() => {
     if (ready) {
@@ -443,7 +486,7 @@
         ></button
       >{/each}
     <div class="railfoot railtext">
-      <b>手动执行模式</b><small>观察面板不领取或执行任务</small>
+      <b>手动执行模式</b><small>不会自动领取或执行任务</small>
     </div>
   </aside>
   <main>
@@ -475,7 +518,26 @@
           ? "查看需求、执行阶段与交付证据。"
           : "查看你有权访问的" + names[nav] + "，选择一项筛选任务。"}
       </p>
-      {#if !isAuth}<form
+
+      {#if !isAuth && oauthProfile}
+        <button
+          onclick={() => {
+            if (oauthProfile)
+              void oauthLogin.start(oauthProfile).catch((err: unknown) => {
+                const code =
+                  typeof err === "object" &&
+                  err !== null &&
+                  "code" in err &&
+                  typeof err.code === "string" &&
+                  /^[A-Z_]{2,60}$/.test(err.code)
+                    ? err.code
+                    : "DISCOVERY_OR_NETWORK";
+                oauthStatus =
+                  "授权服务器不可用或配置不符合要求（" + code + "）";
+              });
+          }}>使用 OAuth 登录工作台</button
+        >
+      {:else if !isAuth}<form
           class="login"
           onsubmit={(e) => {
             e.preventDefault();
@@ -498,6 +560,7 @@
             /></label
           ><Button type="submit" size="sm">连接</Button>
         </form>{/if}
+      {#if oauthStatus}<p role="status" class="notice">{oauthStatus}</p>{/if}
       {#if current.state === "stale"}<p role="status" class="notice">
           连接中断。保留的是上次快照，不代表此刻的状态。
         </p>{/if}
@@ -775,7 +838,7 @@
             ? "存在可领取工作项"
             : detail.meta.claimability === "UNKNOWN"
               ? "待确认"
-              : "无可领取工作项"}。本页只读。
+              : "无可领取工作项"}。
         </p>{/if}{#each detail.rows as fact (fact.id)}<article
           data-fact-kind={fact.kind}
         >
@@ -786,6 +849,14 @@
                 <b>{fieldNames[k] ?? k}</b>
                 {String(v)}
               </p>{/if}{/each}
+          {#if fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
+            {#key fact.id + fact.data["候选提交"]}<HumanReview
+                {desk}
+                project={picked.project}
+                item={fact.id.slice("item:".length)}
+                sha={fact.data["候选提交"]}
+              />{/key}
+          {/if}
         </article>{:else}<p>
           {detail.state === "live" ? "无记录" : titleOf(detail)}
         </p>{/each}

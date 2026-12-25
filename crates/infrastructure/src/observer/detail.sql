@@ -13,9 +13,9 @@ facts(kind,record_id,at_ms,data) AS (
  SELECT 'requirement',id,0,json_object('title',title,'优先级',priority,'当前版本',head_version) FROM subject
  UNION ALL SELECT 'criterion',cast(j.key AS TEXT),0,j.value FROM subject s,json_each(s.acceptance_json) j
  UNION ALL SELECT 'version',cast(version AS TEXT),created_at_ms,json_object('版本',version,'标题',title,'优先级',priority) FROM requirement_versions WHERE project_id=?1 AND requirement_id=?2
- UNION ALL SELECT 'run',id,updated_at_ms,json_object('状态',state,'基线',base_sha,'内容版本',requirement_version,'轮次',run_no) FROM runs
+ UNION ALL SELECT 'run',id,updated_at_ms,json_object('状态',state,'基线',base_sha,'基线分支',json_extract(repository_base_json,'$.base_ref'),'仓库',json_extract(repository_base_json,'$.repository_url'),'内容版本',requirement_version,'轮次',run_no) FROM runs
  UNION ALL SELECT 'item',id,updated_at_ms,json_object('标题',title,'阶段',phase,'状态',state,'阻塞原因',block_reason,'候选提交',candidate_sha) FROM items
- UNION ALL SELECT 'execution',e.id,coalesce(e.ended_at_ms,e.last_heartbeat_at_ms,e.leased_at_ms),json_object('代理',p.display_name,'引擎',e.engine,'状态',CASE WHEN e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)<=?3 THEN 'LEASE_EXPIRED' ELSE e.state END,'尝试',e.attempt_no,'原因',e.outcome_code,'摘要',e.summary,'提交',e.candidate_sha) FROM execs e JOIN principals p ON p.id=e.principal_id
+ UNION ALL SELECT 'execution',e.id,coalesce(e.ended_at_ms,e.last_heartbeat_at_ms,e.leased_at_ms),json_object('工作分支',e.work_ref,'工作区',e.workspace_path,'工作区状态',e.workspace_phase,'代理',p.display_name,'引擎',e.engine,'状态',CASE WHEN e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)<=?3 THEN 'LEASE_EXPIRED' ELSE e.state END,'尝试',e.attempt_no,'原因',e.outcome_code,'摘要',e.summary,'提交',e.candidate_sha) FROM execs e JOIN principals p ON p.id=e.principal_id
  UNION ALL SELECT 'evidence',e.id,e.created_at_ms,json_object('类型',e.kind,'来源',e.source,'检查',e.check_key,'结论',e.conclusion,'验证',e.verification,'提交',e.candidate_sha) FROM evidence e JOIN items i ON (i.id,i.project_id)=(e.work_item_id,e.project_id)
  UNION ALL SELECT 'candidate',c.work_item_id||':'||c.epoch,c.created_at_ms,json_object('提交',c.sha,'候选序号',c.epoch) FROM candidates c JOIN items i ON (i.id,i.project_id)=(c.work_item_id,c.project_id)
  UNION ALL SELECT 'finding',f.id,f.created_at_ms,json_object('严重度',f.severity,'状态',f.status,'说明',f.description,'解决提交',f.resolution_sha) FROM findings f JOIN items i ON (i.id,i.project_id)=(f.work_item_id,f.project_id)
@@ -29,7 +29,7 @@ facts(kind,record_id,at_ms,data) AS (
 ), all_facts AS (SELECT * FROM facts UNION ALL SELECT * FROM timeline),
 encoded AS MATERIALIZED (
  SELECT json_object('id',kind||':'||record_id,'kind',kind,'at',at_ms,'data',json(data)) AS payload,
- ROW_NUMBER() OVER(ORDER BY CASE kind WHEN 'requirement' THEN 0 WHEN 'criterion' THEN 1 ELSE 2 END,at_ms DESC,kind,record_id) AS ordinal
+ ROW_NUMBER() OVER(ORDER BY CASE WHEN kind='requirement' THEN 0 WHEN kind='item' AND json_extract(data,'$.阶段')='REVIEW' AND json_extract(data,'$.状态') IN ('QUEUED','RUNNING','LEASED') AND json_extract(data,'$.候选提交') IS NOT NULL THEN 1 WHEN kind='criterion' THEN 2 ELSE 3 END,at_ms DESC,kind,record_id) AS ordinal
  FROM all_facts
 ), sized AS (
  SELECT *, SUM(length(CAST(payload AS BLOB))+1) OVER(ORDER BY ordinal ROWS UNBOUNDED PRECEDING) AS through_bytes

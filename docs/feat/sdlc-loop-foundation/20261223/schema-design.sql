@@ -867,3 +867,20 @@ CREATE TABLE resource_registry (
     -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     updated_at_ms INTEGER NOT NULL
 ) STRICT;
+
+-- 可空的冻结阶段能力矩阵；旧行 NULL，保留其每阶段共用能力的语义。
+ALTER TABLE work_items ADD COLUMN phase_required_capabilities_json TEXT
+    CHECK (phase_required_capabilities_json IS NULL OR
+      (json_valid(phase_required_capabilities_json) AND json_type(phase_required_capabilities_json)='object'));
+
+-- 不回填历史快照；旧版本与活跃运行保持原项目基线。快照创建后业务入口不可修改。
+ALTER TABLE requirement_versions ADD COLUMN repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object'));
+ALTER TABLE requirement_runs ADD COLUMN repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object'));
+
+-- 工作区生命周期和实际路径只记录新绑定的执行，历史记录原样保留。
+ALTER TABLE executions ADD COLUMN workspace_phase TEXT CHECK(workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE','RETIRED','RETAINED'));
+ALTER TABLE executions ADD COLUMN workspace_path TEXT;
+-- 字典：按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。
+CREATE INDEX idx_execution_worktree_retirement ON executions(workspace_phase,state,id) WHERE workspace_phase IN ('PENDING','ACTIVE');

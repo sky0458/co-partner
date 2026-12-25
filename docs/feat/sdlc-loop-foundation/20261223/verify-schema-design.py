@@ -29,7 +29,7 @@ def project_fixture(conn, p, req, run, item):
     conn.execute("INSERT INTO projects VALUES (?,?,?,'https://example.test/repo','refs/heads/main',1,1,1,0,0)", (p,p,p))
     conn.execute("INSERT INTO project_policies VALUES (?,1,'{}',?,'human',0)", (p,DIGEST))
     conn.execute("INSERT INTO requirements VALUES (?,?,NULL,1,1,'human',0,0)", (req,p))
-    conn.execute("INSERT INTO requirement_versions VALUES (?,?,1,'title','body','[]','[]',50,?,'human',0)", (p,req,DIGEST))
+    conn.execute("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES (?,?,1,'title','body','[]','[]',50,?,'human',0)", (p,req,DIGEST))
     conn.execute("""INSERT INTO requirement_runs
         (id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,
          delivery_item_id,state,revision,activated_by,created_at_ms,updated_at_ms)

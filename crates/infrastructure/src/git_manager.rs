@@ -23,6 +23,27 @@ pub struct CandidateProof {
 }
 #[async_trait]
 pub trait TrustedGit: Send + Sync {
+    fn manages_project(&self, _project: &str) -> bool {
+        false
+    }
+    fn allows_binding(&self, _project: &str, _repository: &str) -> bool {
+        false
+    }
+    async fn prepare_workspace(
+        &self,
+        _project: &str,
+        _spec: &co_partner_contracts::v1::WorkspaceSpec,
+    ) -> ControlResult<String> {
+        Err(unverified())
+    }
+    async fn retire_workspace(
+        &self,
+        _project: &str,
+        _repository: &str,
+        _work_ref: &str,
+    ) -> ControlResult<()> {
+        Err(unverified())
+    }
     async fn verify_base(
         &self,
         repository: &str,
@@ -264,6 +285,10 @@ impl TrustedGit for LocalGitManager {
             if config.lines().any(|line| {
                 let k = line.split_once('=').map_or(line, |(k, _)| k);
                 k.eq_ignore_ascii_case("extensions.partialclone")
+                    || k.eq_ignore_ascii_case("core.fsmonitor")
+                    || k.starts_with("filter.")
+                    || k.starts_with("include.")
+                    || k.starts_with("includeif.")
                     || k.starts_with("remote.") && k.ends_with(".promisor")
             }) {
                 return Err(unverified());
@@ -590,3 +615,8 @@ impl crate::github_manager::TrustedDelivery for LocalGitManager {
         Err(unverified())
     }
 }
+
+#[cfg(target_os = "linux")]
+mod registry;
+#[cfg(target_os = "linux")]
+pub use registry::LocalGitRegistry;

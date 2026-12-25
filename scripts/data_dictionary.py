@@ -43,6 +43,10 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "workspace_phase":"受管 Git 工作区状态：等待创建、已就绪、安全回收、保留待人工检查；历史执行为空。",
+    "workspace_path":"服务端生成的实际执行路径，不接收客户端输入；清理后仅为审计历史。",
+    "repository_base_json":"需求版本所选择、运行激活时冻结的受信仓库和完整分支；NULL 使用原项目默认。",
+    "phase_required_capabilities_json":"只读冻结阶段能力矩阵，包含 DEVELOP、VALIDATE、REVIEW、DELIVER；NULL 表示沿用原通用清单。",
     "generation":"受信部署配置代际，正整数且严格单调逐代CAS。",
     "registry_digest":"规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。",
     "singleton": "单例常量 1；保证同一数据库所有进程使用相同签名密钥。",
@@ -187,6 +191,7 @@ TIME = {
     "purge_after_ms":"幂等回执允许清理", "occurred_at_ms":"审计事实发生",
 }
 ENUM = {
+    "RETIRED":"工作区已安全回收（保留 Git 引用）","RETAINED":"有未保存文件或归属不能核实，已保留待人工复核",
     "CONFLICT":"同一权威版本出现矛盾结论，禁止通过门禁",
     "HUMAN":"人工认证主体", "EXECUTOR":"执行器主体", "SCHEDULER":"调度主体", "SYSTEM":"系统服务主体",
     "OWNER":"项目所有者", "EDITOR":"需求维护者", "DISPATCHER":"调度协调者",
@@ -216,6 +221,7 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "idx_execution_worktree_retirement":"按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。",
     "ix_project_page":"项目全局稳定创建时间与标识分页",
     "ix_principal_page":"认证主体创建时间与标识分页",
     "ix_requirement_page":"需求按项目与创建时间稳定分页",

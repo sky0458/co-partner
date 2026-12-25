@@ -321,6 +321,7 @@ CREATE TABLE requirements (
 | `content_sha256` | TEXT | 否 | — | — | 该需求版本规范化业务内容的 SHA-256（64 位十六进制字符）。 |
 | `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `repository_base_json` | TEXT | 是 | — | — | 需求版本所选择、运行激活时冻结的受信仓库和完整分支；NULL 使用原项目默认。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -347,7 +348,8 @@ CREATE TABLE requirement_versions (
     -- 字典：created_by — 创建记录的真实认证主体 UUID。
     created_by TEXT NOT NULL REFERENCES principals(id),
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    created_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL, repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object')),
     PRIMARY KEY (project_id,requirement_id,version),
     FOREIGN KEY (project_id,requirement_id) REFERENCES requirements(project_id,id)
 ) STRICT;
@@ -377,6 +379,7 @@ CREATE TABLE requirement_versions (
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `repository_base_json` | TEXT | 是 | — | — | 需求版本所选择、运行激活时冻结的受信仓库和完整分支；NULL 使用原项目默认。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -411,7 +414,8 @@ CREATE TABLE requirement_runs (
     -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     updated_at_ms INTEGER NOT NULL,
     -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    ended_at_ms INTEGER,
+    ended_at_ms INTEGER, repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object')),
     UNIQUE (project_id,id),
     UNIQUE (project_id,requirement_id,id),
     UNIQUE (project_id,requirement_id,run_no),
@@ -498,6 +502,7 @@ CREATE TABLE run_base_proofs (
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `phase_required_capabilities_json` | TEXT | 是 | — | — | 只读冻结阶段能力矩阵，包含 DEVELOP、VALIDATE、REVIEW、DELIVER；NULL 表示沿用原通用清单。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -550,7 +555,9 @@ CREATE TABLE work_items (
     -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     updated_at_ms INTEGER NOT NULL,
     -- 字典：ended_at_ms — 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    ended_at_ms INTEGER,
+    ended_at_ms INTEGER, phase_required_capabilities_json TEXT
+    CHECK (phase_required_capabilities_json IS NULL OR
+      (json_valid(phase_required_capabilities_json) AND json_type(phase_required_capabilities_json)='object')),
     UNIQUE (project_id,id),
     UNIQUE (project_id,run_id,id),
     UNIQUE (project_id,run_id,plan_key),
@@ -646,6 +653,8 @@ CREATE TABLE work_item_dependencies (
 | `reconciliation_outcome` | TEXT | 是 | — | — | 可信证据确认的外部结果；UNKNOWN 不能释放资源或当作成功。 取值：`STOPPED`=外部工具确认停止；`NO_EFFECT`=确认未产生副作用；`EFFECT_OBSERVED`=已观测到外部效果；`UNKNOWN`=结果未知，不能视为成功。 |
 | `reconciled_by` | TEXT | 是 | — | — | 完成外部副作用核对的授权主体 UUID。 |
 | `reconciled_at_ms` | INTEGER | 是 | — | — | 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `workspace_phase` | TEXT | 是 | — | — | 受管 Git 工作区状态：等待创建、已就绪、安全回收、保留待人工检查；历史执行为空。 取值：`PENDING`=对账待完成；`ACTIVE`=运行已激活；`RETIRED`=工作区已安全回收（保留 Git 引用）；`RETAINED`=有未保存文件或归属不能核实，已保留待人工复核。 |
+| `workspace_path` | TEXT | 是 | — | — | 服务端生成的实际执行路径，不接收客户端输入；清理后仅为审计历史。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -704,7 +713,7 @@ CREATE TABLE executions (
     -- 字典：reconciled_by — 完成外部副作用核对的授权主体 UUID。
     reconciled_by TEXT REFERENCES principals(id),
     -- 字典：reconciled_at_ms — 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    reconciled_at_ms INTEGER,
+    reconciled_at_ms INTEGER, workspace_phase TEXT CHECK(workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE','RETIRED','RETAINED')), workspace_path TEXT,
     UNIQUE (project_id,id),
     UNIQUE (project_id,work_item_id,id),
     UNIQUE (project_id,work_item_id,phase,attempt_no),
@@ -719,6 +728,8 @@ CREATE TABLE executions (
 ```
 
 **索引：**
+- `idx_execution_worktree_retirement`：按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。。
+  `CREATE INDEX idx_execution_worktree_retirement ON executions(workspace_phase,state,id) WHERE workspace_phase IN ('PENDING','ACTIVE')`
 - `ix_exec_project_actor`：按项目和执行主体查询状态历史。
   `CREATE INDEX ix_exec_project_actor ON executions(project_id,principal_id,state,leased_at_ms)`
 - `ix_exec_reconcile`：扫描等待外部对账的执行。

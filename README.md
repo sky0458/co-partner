@@ -4,6 +4,13 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Actual production GitHub, IdP/TLS, external physical fencing and authorization chain remain required; not ready to publish.
 
+## CP-01/02/03 统一候选 · 2026-12-25
+
+保留现有 Dot 入口与 41 个 MCP 工具，同时增加标准 OAuth 授权服务器接入、逐需求冻结基准和独立 Git worktree、按阶段授权的人工审核界面。静态工作台通过 WS 查进度、HTTP 执行显式操作。本候选不启用自动执行；外部客户端和 104 需要独立验收。
+
+- [配置、上线前置条件与回退](ops/oauth/OPERATIONS.zh-CN.md)
+- [联合验证证据和未覆盖项](ops/oauth/QUALIFICATION.zh-CN.md)
+
 ## Version 0.1.3 — 2026-12-24 · 任务观察台整改候选
 
 - 登录与重连使用每次独立的随机 nonce 和短期单次 proof；不再使用共享 Cookie 识别观察会话。注销取消尚未完成的换票，拒绝错绑/重放。

@@ -25,6 +25,16 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn workspace_phase(
+        &mut self,
+        p: &str,
+        e: &str,
+        phase: &str,
+        path: Option<&str>,
+    ) -> ControlResult<()>;
+    async fn workspace_retirements(
+        &mut self,
+    ) -> ControlResult<Vec<(String, String, String, String)>>;
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)>;
     async fn observe(
         &mut self,
@@ -829,6 +839,7 @@ fn version_row(row: SqliteRow) -> ControlResult<VersionRow> {
     record!(
         row,
         VersionRow,
+        repository_base_json,
         project_id,
         requirement_id,
         version,
@@ -846,6 +857,7 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
     record!(
         row,
         RunRow,
+        repository_base_json,
         id,
         project_id,
         requirement_id,
@@ -909,6 +921,14 @@ fn delivery_record(row: SqliteRow) -> ControlResult<DeliveryRow> {
         ended_at_ms
     )
 }
+fn internal_storage_encoding() -> ControlError {
+    ControlError {
+        code: ErrorCode::InternalError,
+        message: "Encoding frozen stage matrix failed.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
 fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
     record!(
         row,
@@ -923,6 +943,7 @@ fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
         criterion_ids_json,
         allowed_paths_json,
         required_capabilities_json,
+        phase_required_capabilities_json,
         resource_keys_json,
         priority,
         phase,
@@ -1038,6 +1059,24 @@ const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn workspace_phase(
+        &mut self,
+        p: &str,
+        e: &str,
+        phase: &str,
+        path: Option<&str>,
+    ) -> ControlResult<()> {
+        let row=sqlx::query("UPDATE executions SET workspace_phase=?,workspace_path=coalesce(?,workspace_path) WHERE project_id=? AND id=? AND (workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE') OR workspace_phase=?)").bind(phase).bind(path).bind(p).bind(e).bind(phase).execute(&mut *self.tx).await.map_err(storage)?;
+        if row.rows_affected() != 1 {
+            return Err(storage(sqlx::Error::RowNotFound));
+        }
+        Ok(())
+    }
+    async fn workspace_retirements(
+        &mut self,
+    ) -> ControlResult<Vec<(String, String, String, String)>> {
+        sqlx::query_as("SELECT e.project_id,e.id,json_extract(r.repository_base_json,'$.repository_url'),e.work_ref FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE e.workspace_phase IN ('PENDING','ACTIVE') AND e.state NOT IN ('LEASED','RUNNING') AND r.repository_base_json IS NOT NULL ORDER BY e.id LIMIT 32").fetch_all(&mut *self.tx).await.map_err(storage)
+    }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
         sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
     }
@@ -1922,8 +1961,8 @@ impl ControlTransaction for SqliteControlTransaction {
         actor: &str,
         rerun_from: Option<&str>,
     ) -> ControlResult<()> {
-        sqlx::query("INSERT INTO requirement_runs(id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,delivery_item_id,state,revision,activated_by,rerun_from_id,created_at_ms,updated_at_ms,ended_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&r.id).bind(&r.project_id).bind(&r.requirement_id).bind(r.requirement_version).bind(r.run_no).bind(r.policy_version).bind(&r.base_sha).bind(&r.delivery_item_id).bind(&r.state).bind(r.revision).bind(actor).bind(rerun_from).bind(r.created_at_ms).bind(r.created_at_ms).bind(r.ended_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("INSERT INTO requirement_runs(id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,delivery_item_id,state,revision,activated_by,rerun_from_id,created_at_ms,updated_at_ms,ended_at_ms,repository_base_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&r.id).bind(&r.project_id).bind(&r.requirement_id).bind(r.requirement_version).bind(r.run_no).bind(r.policy_version).bind(&r.base_sha).bind(&r.delivery_item_id).bind(&r.state).bind(r.revision).bind(actor).bind(rerun_from).bind(r.created_at_ms).bind(r.created_at_ms).bind(r.ended_at_ms).bind(&r.repository_base_json).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
     async fn insert_plan_item(&mut self, item: &WorkItem, now: i64) -> ControlResult<()> {
@@ -1941,9 +1980,9 @@ impl ControlTransaction for SqliteControlTransaction {
                 details: Default::default(),
             })
         };
-        sqlx::query("INSERT INTO work_items(id,project_id,run_id,plan_key,role,title,instructions,criterion_ids_json,allowed_paths_json,required_capabilities_json,resource_keys_json,priority,phase,state,revision,available_at_ms,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'DEVELOP','QUEUED',1,?,?,?)")
+        sqlx::query("INSERT INTO work_items(id,project_id,run_id,plan_key,role,title,instructions,criterion_ids_json,allowed_paths_json,required_capabilities_json,phase_required_capabilities_json,resource_keys_json,priority,phase,state,revision,available_at_ms,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'DEVELOP','QUEUED',1,?,?,?)")
             .bind(&item.id).bind(&item.project_id).bind(&item.run_id).bind(&item.plan_key).bind(role).bind(&item.title).bind(&item.instructions)
-            .bind(encode(&item.criterion_ids)?).bind(encode(&item.allowed_paths)?).bind(encode(&item.required_capabilities)?).bind(encode(&item.resource_keys)?)
+            .bind(encode(&item.criterion_ids)?).bind(encode(&item.allowed_paths)?).bind(encode(&item.required_capabilities)?).bind(item.phase_required_capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|_| internal_storage_encoding())?).bind(encode(&item.resource_keys)?)
             .bind(i64::from(item.priority)).bind(now).bind(now).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
@@ -1965,10 +2004,10 @@ impl ControlTransaction for SqliteControlTransaction {
         Ok(())
     }
     async fn insert_version(&mut self, r: &VersionRow) -> ControlResult<()> {
-        sqlx::query("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms,repository_base_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&r.project_id).bind(&r.requirement_id).bind(r.version).bind(&r.title).bind(&r.body_markdown)
             .bind(&r.acceptance_json).bind(&r.references_json).bind(r.priority).bind(&r.content_sha256)
-            .bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+            .bind(&r.created_by).bind(r.created_at_ms).bind(&r.repository_base_json).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
     async fn replace_requirement_head(

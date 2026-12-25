@@ -255,6 +255,7 @@ async fn version_cas_has_one_winner() {
         let id = original.result.requirement.id.clone();
         joins.push(tokio::spawn(async move {
             let command = RequirementUpdate {
+                repository_base: None,
                 project_id: p,
                 idempotency_key: key(100 + i),
                 expected_revision: "1".into(),
@@ -343,6 +344,7 @@ async fn unchanged_criterion_id_cannot_change() {
     let mut criteria = original.result.version.acceptance_criteria.clone();
     criteria[0].id = "unstable-id".into();
     let update = RequirementUpdate {
+        repository_base: None,
         project_id: p.id,
         idempotency_key: key(3),
         expected_revision: "1".into(),
@@ -533,6 +535,7 @@ async fn activate_freezes_real_plan_atomically_and_replays() {
                 instructions: "implement".into(),
                 criterion_ids: vec!["criterion-1".into()],
                 depends_on: vec![],
+                phase_required_capabilities: None,
                 required_capabilities: vec!["develop".into()],
                 allowed_paths: vec!["src".into()],
                 resource_keys: vec![],
@@ -543,6 +546,7 @@ async fn activate_freezes_real_plan_atomically_and_replays() {
                 instructions: "integrate".into(),
                 criterion_ids: vec!["criterion-1".into()],
                 depends_on: vec!["change".into()],
+                phase_required_capabilities: None,
                 required_capabilities: vec!["develop".into()],
                 allowed_paths: vec!["src".into()],
                 resource_keys: vec![],
@@ -661,6 +665,7 @@ async fn activation_rejects_unreachable_unauthorized_and_rolls_back_failed_audit
         instructions: "implement".into(),
         criterion_ids: vec!["criterion-1".into()],
         depends_on: vec![],
+        phase_required_capabilities: None,
         required_capabilities: vec!["develop".into()],
         allowed_paths: vec!["src/**".into()],
         resource_keys: vec![],
@@ -931,6 +936,7 @@ async fn policy_resources_are_mandatory_and_plan_bounds_apply() {
         instructions: "x".repeat(65537),
         criterion_ids: vec!["criterion-1".into()],
         depends_on: vec![],
+        phase_required_capabilities: None,
         required_capabilities: vec![],
         allowed_paths: vec!["**".into()],
         resource_keys: vec![],
@@ -2553,6 +2559,7 @@ async fn claim_keyset_skips_more_than_one_page_of_ineligible_work() {
                 instructions: "work".into(),
                 criterion_ids: vec!["criterion-1".into()],
                 depends_on: vec![],
+                phase_required_capabilities: None,
                 required_capabilities: vec![if n == 101 {
                     "develop".into()
                 } else {
@@ -2606,4 +2613,361 @@ async fn claim_keyset_skips_more_than_one_page_of_ineligible_work() {
         panic!("eligible work on second page must not starve");
     };
     assert_eq!(assignment.work_item.id, low);
+}
+
+#[tokio::test]
+async fn phase_capability_map_is_frozen_and_survives_reopen_without_touching_legacy_plans() {
+    let (dir, store, domain) = fixture().await;
+    let project = domain
+        .project_register(&auth(ADMIN, true), project_command(8901))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let req = domain
+        .requirement_create(&auth(OWNER, false), requirement_command(&project.id, 8902))
+        .await
+        .unwrap()
+        .result;
+    let caps =
+        json!({"DEVELOP":["develop"],"VALIDATE":["validate"],"REVIEW":["review"],"DELIVER":[]});
+    let cmd:RequirementActivate=serde_json::from_value(json!({"project_id":project.id,"idempotency_key":key(8903),"expected_revision":"1","requirement_id":req.requirement.id,"version":"1","base_sha":"a".repeat(40),"plan":{"delivery_key":"anchor","items":[{"key":"anchor","title":"anchor","instructions":"implement","criterion_ids":["criterion-1"],"depends_on":[],"required_capabilities":[],"phase_required_capabilities":caps,"allowed_paths":["src"],"resource_keys":[]}]}})).unwrap();
+    let result = domain
+        .requirement_activate(&auth(OWNER, false), cmd)
+        .await
+        .unwrap()
+        .result;
+    assert_eq!(
+        serde_json::to_value(&result.work_items[0]).unwrap()["phase_required_capabilities"],
+        caps
+    );
+    drop(domain);
+    store.close().await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+        )
+        .await
+        .unwrap();
+    let item = sqlx::query_scalar::<_, String>(
+        "SELECT phase_required_capabilities_json FROM work_items WHERE id=?",
+    )
+    .bind(&result.work_items[0].id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&item).unwrap(),
+        caps
+    );
+}
+
+#[tokio::test]
+async fn manual_review_profile_requires_separate_admin_and_project_role() {
+    let (_dir, _store, d) = fixture().await;
+    let admin = auth(ADMIN, true);
+    let owner = auth(OWNER, false);
+    let project = d
+        .project_register(&admin, project_command(8908))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let reg = ExecutorRegister {
+        principal_id: OWNER.into(),
+        idempotency_key: key(8909),
+        engine: "human-review".into(),
+        model_label: None,
+        capabilities: vec!["review".into()],
+        enabled: true,
+        expected_revision: None,
+        reason: "test independent human enrollment".into(),
+    };
+    assert!(d.executor_register(&owner, reg.clone()).await.is_err());
+    assert!(d
+        .executor_register(
+            &admin,
+            ExecutorRegister {
+                principal_id: ADMIN.into(),
+                ..reg.clone()
+            }
+        )
+        .await
+        .is_err());
+    let stored = d.executor_register(&admin, reg).await.unwrap().result;
+    assert_eq!(stored.kind, "HUMAN");
+    assert!(d.check_human_reviewer(&owner, &project.id).await.is_err()); // OWNER is not REVIEWER.
+}
+
+#[tokio::test]
+async fn scoped_multi_repository_claims_create_isolated_worktrees_and_conservatively_retire() {
+    use co_partner_infrastructure::LocalGitRegistry;
+    const WORKER: &str = "00000000-0000-4000-8000-000000000095";
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let r = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        String::from_utf8(r.stdout).unwrap().trim().into()
+    }
+    let (_dir, _store, d) = fixture().await;
+    let project = d
+        .project_register(&auth(ADMIN, true), project_command(9100))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let conf = private_test_dir();
+    let mut repos = Vec::new();
+    let mut jsons = Vec::new();
+    for i in 0..2 {
+        let repo = private_test_dir();
+        let wt = private_test_dir();
+        let url = format!("https://git.example.invalid/team/rep{i}");
+        git(
+            repo.path(),
+            &[
+                "init",
+                "--initial-branch=main",
+                if i == 0 {
+                    "--object-format=sha1"
+                } else {
+                    "--object-format=sha256"
+                },
+            ],
+        );
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=f@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "baseline",
+            ],
+        );
+        git(repo.path(), &["branch", "alt"]);
+        git(repo.path(), &["remote", "add", "origin", &url]);
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        jsons.push(json!({"repository_url":url,"checkout":repo.path(),"workspace_root":wt.path(),"projects":[project.id]}));
+        repos.push((repo, wt, url, base));
+    }
+    let file = conf.path().join("registry.json");
+    std::fs::write(&file, serde_json::to_vec(&jsons).unwrap()).unwrap();
+    let d = d.with_trusted_git(Arc::new(LocalGitRegistry::load(&file, None).unwrap()));
+    d.provision_local_executor(LocalExecutor {
+        id: WORKER.into(),
+        issuer: "test-issuer".into(),
+        subject: "multi-repo-work".into(),
+        display_name: "worker".into(),
+    })
+    .await
+    .unwrap();
+    d.executor_register(
+        &auth(ADMIN, true),
+        ExecutorRegister {
+            principal_id: WORKER.into(),
+            idempotency_key: key(9101),
+            engine: "test-engine".into(),
+            model_label: None,
+            capabilities: vec!["develop".into()],
+            enabled: true,
+            expected_revision: None,
+            reason: "qualification".into(),
+        },
+    )
+    .await
+    .unwrap();
+    d.project_member_set(
+        &auth(OWNER, false),
+        ProjectMemberSet {
+            project_id: project.id.clone(),
+            idempotency_key: key(9102),
+            expected_revision: "1".into(),
+            principal_id: WORKER.into(),
+            roles: vec![ProjectRole::Developer],
+            enabled: true,
+            reason: "qualification".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut wrong = requirement_command(&project.id, 9103);
+    wrong.repository_base = Some(RepositoryBase {
+        repository_url: "https://git.example.invalid/other".into(),
+        base_ref: "refs/heads/main".into(),
+    });
+    assert_eq!(
+        d.requirement_create(&auth(OWNER, false), wrong)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    let mut cases = vec![];
+    for (i, (repo, branch)) in [(0, "main"), (0, "main"), (0, "alt"), (1, "alt")]
+        .iter()
+        .enumerate()
+    {
+        let idx = i as u32;
+        let (_, _, url, base) = &repos[*repo];
+        let mut draft = requirement_command(&project.id, 9110 + idx);
+        draft.repository_base = Some(RepositoryBase {
+            repository_url: url.clone(),
+            base_ref: format!("refs/heads/{branch}"),
+        });
+        let req = d
+            .requirement_create(&auth(OWNER, false), draft)
+            .await
+            .unwrap()
+            .result;
+        let active = d
+            .requirement_activate(
+                &auth(OWNER, false),
+                RequirementActivate {
+                    project_id: project.id.clone(),
+                    idempotency_key: key(9120 + idx),
+                    expected_revision: req.requirement.revision,
+                    requirement_id: req.requirement.id,
+                    version: "1".into(),
+                    base_sha: base.clone(),
+                    plan: None,
+                    rerun_from: None,
+                },
+            )
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(
+            active.run.repository_base.as_ref().unwrap().base_ref,
+            format!("refs/heads/{branch}")
+        );
+        cases.push((
+            active.run,
+            WorkItemClaim {
+                project_id: project.id.clone(),
+                idempotency_key: key(9130 + idx),
+                work_item_id: Some(active.work_items[0].id.clone()),
+                phase: Some(WorkPhase::Develop),
+                capabilities: None,
+                lease_seconds: Some(60),
+            },
+        ));
+    }
+    // Observe real concurrent RPC-domain calls on two executions sharing a branch.
+    let c1 = cases[0].1.clone();
+    let c2 = cases[1].1.clone();
+    let principal = auth(WORKER, false);
+    let (first, second) = tokio::join!(
+        d.work_item_claim(&principal, c1.clone()),
+        d.work_item_claim(&principal, c2.clone())
+    );
+    let take = |v: ApiSuccess<ClaimResult>| match v.result {
+        ClaimResult::Claimed { assignment, .. } => *assignment,
+        _ => panic!("Expected physical checkout"),
+    };
+    let a = take(first.unwrap());
+    let b = take(second.unwrap());
+    assert_ne!(
+        a.workspace_spec.worktree_path,
+        b.workspace_spec.worktree_path
+    );
+    assert_ne!(a.workspace_spec.work_ref, b.workspace_spec.work_ref);
+    let replay = take(d.work_item_claim(&principal, c1.clone()).await.unwrap());
+    assert_eq!(a.workspace_spec, replay.workspace_spec);
+    assert_eq!(a.execution.fence, replay.execution.fence);
+    let p0 = std::path::Path::new(a.workspace_spec.worktree_path.as_ref().unwrap());
+    let p1 = std::path::Path::new(b.workspace_spec.worktree_path.as_ref().unwrap());
+    assert_eq!(git(p0, &["rev-parse", "HEAD"]), repos[0].3);
+    assert_eq!(
+        git(p1, &["symbolic-ref", "HEAD"]),
+        b.workspace_spec.work_ref
+    );
+    std::fs::write(p1.join("uncommitted.txt"), "keep").unwrap();
+    let current = |r: &Run, n: u32| RunControl {
+        project_id: project.id.clone(),
+        idempotency_key: key(n),
+        expected_revision: r.revision.clone(),
+        run_id: r.id.clone(),
+        reason: "cancel test".into(),
+    };
+    d.requirement_cancel(&auth(OWNER, false), current(&a.run, 9140))
+        .await
+        .unwrap();
+    d.requirement_cancel(&auth(OWNER, false), current(&b.run, 9141))
+        .await
+        .unwrap();
+    d.reap_expired().await.unwrap();
+    assert!(!p0.exists());
+    assert_eq!(
+        std::fs::read_to_string(p1.join("uncommitted.txt")).unwrap(),
+        "keep"
+    );
+    assert!(d.work_item_claim(&principal, c1).await.is_err());
+    assert!(d.work_item_claim(&principal, c2).await.is_err());
+    let mut expiring = Vec::new();
+    for (index, (run, cmd)) in cases.iter().enumerate().skip(2) {
+        let a = take(d.work_item_claim(&principal, cmd.clone()).await.unwrap());
+        let (_, _, url, base) = &repos[index - 2];
+        assert_eq!(&a.workspace_spec.repository_url, url);
+        let p = std::path::Path::new(a.workspace_spec.worktree_path.as_ref().unwrap());
+        assert_eq!(&git(p, &["rev-parse", "HEAD"]), base);
+        assert_eq!(a.run.id, run.id);
+        expiring.push((p.to_path_buf(), cmd.clone()));
+    }
+    // A new activation cannot silently adopt a branch that advanced since review.
+    git(
+        repos[0].0.path(),
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=f@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "legitimate main progression",
+        ],
+    );
+    let mut draft = requirement_command(&project.id, 9170);
+    draft.repository_base = Some(RepositoryBase {
+        repository_url: repos[0].2.clone(),
+        base_ref: "refs/heads/main".into(),
+    });
+    let ready = d
+        .requirement_create(&auth(OWNER, false), draft)
+        .await
+        .unwrap()
+        .result;
+    let stale = d
+        .requirement_activate(
+            &auth(OWNER, false),
+            RequirementActivate {
+                project_id: project.id.clone(),
+                idempotency_key: key(9171),
+                expected_revision: ready.requirement.revision,
+                requirement_id: ready.requirement.id,
+                version: "1".into(),
+                base_sha: repos[0].3.clone(),
+                plan: None,
+                rerun_from: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::RevisionConflict);
+    // Real monotonic passage, not a synthetic expired row: old fences lose the workspace automatically.
+    tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+    d.reap_expired().await.unwrap();
+    for (path, cmd) in expiring {
+        assert!(!path.exists());
+        assert!(d.work_item_claim(&principal, cmd).await.is_err());
+    }
 }

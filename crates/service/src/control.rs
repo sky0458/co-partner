@@ -77,6 +77,12 @@ impl ControlService {
     pub async fn reap_expired(&self) -> ControlResult<(usize, usize)> {
         self.domain.reap_expired().await
     }
+    pub fn federated_profile(&self) -> Option<FederatedProfile> {
+        self.domain.federated_profile()
+    }
+    pub async fn federated_auth(&self, token: &str) -> ControlResult<(AuthContext, i64)> {
+        self.domain.federated_auth(token).await
+    }
     pub async fn authenticate_remote_subject(
         &self,
         issuer: &str,
@@ -180,6 +186,13 @@ impl ControlService {
         input: EvidenceAttest,
     ) -> ControlResult<ApiSuccess<Evidence>> {
         self.domain.evidence_attest(actor, input).await
+    }
+    pub async fn check_human_reviewer(
+        &self,
+        actor: &AuthContext,
+        project: &str,
+    ) -> ControlResult<()> {
+        self.domain.check_human_reviewer(actor, project).await
     }
     pub async fn review_submit(
         &self,

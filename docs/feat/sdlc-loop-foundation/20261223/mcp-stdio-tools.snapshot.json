@@ -901,6 +901,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -972,6 +1009,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -1421,6 +1469,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Run": {
           "additionalProperties": false,
           "properties": {
@@ -1454,6 +1519,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -5083,6 +5159,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "ReconcileResult": {
           "additionalProperties": false,
           "properties": {
@@ -5104,6 +5217,23 @@
             "execution",
             "work_item",
             "run"
+          ],
+          "type": "object"
+        },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
           ],
           "type": "object"
         },
@@ -5140,6 +5270,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -5256,6 +5397,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -5785,6 +5937,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -5856,6 +6045,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -9865,6 +10065,43 @@
     "description": "原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",
     "inputSchema": {
       "$defs": {
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "PlanInput": {
           "additionalProperties": false,
           "properties": {
@@ -9918,6 +10155,17 @@
               "maxLength": 128,
               "minLength": 1,
               "type": "string"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "required_capabilities": {
               "items": {
@@ -10162,6 +10410,60 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Requirement": {
           "additionalProperties": false,
           "properties": {
@@ -10265,6 +10567,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -10381,6 +10694,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -10668,6 +10992,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Run": {
           "additionalProperties": false,
           "properties": {
@@ -10701,6 +11042,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -10810,6 +11162,23 @@
           ],
           "type": "object"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "RequirementReference": {
           "additionalProperties": false,
           "description": "A reference, not an instruction to fetch an arbitrary resource.",
@@ -10886,6 +11255,17 @@
           },
           "maxItems": 100,
           "type": "array"
+        },
+        "repository_base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepositoryBase"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
         },
         "title": {
           "description": "标题非空，最多 4096 UTF-8 字节；服务端校验字节数。",
@@ -11064,6 +11444,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Requirement": {
           "additionalProperties": false,
           "properties": {
@@ -11215,6 +11612,17 @@
               },
               "type": "array"
             },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
+            },
             "requirement_id": {
               "type": "string"
             },
@@ -11272,6 +11680,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -11532,6 +11951,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Requirement": {
           "additionalProperties": false,
           "properties": {
@@ -11683,6 +12119,17 @@
               },
               "type": "array"
             },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
+            },
             "requirement_id": {
               "type": "string"
             },
@@ -11740,6 +12187,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -12070,6 +12528,23 @@
             }
           ]
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "RequirementReference": {
           "additionalProperties": false,
           "description": "A reference, not an instruction to fetch an arbitrary resource.",
@@ -12123,6 +12598,17 @@
                 "$ref": "#/$defs/RequirementReference"
               },
               "type": "array"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -12181,6 +12667,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -12735,6 +13232,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Run": {
           "additionalProperties": false,
           "properties": {
@@ -12768,6 +13282,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -13002,6 +13527,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Run": {
           "additionalProperties": false,
           "properties": {
@@ -13035,6 +13577,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -13125,6 +13678,23 @@
           ],
           "type": "object"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "RequirementReference": {
           "additionalProperties": false,
           "description": "A reference, not an instruction to fetch an arbitrary resource.",
@@ -13206,6 +13776,17 @@
           },
           "maxItems": 100,
           "type": "array"
+        },
+        "repository_base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RepositoryBase"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
         },
         "requirement_id": {
           "description": "稳定需求 UUID。",
@@ -13392,6 +13973,23 @@
           ],
           "type": "string"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "Requirement": {
           "additionalProperties": false,
           "properties": {
@@ -13543,6 +14141,17 @@
               },
               "type": "array"
             },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
+            },
             "requirement_id": {
               "type": "string"
             },
@@ -13600,6 +14209,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -14373,6 +14993,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "Review": {
           "additionalProperties": false,
           "properties": {
@@ -14553,6 +15210,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -14833,6 +15501,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -14904,6 +15609,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -15572,6 +16288,43 @@
           ],
           "type": "object"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "Policy": {
           "additionalProperties": false,
           "description": "Closed, typed project policy; all numerical limits and gate semantics validated by Domain.",
@@ -15720,6 +16473,23 @@
           ],
           "type": "object"
         },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
         "RequiredCheck": {
           "additionalProperties": false,
           "properties": {
@@ -15796,6 +16566,17 @@
                 "$ref": "#/$defs/RequirementReference"
               },
               "type": "array"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -15924,6 +16705,17 @@
             },
             "project_id": {
               "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
             },
             "requirement_id": {
               "type": "string"
@@ -16066,6 +16858,17 @@
             "phase": {
               "$ref": "#/$defs/WorkPhase"
             },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
+            },
             "plan_key": {
               "type": "string"
             },
@@ -16194,6 +16997,13 @@
             },
             "work_ref": {
               "type": "string"
+            },
+            "worktree_path": {
+              "description": "服务端从执行标识派生，领取成功且已创建目录后返回。客户端不得提交此值。",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -16593,6 +17403,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "Severity": {
           "enum": [
             "BLOCKER",
@@ -16674,6 +17521,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -17085,6 +17943,43 @@
           ],
           "type": "object"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -17156,6 +18051,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -17436,6 +18342,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -17507,6 +18450,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"
@@ -17787,6 +18741,43 @@
           ],
           "type": "string"
         },
+        "PhaseCapabilities": {
+          "additionalProperties": false,
+          "description": "每个阶段独立冻结的能力清单。所有键必填；空清单不等于允许无权限的调用者参与。",
+          "properties": {
+            "DELIVER": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "DEVELOP": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "REVIEW": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "VALIDATE": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "DEVELOP",
+            "VALIDATE",
+            "REVIEW",
+            "DELIVER"
+          ],
+          "type": "object"
+        },
         "WorkItem": {
           "additionalProperties": false,
           "properties": {
@@ -17858,6 +18849,17 @@
             },
             "phase": {
               "$ref": "#/$defs/WorkPhase"
+            },
+            "phase_required_capabilities": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PhaseCapabilities"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选的冻结阶段矩阵；提供时必须完整，且与通用能力互斥。旧运行沿用通用能力。"
             },
             "plan_key": {
               "type": "string"

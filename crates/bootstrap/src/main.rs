@@ -31,6 +31,13 @@ async fn start() -> Result<(), String> {
         .await
         .map_err(|_| "Trusted resource registry generation rejected.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
+    #[cfg(unix)]
+    if let Some(file) = std::env::var_os("CO_PARTNER_FEDERATED_PROFILE") {
+        domain = domain.with_oauth(Arc::new(
+            co_partner_infrastructure::OAuthProvider::load(std::path::Path::new(&file))
+                .map_err(|_| "Invalid trusted OAuth federation profile.")?,
+        ));
+    }
     if let Some((url, checkout)) = invocation.trusted_git.as_ref() {
         let git = Arc::new(
             LocalGitManager::new(url.clone(), checkout.clone())
@@ -40,6 +47,19 @@ async fn start() -> Result<(), String> {
         if invocation.local_verified_merge {
             domain = domain.with_trusted_delivery(git);
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(file) = std::env::var_os("CO_PARTNER_GIT_REGISTRY") {
+        let legacy = invocation
+            .trusted_git
+            .as_ref()
+            .map(|(u, p)| LocalGitManager::new(u.clone(), p.clone()))
+            .transpose()
+            .map_err(|_| "Legacy Git checkout rejected.")?;
+        domain = domain.with_trusted_git(Arc::new(
+            co_partner_infrastructure::LocalGitRegistry::load(std::path::Path::new(&file), legacy)
+                .map_err(|_| "Trusted Git registry rejected.")?,
+        ));
     }
     if let Some(root) = invocation.trusted_evidence_root.as_ref() {
         domain = domain.with_trusted_evidence(Arc::new(

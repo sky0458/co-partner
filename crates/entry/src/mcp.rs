@@ -712,6 +712,8 @@ enum AuthFailure {
 struct HttpAuthorization {
     actor: AuthContext,
     expires_at: i64,
+    // Only for re-introspection of live WSS connections. Never serialized, persisted or logged.
+    federated_credential: Option<Arc<str>>,
 }
 #[derive(Clone)]
 struct HttpState {
@@ -725,7 +727,45 @@ struct HttpState {
     >,
 }
 
-fn challenge(config: &HttpConfig, failure: AuthFailure) -> axum::response::Response {
+fn external_lane(h: &axum::http::HeaderMap, state: &HttpState) -> Result<bool, ()> {
+    use axum::http::header::{HOST, ORIGIN};
+    if h.get_all(HOST).iter().count() != 1 {
+        return Err(());
+    }
+    let a = h
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<axum::http::uri::Authority>().ok())
+        .ok_or(())?;
+    if a.as_str().contains('@') {
+        return Err(());
+    }
+    let rendered = url::Url::parse(&format!("https://{}", a.as_str()))
+        .map_err(|_| ())?
+        .origin()
+        .ascii_serialization();
+    let external = state
+        .service
+        .federated_profile()
+        .is_some_and(|p| p.origin == rendered);
+    let legacy = url::Url::parse(&state.config.origin)
+        .map_err(|_| ())?
+        .origin()
+        .ascii_serialization();
+    if !external && rendered != legacy && !matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(());
+    }
+    let expected = if external { &rendered } else { &legacy };
+    if h.get_all(ORIGIN).iter().count() > 1
+        || h.get(ORIGIN)
+            .is_some_and(|v| v.to_str().ok() != Some(expected.as_str()))
+    {
+        return Err(());
+    }
+    Ok(external)
+}
+
+fn challenge(metadata: &str, failure: AuthFailure) -> axum::response::Response {
     use axum::{
         http::{header::WWW_AUTHENTICATE, HeaderValue, StatusCode},
         response::IntoResponse,
@@ -736,7 +776,7 @@ fn challenge(config: &HttpConfig, failure: AuthFailure) -> axum::response::Respo
     };
     let text = format!(
         "Bearer error=\"{kind}\", resource_metadata=\"{}\", scope=\"co-partner:mcp\"",
-        config.metadata_uri
+        metadata
     );
     let mut r = status.into_response();
     if let Ok(value) = HeaderValue::from_str(&text) {
@@ -757,7 +797,23 @@ async fn authenticate_http(
     let Ok(_permit) = state.in_flight.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let failure = || challenge(&state.config, AuthFailure::Invalid);
+    let external = match external_lane(request.headers(), &state) {
+        Ok(v) => v,
+        Err(()) => return StatusCode::FORBIDDEN.into_response(),
+    };
+    let metadata = if external {
+        format!(
+            "{}/.well-known/oauth-protected-resource/mcp",
+            state
+                .service
+                .federated_profile()
+                .expect("configured lane")
+                .origin
+        )
+    } else {
+        state.config.metadata_uri.clone()
+    };
+    let failure = || challenge(&metadata, AuthFailure::Invalid);
     if request.headers().get_all(AUTHORIZATION).iter().count() != 1 {
         return failure();
     }
@@ -774,23 +830,31 @@ async fn authenticate_http(
     if !scheme.eq_ignore_ascii_case("bearer") {
         return failure();
     }
-    let claims = match state.config.claims(token) {
-        Ok(c) => c,
-        Err(e) => return challenge(&state.config, e),
-    };
-    let admin = state.config.admin_subjects.contains(&claims.sub)
-        && claims
-            .scope
-            .split_ascii_whitespace()
-            .any(|s| s == "co-partner:admin");
-    let actor = match state
-        .service
-        .authenticate_remote_subject(&claims.iss, &claims.sub, admin)
-        .await
-    {
-        Ok(a) => a,
-        Err(e) if e.retryable => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(_) => return failure(),
+    let (actor, expires_at, credential) = if external {
+        match state.service.federated_auth(token).await {
+            Ok((actor, exp)) => (actor, exp, Some(Arc::<str>::from(token))),
+            Err(_) => return failure(),
+        }
+    } else {
+        let claims = match state.config.claims(token) {
+            Ok(c) => c,
+            Err(e) => return challenge(&metadata, e),
+        };
+        let admin = state.config.admin_subjects.contains(&claims.sub)
+            && claims
+                .scope
+                .split_ascii_whitespace()
+                .any(|s| s == "co-partner:admin");
+        let actor = match state
+            .service
+            .authenticate_remote_subject(&claims.iss, &claims.sub, admin)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) if e.retryable => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(_) => return failure(),
+        };
+        (actor, claims.exp, None)
     };
     let actor_slots = {
         let Ok(mut slots) = state.principals.lock() else {
@@ -814,8 +878,7 @@ async fn authenticate_http(
     // Request metadata carries only the server-created authorization context,
     // never the raw bearer credential.
     request.headers_mut().remove(AUTHORIZATION);
-    let remaining_ms = claims
-        .exp
+    let remaining_ms = expires_at
         .saturating_mul(1000)
         .saturating_sub(Utc::now().timestamp_millis());
     if remaining_ms <= 0 {
@@ -823,7 +886,8 @@ async fn authenticate_http(
     }
     request.extensions_mut().insert(HttpAuthorization {
         actor,
-        expires_at: claims.exp,
+        expires_at,
+        federated_credential: credential,
     });
     match tokio::time::timeout(
         Duration::from_millis(remaining_ms.min(60_000) as u64),
@@ -854,14 +918,40 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
         service: service.clone(),
         identity: None,
     };
+    let mut hosts = vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+        config.host.clone(),
+    ];
+    let mut origins = vec![
+        config.origin.clone(),
+        url::Url::parse(&config.origin)
+            .map_err(|_| "Invalid origin")?
+            .origin()
+            .ascii_serialization(),
+    ];
+    if let Some(p) = service.federated_profile() {
+        if p.issuer == config.issuer
+            || p.origin
+                == url::Url::parse(&config.origin)
+                    .map_err(|_| "Invalid origin")?
+                    .origin()
+                    .ascii_serialization()
+        {
+            return Err("Federated and legacy trust domains must be separate.".into());
+        }
+        hosts.push(
+            url::Url::parse(&p.resource)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .ok_or("Invalid external resource")?,
+        );
+        origins.push(p.origin);
+    }
     let mut settings = StreamableHttpServerConfig::default()
-        .with_allowed_hosts([
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "::1".into(),
-            config.host.clone(),
-        ])
-        .with_allowed_origins([config.origin.clone()])
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins)
         .enforce_origin_validation();
     settings.legacy_session_mode = false;
     settings.json_response = true;
@@ -871,15 +961,28 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
         Arc::new(NeverSessionManager::default()),
         settings,
     );
-    let resource = config.resource.clone();
-    let issuer = config.issuer.clone();
-    let meta = move || {
-        let resource = resource.clone();
-        let issuer = issuer.clone();
+    let meta_state = state.clone();
+    let meta = move |host: axum::http::HeaderMap| {
+        let ms = meta_state.clone();
         async move {
-            Json(
-                serde_json::json!({"resource":resource,"authorization_servers":[issuer],"scopes_supported":["co-partner:mcp","co-partner:admin"],"bearer_methods_supported":["header"]}),
-            )
+            use axum::response::IntoResponse;
+            match external_lane(&host,&ms) {
+            Ok(true)=>{let p=ms.service.federated_profile().expect("configured lane"); Json(serde_json::json!({"resource":p.resource,"authorization_servers":[p.issuer],"scopes_supported":["co-partner:mcp"],"bearer_methods_supported":["header"]})).into_response()},
+            Ok(false)=>Json(serde_json::json!({"resource":ms.config.resource,"authorization_servers":[ms.config.issuer],"scopes_supported":["co-partner:mcp","co-partner:admin"],"bearer_methods_supported":["header"]})).into_response(),
+            Err(())=>axum::http::StatusCode::FORBIDDEN.into_response()
+        }
+        }
+    };
+    let desk_state = state.clone();
+    let oauth = move |host: axum::http::HeaderMap| {
+        let ms = desk_state.clone();
+        async move {
+            use axum::response::IntoResponse;
+            if external_lane(&host, &ms) == Ok(true) {
+                Json(ms.service.federated_profile()).into_response()
+            } else {
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            }
         }
     };
     let app = Router::new()
@@ -888,7 +991,8 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
             state.clone(),
             authenticate_http,
         ))
-        .route("/.well-known/oauth-protected-resource/mcp", get(meta));
+        .route("/.well-known/oauth-protected-resource/mcp", get(meta))
+        .route("/ui/oauth", get(oauth));
     let app = if let Some(path) = std::env::var_os("CO_PARTNER_WORKBENCH_ASSETS") {
         app.merge(workbench::routes(state, path.into())?)
     } else {
