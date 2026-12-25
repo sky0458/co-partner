@@ -260,6 +260,26 @@ export class LiveDesk {
     return out;
   }
 
+  async changePassword(current: string, next: string) {
+    if (!this.token) throw new Error("请先登录");
+    const r = await fetch("/ui/account/password", {
+      method: "POST",
+      redirect: "error",
+      cache: "no-store",
+      credentials: "omit",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + this.token,
+      },
+      body: JSON.stringify({ current_password: current, new_password: next }),
+    });
+    if (r.status !== 204)
+      throw new Error(
+        r.status === 429
+          ? "尝试过于频繁，请稍后重试"
+          : "修改失败，请检查当前口令和新口令",
+      );
+  }
   private sock?: WebSocket;
   private connecting?: { attempt: string; controller: AbortController };
   private slots = new Map<string, Slot>();

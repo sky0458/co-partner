@@ -1,6 +1,6 @@
 # Co-Partner SQLite 数据字典（中文）
 
-本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
+本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
 ## `oauth_account_rate`
 
@@ -30,11 +30,11 @@ CREATE TABLE oauth_account_rate (
 
 ## `oauth_configuration`
 
-原生OAuth：唯一固定签发方。
+原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
-| `singleton` | INTEGER | 否 | — | 1 | 单例常量 1；保证同一数据库所有进程使用相同签名密钥。 |
+| `singleton` | INTEGER | 否 | — | 1 | 固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。 |
 | `issuer` | TEXT | 否 | — | — | 认证签发方的稳定标识；与 subject 组成真实身份。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
@@ -63,6 +63,10 @@ CREATE TABLE oauth_configuration (
 | `is_admin` | INTEGER | 否 | — | — | 是否由本机明确登记为独立全局管理员，不继承项目角色。 |
 | `enabled` | INTEGER | 否 | 1 | — | 启用标志，0=禁用、1=启用；具体影响由领域规则决定。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `recovery_digest` | TEXT | 是 | — | — | 本人才持有的一次性高熵恢复凭据的SHA-256摘要；NULL表示尚未本人登记。 |
+| `credential_revision` | INTEGER | 否 | 1 | — | 每次真实凭据换入的正整数代次。 |
+| `credential_checkpoint` | TEXT | 是 | — | — | 非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。 |
+| `restore_locked` | INTEGER | 否 | 0 | — | 备份恢复先锁定原生登录；禁止用旧备份秘密自动复活。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -80,7 +84,7 @@ CREATE TABLE oauth_accounts (
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     created_at_ms INTEGER NOT NULL
-) STRICT;
+, recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest)=64), credential_revision INTEGER NOT NULL DEFAULT 1 CHECK(credential_revision>=1), credential_checkpoint TEXT, restore_locked INTEGER NOT NULL DEFAULT 0 CHECK(restore_locked IN (0,1))) STRICT;
 ```
 
 **索引：**
@@ -271,11 +275,11 @@ CREATE TABLE oauth_tokens (
 
 ## `oauth_login_rate`
 
-原生OAuth：有界持久登录速率保护。
+原生OAuth：有界持久登录速率保护（singleton 固定1，限速窗口，无签名密钥）。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
-| `singleton` | INTEGER | 否 | — | 1 | 单例常量 1；保证同一数据库所有进程使用相同签名密钥。 |
+| `singleton` | INTEGER | 否 | — | 1 | 固定1，持久全局登录限速窗口；不含签名密钥。 |
 | `window_sec` | INTEGER | 否 | — | — | 登录限流UTC epoch秒窗口。 |
 | `attempt_count` | INTEGER | 否 | — | — | 当前窗口尝试数。 |
 
@@ -305,6 +309,7 @@ CREATE TABLE oauth_login_rate (
 | `client_id` | TEXT | 是 | — | — | 预登记OAuth客户端唯一标识。 |
 | `event_name` | TEXT | 否 | — | — | 仅记录明确操作类型。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `credential_checkpoint` | TEXT | 是 | — | — | 非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -320,7 +325,7 @@ CREATE TABLE oauth_admin_events (
     event_name TEXT NOT NULL,
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     created_at_ms INTEGER NOT NULL
-) STRICT;
+, credential_checkpoint TEXT) STRICT;
 ```
 
 **索引：**

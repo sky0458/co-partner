@@ -168,6 +168,12 @@ struct Account {
     password_phc: String,
     is_admin: i64,
 }
+struct AccountState {
+    preview: NativeAccountPreview,
+    phc: String,
+    recovery: Option<String>,
+    checkpoint: Option<String>,
+}
 #[derive(sqlx::FromRow)]
 struct Grant {
     grant_id: String,
@@ -185,6 +191,7 @@ struct Grant {
 struct Token {
     grant_id: String,
     token_kind: String,
+    created_sec: i64,
     expires_sec: i64,
     consumed_sec: Option<i64>,
 }
@@ -264,6 +271,16 @@ impl NativeOAuth {
         sqlx::query("INSERT INTO oauth_admin_events(id,principal_id,client_id,event_name,created_at_ms) VALUES(?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind(id).bind(client).bind(event).bind(now*1000).execute(&mut **t).await.map_err(unavailable)?;
         Ok(())
     }
+    async fn credential_event(
+        t: &mut Tx<'_>,
+        id: &str,
+        event: &str,
+        checkpoint: &str,
+        now: i64,
+    ) -> OAuthResult<()> {
+        sqlx::query("INSERT INTO oauth_admin_events(id,principal_id,event_name,created_at_ms,credential_checkpoint) VALUES(?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind(id).bind(event).bind(now*1000).bind(checkpoint).execute(&mut **t).await.map_err(unavailable)?;
+        Ok(())
+    }
     pub async fn initialize(&self) -> OAuthResult<()> {
         let now = time()?;
         let mut t = self.write().await?;
@@ -307,7 +324,7 @@ impl NativeOAuth {
         t.commit().await.map_err(unavailable)?;
         Ok(p)
     }
-    pub async fn enroll(&self, input: LocalNativeAccount) -> OAuthResult<String> {
+    pub async fn enroll(&self, input: LocalNativeAccount) -> OAuthResult<NativeEnrollmentReceipt> {
         if !login_name(&input.login)
             || !valid_text(&input.display, 200)
             || !(14..=256).contains(&input.password.len())
@@ -350,10 +367,244 @@ impl NativeOAuth {
                 },
             )
         };
-        sqlx::query("INSERT INTO oauth_accounts(principal_id,login_name,password_phc,is_admin,created_at_ms) VALUES(?,?,?,?,?)").bind(&id).bind(&input.login).bind(phc).bind(input.admin).bind(now*1000).execute(&mut *t).await.map_err(|_|E::InvalidRequest)?;
-        Self::event(&mut t, Some(&id), None, event, now).await?;
+        let recovery = random()?;
+        let checkpoint = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO oauth_accounts(principal_id,login_name,password_phc,is_admin,created_at_ms,recovery_digest,credential_checkpoint) VALUES(?,?,?,?,?,?,?)").bind(&id).bind(&input.login).bind(phc).bind(input.admin).bind(now*1000).bind(digest(&recovery)).bind(&checkpoint).execute(&mut *t).await.map_err(|_|E::InvalidRequest)?;
+        Self::credential_event(&mut t, &id, event, &checkpoint, now).await?;
         t.commit().await.map_err(unavailable)?;
-        Ok(id)
+        Ok(NativeEnrollmentReceipt {
+            principal_id: id,
+            recovery_code: Some(recovery),
+            credential_checkpoint: checkpoint,
+        })
+    }
+    async fn account_state(t: &mut Tx<'_>, login: &str) -> OAuthResult<AccountState> {
+        let state=sqlx::query("SELECT a.login_name,a.principal_id,a.password_phc,a.recovery_digest,a.is_admin,a.enabled,a.credential_revision,a.credential_checkpoint,a.restore_locked,p.display_name,p.issuer,p.subject FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.login_name=? AND p.kind='HUMAN' AND p.enabled=1").bind(login).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;
+        let id: String = state.get("principal_id");
+        let projects:Vec<String>=sqlx::query_scalar("SELECT p.id || ' ' || p.name FROM project_members m JOIN projects p ON p.id=m.project_id WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL ORDER BY p.id").bind(&id).fetch_all(&mut **t).await.map_err(unavailable)?;
+        let recovery: Option<String> = state.get("recovery_digest");
+        let preview = NativeAccountPreview {
+            login: state.get("login_name"),
+            principal_id: id,
+            display_name: state.get("display_name"),
+            issuer: state.get("issuer"),
+            subject: state.get("subject"),
+            projects,
+            is_admin: state.get::<i64, _>("is_admin") == 1,
+            enabled: state.get::<i64, _>("enabled") == 1,
+            recovery_configured: recovery.is_some(),
+            credential_revision: state.get("credential_revision"),
+            restore_locked: state.get::<i64, _>("restore_locked") == 1,
+        };
+        Ok(AccountState {
+            preview,
+            phc: state.get("password_phc"),
+            recovery,
+            checkpoint: state.get("credential_checkpoint"),
+        })
+    }
+    fn eligible_change(state: &AccountState, recovering: bool) -> bool {
+        if recovering {
+            state.preview.recovery_configured
+                && (state.preview.is_admin || !state.preview.projects.is_empty())
+        } else {
+            state.preview.enabled
+        }
+    }
+    pub async fn account_preview(
+        &self,
+        login: &str,
+        recovering: bool,
+    ) -> OAuthResult<NativeAccountPreview> {
+        if !login_name(login) {
+            return Err(E::InvalidRequest);
+        }
+        let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
+        self.check_issuer(&mut t).await?;
+        let state = Self::account_state(&mut t, login).await?;
+        if !Self::eligible_change(&state, recovering) {
+            return Err(E::AccessDenied);
+        }
+        t.commit().await.map_err(unavailable)?;
+        Ok(state.preview)
+    }
+    pub async fn account_checkpoint(&self, login: &str) -> OAuthResult<NativeCredentialCheckpoint> {
+        if !login_name(login) {
+            return Err(E::InvalidRequest);
+        }
+        let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
+        self.check_issuer(&mut t).await?;
+        let state = Self::account_state(&mut t, login).await?;
+        // Never expose the old checkpoint from a restore-locked account: it must be
+        // proven from a separately retained, independently current audit/backup witness.
+        if state.preview.restore_locked || !state.preview.enabled {
+            return Err(E::AccessDenied);
+        }
+        let checkpoint = state.checkpoint.ok_or(E::AccessDenied)?;
+        t.commit().await.map_err(unavailable)?;
+        Ok(NativeCredentialCheckpoint {
+            principal_id: state.preview.principal_id,
+            credential_revision: state.preview.credential_revision,
+            checkpoint,
+        })
+    }
+    pub async fn rotate_local(
+        &self,
+        input: LocalPasswordChange,
+    ) -> OAuthResult<NativeEnrollmentReceipt> {
+        self.change_password(input, true).await
+    }
+    async fn change_password(
+        &self,
+        input: LocalPasswordChange,
+        rotate_recovery: bool,
+    ) -> OAuthResult<NativeEnrollmentReceipt> {
+        let proof = Zeroizing::new(input.proof);
+        let new_secret = Zeroizing::new(input.new_password);
+        if !login_name(&input.expected.login)
+            || !(14..=256).contains(&new_secret.len())
+            || proof.len() > 256
+            || proof.is_empty()
+            || (!input.recovering && proof.as_str() == new_secret.as_str())
+        {
+            return Err(E::InvalidRequest);
+        }
+        if input.recovering && !rotate_recovery {
+            return Err(E::AccessDenied);
+        }
+        let mut read = self.repository.pool.begin().await.map_err(unavailable)?;
+        self.check_issuer(&mut read).await?;
+        let old = Self::account_state(&mut read, &input.expected.login).await?;
+        if old.preview != input.expected || !Self::eligible_change(&old, input.recovering) {
+            return Err(E::AccessDenied);
+        }
+        if old.preview.restore_locked {
+            if !input.recovering
+                || !old.checkpoint.as_deref().is_some_and(|c| {
+                    input
+                        .restore_checkpoint
+                        .as_deref()
+                        .is_some_and(|v| fixed_eq(c, v))
+                })
+            {
+                return Err(E::AccessDenied);
+            }
+        } else if input.restore_checkpoint.is_some() {
+            return Err(E::InvalidRequest);
+        }
+        read.commit().await.map_err(unavailable)?;
+        let slot = self
+            .password_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(unavailable)?;
+        let old_phc = old.phc.clone();
+        let old_recovery = old.recovery.clone();
+        let recovering = input.recovering;
+        let phc = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let verified = if recovering {
+                opaque(&proof, "")
+                    && old_recovery
+                        .as_deref()
+                        .is_some_and(|x| fixed_eq(x, &digest(&proof)))
+            } else {
+                PasswordHash::new(&old_phc).ok().is_some_and(|h| {
+                    Argon2::default()
+                        .verify_password(proof.as_bytes(), &h)
+                        .is_ok()
+                })
+            };
+            if !verified {
+                return Err(E::AccessDenied);
+            }
+            hash_password(&new_secret)
+        })
+        .await
+        .map_err(unavailable)??;
+        let recovery = if rotate_recovery {
+            Some(random()?)
+        } else {
+            None
+        };
+        let digest_new = recovery.as_deref().map(digest).or(old.recovery.clone());
+        let now = time()?;
+        let mut t = self.write().await?;
+        self.check_issuer(&mut t).await?;
+        let current = Self::account_state(&mut t, &input.expected.login).await?;
+        if current.preview != input.expected
+            || current.phc != old.phc
+            || current.recovery != old.recovery
+            || current.checkpoint != old.checkpoint
+            || !Self::eligible_change(&current, input.recovering)
+        {
+            return Err(E::AccessDenied);
+        }
+        let id = &current.preview.principal_id;
+        let checkpoint = Uuid::new_v4().to_string();
+        // Only the local native account row changes. Existing principals and roles never change.
+        sqlx::query("UPDATE oauth_accounts SET password_phc=?,recovery_digest=?,enabled=1,restore_locked=0,credential_revision=credential_revision+1,credential_checkpoint=? WHERE principal_id=?").bind(phc).bind(digest_new).bind(&checkpoint).bind(id).execute(&mut *t).await.map_err(unavailable)?;
+        sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE (grantor_id=? OR actor_id=?) AND revoked_sec IS NULL").bind(now).bind(id).bind(id).execute(&mut *t).await.map_err(unavailable)?;
+        Self::credential_event(
+            &mut t,
+            id,
+            if input.recovering {
+                "ACCOUNT_RECOVERY"
+            } else if rotate_recovery {
+                "PASSWORD_AND_RECOVERY_ROTATE"
+            } else {
+                "PASSWORD_CHANGE"
+            },
+            &checkpoint,
+            now,
+        )
+        .await?;
+        t.commit().await.map_err(unavailable)?;
+        Ok(NativeEnrollmentReceipt {
+            principal_id: id.clone(),
+            recovery_code: recovery,
+            credential_checkpoint: checkpoint,
+        })
+    }
+    /// Authenticated browser self-change, if used: no recovery credential disclosed or reset.
+    pub async fn change_authenticated(
+        &self,
+        principal: &str,
+        current_password: String,
+        new_password: String,
+    ) -> OAuthResult<()> {
+        let mut t = self.write().await?;
+        self.check_issuer(&mut t).await?;
+        let login:String=sqlx::query_scalar("SELECT a.login_name FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND p.enabled=1 AND p.kind='HUMAN'").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;
+        let now = time()?;
+        sqlx::query("DELETE FROM oauth_account_rate WHERE window_sec<=?")
+            .bind(now - 60)
+            .execute(&mut *t)
+            .await
+            .map_err(unavailable)?;
+        let attempts:i64=sqlx::query_scalar("INSERT INTO oauth_account_rate(login_digest,window_sec,attempt_count) VALUES(?,?,1) ON CONFLICT(login_digest) DO UPDATE SET attempt_count=min(attempt_count+1,1000) RETURNING attempt_count").bind(digest(&format!("password-change:{login}"))).bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
+        if attempts > 5 {
+            t.commit().await.map_err(unavailable)?;
+            return Err(E::TemporarilyUnavailable);
+        }
+        let preview = Self::account_state(&mut t, &login).await?.preview;
+        t.commit().await.map_err(unavailable)?;
+        if preview.principal_id != principal {
+            return Err(E::AccessDenied);
+        }
+        let _receipt = self
+            .change_password(
+                LocalPasswordChange {
+                    expected: preview,
+                    proof: current_password,
+                    new_password,
+                    recovering: false,
+                    restore_checkpoint: None,
+                },
+                false,
+            )
+            .await?;
+        Ok(())
     }
     pub async fn register_client(&self, c: LocalNativeClient) -> OAuthResult<Option<String>> {
         if !id_text(&c.client_id)
@@ -491,6 +742,13 @@ impl NativeOAuth {
         // non-workbench client registration/secret after restore, including machine clients.
         sqlx::query("UPDATE oauth_clients SET enabled=0 WHERE client_id<>?")
             .bind(WB)
+            .execute(&mut *t)
+            .await
+            .map_err(unavailable)?;
+        // A historical backup may contain superseded passwords/recovery digests. Keep native
+        // login disabled by default until genuine operator re-verification/recovery; never
+        // expose credentials just because they existed in the backup.
+        sqlx::query("UPDATE oauth_accounts SET enabled=0,restore_locked=1")
             .execute(&mut *t)
             .await
             .map_err(unavailable)?;
@@ -667,6 +925,10 @@ impl NativeOAuth {
         };
         let mut t = self.write().await?;
         self.check_issuer(&mut t).await?;
+        let unchanged:i64=sqlx::query_scalar("SELECT count(*) FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND p.enabled=1 AND p.kind='HUMAN' AND a.password_phc=? AND a.is_admin=?").bind(&a.principal_id).bind(&a.password_phc).bind(a.is_admin).fetch_one(&mut *t).await.map_err(unavailable)?;
+        if unchanged != 1 {
+            return Err(E::AccessDenied);
+        }
         let c = Self::client(&mut t, &p.client_id).await?;
         if !c
             .redirect_uri
@@ -823,7 +1085,7 @@ impl NativeOAuth {
         Ok(value)
     }
     async fn token_row(t: &mut Tx<'_>, raw: &str) -> OAuthResult<Token> {
-        sqlx::query_as::<_,Token>("SELECT grant_id,token_kind,expires_sec,consumed_sec FROM oauth_tokens WHERE token_digest=?").bind(digest(raw)).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::InvalidGrant)
+        sqlx::query_as::<_,Token>("SELECT grant_id,token_kind,created_sec,expires_sec,consumed_sec FROM oauth_tokens WHERE token_digest=?").bind(digest(raw)).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::InvalidGrant)
     }
     async fn grant(t: &mut Tx<'_>, id: &str) -> OAuthResult<Grant> {
         sqlx::query_as::<_,Grant>("SELECT grant_id,client_id,actor_id,grantor_id,resource,oauth_scope,redirect_uri,pkce_challenge,expires_sec,revoked_sec FROM oauth_grants WHERE grant_id=?").bind(id).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::InvalidGrant)
@@ -993,7 +1255,7 @@ impl NativeOAuth {
             }) {
                 return Err(E::InvalidScope);
             }
-            if tok.expires_sec <= now {
+            if tok.created_sec > now || tok.expires_sec <= now {
                 return Err(E::InvalidGrant);
             }
             if let Some(scope) = requested {
@@ -1044,7 +1306,11 @@ impl NativeOAuth {
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
         let tok = Self::token_row(&mut t, raw).await?;
-        if tok.token_kind != "ACCESS" || tok.consumed_sec.is_some() || tok.expires_sec <= now {
+        if tok.token_kind != "ACCESS"
+            || tok.consumed_sec.is_some()
+            || tok.created_sec > now
+            || tok.expires_sec <= now
+        {
             return Err(E::InvalidGrant);
         }
         let g = Self::grant(&mut t, &tok.grant_id).await?;
@@ -1122,7 +1388,7 @@ mod tests {
             .unwrap();
         asrv.initialize().await.unwrap();
         let password = String::from("fixture-long-password-123456");
-        let id = asrv
+        let receipt = asrv
             .enroll(LocalNativeAccount {
                 login: "unitperson".into(),
                 display: "Unit person".into(),
@@ -1132,6 +1398,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let id = receipt.principal_id;
         let verifier = random().unwrap();
         let resource = format!("{origin}/mcp");
         let redirect = format!("{origin}/oauth/callback");
@@ -1217,6 +1484,211 @@ mod tests {
                 .await
                 .is_err()
         );
+        db.close().await;
+    }
+    #[tokio::test]
+    async fn migrated_account_recovery_is_personal_atomic_and_one_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = SqliteRepository::open(&dir.path().join("recovery.db"))
+            .await
+            .unwrap();
+        let srv = NativeOAuth::connect(db.clone(), "https://recovery-unit.example", true)
+            .await
+            .unwrap();
+        srv.initialize().await.unwrap();
+        let password = "unit-initial-valid-password";
+        let receipt = srv
+            .enroll(LocalNativeAccount {
+                login: "theadmin".into(),
+                display: "Fixture admin".into(),
+                password: password.into(),
+                bind_owner: None,
+                admin: true,
+            })
+            .await
+            .unwrap();
+        let id = receipt.principal_id;
+        // Isolated fixture models a pre-0013 account with no recovery material, not production.
+        sqlx::query("UPDATE oauth_accounts SET recovery_digest=NULL,credential_checkpoint=NULL WHERE principal_id=?").bind(&id).execute(&db.pool).await.unwrap();
+        assert!(srv.account_preview("theadmin", true).await.is_err());
+        let preview = srv.account_preview("theadmin", false).await.unwrap();
+        assert!(!preview.recovery_configured);
+        let changed = srv
+            .rotate_local(LocalPasswordChange {
+                expected: preview,
+                proof: password.into(),
+                new_password: "unit-normal-change-password".into(),
+                recovering: false,
+                restore_checkpoint: None,
+            })
+            .await
+            .unwrap();
+        let code = changed.recovery_code.unwrap();
+        let expected = srv.account_preview("theadmin", true).await.unwrap();
+        let change = |p: &str| LocalPasswordChange {
+            expected: expected.clone(),
+            proof: code.clone(),
+            new_password: p.into(),
+            recovering: true,
+            restore_checkpoint: None,
+        };
+        let (a, b) = tokio::join!(
+            srv.rotate_local(change("unit-a-recovered-password")),
+            srv.rotate_local(change("unit-b-recovered-password"))
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = a.or(b).unwrap();
+        assert_eq!(winner.principal_id, id);
+        assert_ne!(winner.recovery_code.unwrap(), code);
+        let latest = srv.account_preview("theadmin", true).await.unwrap();
+        assert!(srv
+            .rotate_local(LocalPasswordChange {
+                expected: latest,
+                proof: code,
+                new_password: "unit-must-not-replay".into(),
+                recovering: true,
+                restore_checkpoint: None
+            })
+            .await
+            .is_err());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM oauth_accounts WHERE principal_id=? AND is_admin=1",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_token_expiry_boundaries_are_enforced_in_ephemeral_fixture() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = SqliteRepository::open(&dir.path().join("expiry.db"))
+            .await
+            .unwrap();
+        let origin = "https://expiry-unit.example";
+        let srv = NativeOAuth::connect(db.clone(), origin, true)
+            .await
+            .unwrap();
+        srv.initialize().await.unwrap();
+        let password = "fixture-expiry-password";
+        srv.enroll(LocalNativeAccount {
+            login: "expiryuser".into(),
+            display: "Fixture expiry".into(),
+            password: password.into(),
+            bind_owner: None,
+            admin: false,
+        })
+        .await
+        .unwrap();
+        let verifier = random().unwrap();
+        let resource = format!("{origin}/mcp");
+        let redirect = format!("{origin}/oauth/callback");
+        async fn code(
+            srv: &NativeOAuth,
+            verifier: &str,
+            resource: &str,
+            redirect: &str,
+            password: &str,
+        ) -> String {
+            let p = srv
+                .begin_authorization(AuthorizationRequest {
+                    client_id: WB.into(),
+                    redirect_uri: redirect.into(),
+                    resource: resource.into(),
+                    scope: MCP.into(),
+                    state: random().unwrap(),
+                    challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+                    challenge_method: "S256".into(),
+                    response_type: "code".into(),
+                })
+                .await
+                .unwrap();
+            let r = srv
+                .decide(AuthorizationDecision {
+                    cookie: p.cookie,
+                    csrf: p.csrf,
+                    login: "expiryuser".into(),
+                    password: password.into(),
+                    approve: true,
+                })
+                .await
+                .unwrap();
+            Url::parse(&r.location)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .to_string()
+        }
+        let exchange = |code: String| TokenRequest {
+            client: ClientAuthentication {
+                client_id: WB.into(),
+                secret: None,
+            },
+            grant_type: "authorization_code".into(),
+            resource: Some(resource.clone()),
+            code: Some(code),
+            redirect_uri: Some(redirect.clone()),
+            verifier: Some(verifier.clone()),
+            refresh_token: None,
+            scope: None,
+        };
+        let expired = code(&srv, &verifier, &resource, &redirect, password).await;
+        sqlx::query("UPDATE oauth_tokens SET expires_sec=? WHERE token_digest=?")
+            .bind(time().unwrap() - 1)
+            .bind(digest(&expired))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            srv.token(exchange(expired)).await,
+            Err(E::InvalidGrant)
+        ));
+        let issued = srv
+            .token(exchange(
+                code(&srv, &verifier, &resource, &redirect, password).await,
+            ))
+            .await
+            .unwrap();
+        assert!(srv.validate(&issued.access_token).await.is_ok());
+        let refresh = issued.refresh_token.unwrap();
+        // Simulate boundary in this temporary DB only, not the live clock.
+        sqlx::query("UPDATE oauth_tokens SET expires_sec=? WHERE token_digest IN (?,?)")
+            .bind(time().unwrap() - 1)
+            .bind(digest(&issued.access_token))
+            .bind(digest(&refresh))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            srv.validate(&issued.access_token).await,
+            Err(E::InvalidGrant)
+        ));
+        assert!(matches!(
+            srv.token(TokenRequest {
+                client: ClientAuthentication {
+                    client_id: WB.into(),
+                    secret: None
+                },
+                grant_type: "refresh_token".into(),
+                resource: Some(resource),
+                code: None,
+                redirect_uri: None,
+                verifier: None,
+                refresh_token: Some(refresh),
+                scope: None
+            })
+            .await,
+            Err(E::InvalidGrant)
+        ));
         db.close().await;
     }
 }

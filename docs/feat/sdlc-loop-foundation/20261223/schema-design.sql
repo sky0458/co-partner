@@ -893,7 +893,7 @@ CREATE INDEX idx_execution_worktree_next_cleanup ON executions(workspace_cleanup
     WHERE workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING');
 
 -- Native first-party OAuth 2.1 authorization server, separated from legacy principal credentials.
--- 字典：原生OAuth：唯一固定签发方。
+-- 字典：原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。
 CREATE TABLE oauth_configuration (
     -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -1008,7 +1008,7 @@ CREATE TABLE oauth_tokens (
 ) STRICT;
 -- 字典：核对授权家族下令牌。
 CREATE INDEX ix_oauth_tokens_grant ON oauth_tokens(grant_id);
--- 字典：原生OAuth：有界持久登录速率保护。
+-- 字典：原生OAuth：有界持久登录速率保护（singleton 固定1，限速窗口，无签名密钥）。
 CREATE TABLE oauth_login_rate (
     -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -1039,3 +1039,11 @@ CREATE TABLE oauth_admin_events (
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     created_at_ms INTEGER NOT NULL
 ) STRICT;
+
+-- Original native accounts without an independent recovery credential remain NULL.
+-- Enrollment is only during authenticated self-change or genuine new account enrollment.
+ALTER TABLE oauth_accounts ADD COLUMN recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest)=64);
+ALTER TABLE oauth_accounts ADD COLUMN credential_revision INTEGER NOT NULL DEFAULT 1 CHECK(credential_revision>=1);
+ALTER TABLE oauth_accounts ADD COLUMN credential_checkpoint TEXT;
+ALTER TABLE oauth_accounts ADD COLUMN restore_locked INTEGER NOT NULL DEFAULT 0 CHECK(restore_locked IN (0,1));
+ALTER TABLE oauth_admin_events ADD COLUMN credential_checkpoint TEXT;

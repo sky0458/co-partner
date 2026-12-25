@@ -154,6 +154,22 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
         }
         Ok(first.to_string())
     }
+    fn show_recovery(receipt: NativeEnrollmentReceipt) -> Result<(), String> {
+        let secret = Zeroizing::new(
+            receipt
+                .recovery_code
+                .ok_or("No recovery credential generated.")?,
+        );
+        println!(
+            "Credential checkpoint (non-secret, retain in independently current audit): {}",
+            receipt.credential_checkpoint
+        );
+        println!(
+            "Recovery credential (shown once on this private terminal; save separately): {}",
+            secret.as_str()
+        );
+        Ok(())
+    }
     let bad = |_: OAuthError| {
         "Native OAuth request rejected; no authority was assumed or credential printed.".to_owned()
     };
@@ -167,8 +183,9 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
         [cmd,login,display] if cmd=="oauth-enroll-admin"||cmd=="oauth-enroll-human"=>{
             let admin=cmd=="oauth-enroll-admin";println!("New independent HUMAN login {login}, display {display}; global admin {admin}, no inherited project rights.");
             confirm(&format!("ENROLL {login}"))?;
-            let id=service.oauth_enroll(LocalNativeAccount{login:login.clone(),display:display.clone(),password:password()?,bind_owner:None,admin}).await.map_err(bad)?;
-            println!("Principal UUID: {id}");
+            let receipt=service.oauth_enroll(LocalNativeAccount{login:login.clone(),display:display.clone(),password:password()?,bind_owner:None,admin}).await.map_err(bad)?;
+            println!("Principal UUID: {}",receipt.principal_id);
+            show_recovery(receipt)?;
         }
         [cmd,id,login] if cmd=="oauth-recover-owner"=>{
             let preview=service.oauth_owner_preview(id).await.map_err(bad)?;
@@ -176,8 +193,9 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
 {}",serde_json::to_string_pretty(&preview).map_err(|_|"Could not render binding.")?);
             confirm(&format!("BIND OWNER {id} AS {login}"))?;
             let display=preview.display_name.clone();
-            let id=service.oauth_enroll(LocalNativeAccount{login:login.clone(),display,password:password()?,bind_owner:Some(preview),admin:false}).await.map_err(bad)?;
-            println!("Existing verified owner bound without changing roles: {id}");
+            let receipt=service.oauth_enroll(LocalNativeAccount{login:login.clone(),display,password:password()?,bind_owner:Some(preview),admin:false}).await.map_err(bad)?;
+            println!("Existing verified owner bound without changing roles: {}",receipt.principal_id);
+            show_recovery(receipt)?;
         }
         [cmd,id,redirect,grantor,actor] if cmd=="oauth-register-public" || cmd=="oauth-register-confidential"=>{
             println!("Register {id} for exact callback {redirect}, verified human grantor {grantor}, independently enrolled EXECUTOR {actor}. Project roles are not granted.");
@@ -196,8 +214,28 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
             confirm(&format!("REGISTER HUMAN CONSOLE {id}"))?;
             service.oauth_register_client(LocalNativeClient{client_id:id.clone(),redirect_uri:Some(redirect.clone()),grantor_id:Some(person.clone()),actor_id:person.clone(),client_type:"HUMAN_CONSOLE".into()}).await.map_err(bad)?;
         }
+        [cmd,login] if cmd=="oauth-account-checkpoint"=>{
+            println!("{}",serde_json::to_string_pretty(&service.oauth_account_checkpoint(login).await.map_err(bad)?).map_err(|_|"Could not render credential checkpoint.")?);
+        }
+        [cmd,login] if cmd=="oauth-change-password"||cmd=="oauth-recover-login"=>{
+            let recover=cmd=="oauth-recover-login";
+            let preview=service.oauth_account_preview(login,recover).await.map_err(bad)?;
+            println!("Verify this is the exact, already registered human. Principal, issuer, subject, admin status and project roles will not change. All existing native grants will be revoked.\n{}",serde_json::to_string_pretty(&preview).map_err(|_|"Could not render account.")?);
+            if recover {confirm(&format!("RECOVER LOGIN {login} FOR {}",preview.principal_id))?;}else{confirm(&format!("CHANGE PASSWORD {login}"))?;}
+            let restore_checkpoint=if preview.restore_locked{
+                println!("The old restored checkpoint is deliberately not displayed. Compare the latest separately retained trusted credential/audit checkpoint first; do not use a checkpoint from the restored copy, and do not proceed if the current witness is missing.");
+                print!("Latest independently verified credential checkpoint: ");io::stdout().flush().map_err(|_|"Terminal unavailable.")?;
+                let mut line=String::new();io::stdin().read_line(&mut line).map_err(|_|"Terminal unavailable.")?;
+                Some(line.trim().to_owned())
+            }else{None};
+            let prompt=if recover{"Current one-time recovery credential: "}else{"Current account password: "};
+            let proof=Zeroizing::new(rpassword::prompt_password(prompt).map_err(|_|"Private credential input unavailable.")?);
+            let receipt=service.oauth_rotate_local(LocalPasswordChange{expected:preview,proof:proof.to_string(),new_password:password()?,recovering:recover,restore_checkpoint}).await.map_err(bad)?;
+            println!("Native login changed, old grants revoked; unchanged principal UUID: {}",receipt.principal_id);
+            show_recovery(receipt)?;
+        }
         [cmd,login] if cmd=="oauth-disable-login"=>{
-            println!("Permanently disable this native login and revoke its grants. Existing project roles and legacy login remain unchanged. Verify an independent active owner/admin recovery path exists before proceeding. This cannot reset a password or rebind an owner.");
+            println!("Disable this native login and revoke its grants. Existing project roles and legacy login remain unchanged. Verify the actual admin/OWNER has an independently stored recovery credential before proceeding. Recovery requires that credential and verified identity, never just operator authority.");
             confirm(&format!("DISABLE LOGIN {login}"))?;
             service.oauth_disable_login(login).await.map_err(bad)?;
         }
@@ -207,10 +245,10 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
             service.oauth_disable_client(id).await.map_err(bad)?;
         }
         [cmd] if cmd=="oauth-invalidate-grants"=>{
-            println!("Invalidate all native grants after a restore and disable all non-workbench registrations; clients require freshly registered identities. Legacy access is unchanged. Keep the service isolated until this succeeds.");
-            confirm("INVALIDATE ALL NATIVE GRANTS")?;service.oauth_reset_grants().await.map_err(bad)?;
+            println!("Invalidate all native grants, lock all native logins and disable all non-workbench registrations after a restore. Compare the latest trusted audit and verify the current actual user recovery credentials before restoring individual admin/OWNER logins. Legacy access is unchanged. Keep native ingress isolated until this completes.");
+            confirm("INVALIDATE ALL NATIVE GRANTS AND LOGINS")?;service.oauth_reset_grants().await.map_err(bad)?;
         }
-        _=>return Err("Native commands: oauth-init DB | oauth-enroll-admin/human DB LOGIN DISPLAY | oauth-recover-owner DB OWNER_UUID LOGIN | oauth-register-public/confidential DB CLIENT REDIRECT HUMAN_UUID EXECUTOR_UUID | oauth-register-service DB CLIENT EXECUTOR_UUID | oauth-register-human-console DB CLIENT REDIRECT HUMAN_UUID | oauth-disable-client DB CLIENT | oauth-disable-login DB LOGIN | oauth-invalidate-grants DB".into())
+        _=>return Err("Native commands: oauth-init DB | oauth-enroll-admin/human DB LOGIN DISPLAY | oauth-recover-owner DB OWNER_UUID LOGIN | oauth-register-public/confidential DB CLIENT REDIRECT HUMAN_UUID EXECUTOR_UUID | oauth-register-service DB CLIENT EXECUTOR_UUID | oauth-register-human-console DB CLIENT REDIRECT HUMAN_UUID | oauth-account-checkpoint DB LOGIN | oauth-change-password DB LOGIN | oauth-recover-login DB LOGIN | oauth-disable-client DB CLIENT | oauth-disable-login DB LOGIN | oauth-invalidate-grants DB".into())
     };
     Ok(())
 }

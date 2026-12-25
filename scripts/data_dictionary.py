@@ -14,13 +14,13 @@ DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
     "oauth_account_rate":"原生OAuth：账号摘要对应的短期限速窗口。",
-    "oauth_configuration":"原生OAuth：唯一固定签发方。",
+    "oauth_configuration":"原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。",
     "oauth_accounts":"原生OAuth：真人登录名及Argon2id口令摘要，独立角色绑定。",
     "oauth_clients":"原生OAuth：独立预登记客户端与授权者、执行主体关系。",
     "oauth_pending":"原生OAuth：有界、一次性短期授权交互记录。",
     "oauth_grants":"原生OAuth：按客户端/授权人/资源隔离的授权家族。",
     "oauth_tokens":"原生OAuth：授权码与不透明令牌的不可逆摘要、消费和有效期。",
-    "oauth_login_rate":"原生OAuth：有界持久登录速率保护。",
+    "oauth_login_rate":"原生OAuth：有界持久登录速率保护（singleton 固定1，限速窗口，无签名密钥）。",
     "oauth_admin_events":"原生OAuth：管理员操作、授权与撤销审计，不含秘密。",
     "resource_registry":"全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。",
     "cursor_signing": "服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。",
@@ -52,6 +52,10 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "credential_revision":"每次真实凭据换入的正整数代次。",
+    "credential_checkpoint":"非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。",
+    "restore_locked":"备份恢复先锁定原生登录；禁止用旧备份秘密自动复活。",
+    "recovery_digest":"本人才持有的一次性高熵恢复凭据的SHA-256摘要；NULL表示尚未本人登记。",
     "login_digest":"用于限速的登录名摘要，不存放原始输入。",
     "login_name":"明确登记的本地登录名。",
     "password_phc":"Argon2id加盐口令摘要，禁止回显。",
@@ -349,7 +353,7 @@ def render(source):
         conn = sqlite3.connect(Path(tmp) / "dictionary.db")
         conn.executescript(source)
         lines = ["# Co-Partner SQLite 数据字典（中文）", "",
-                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
+                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
         for name, desc in TABLE.items():
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
             lines += [f"## `{name}`", "", desc, "",
@@ -357,6 +361,8 @@ def render(source):
                       "|---|---|---|---|---|---|"]
             for _, field, typ, required, default, pk in conn.execute(f"PRAGMA table_info({name})"):
                 info = meaning(name, field)
+                if field=="singleton" and name=="oauth_configuration": info="固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。"
+                if field=="singleton" and name=="oauth_login_rate": info="固定1，持久全局登录限速窗口；不含签名密钥。"
                 matched = re.search(rf"\b{field}\s+IN\s*\((('[^']+'\s*,?\s*)+)\)", sql)
                 if matched:
                     values = re.findall(r"'([^']+)'", matched[1])

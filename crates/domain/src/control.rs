@@ -198,11 +198,57 @@ impl ControlDomain {
             .owner_preview(id)
             .await
     }
-    pub async fn oauth_enroll(&self, input: LocalNativeAccount) -> OAuthResult<String> {
+    pub async fn oauth_enroll(
+        &self,
+        input: LocalNativeAccount,
+    ) -> OAuthResult<NativeEnrollmentReceipt> {
         self.native_oauth
             .as_ref()
             .ok_or(OAuthError::TemporarilyUnavailable)?
             .enroll(input)
+            .await
+    }
+    pub async fn oauth_account_checkpoint(
+        &self,
+        login: &str,
+    ) -> OAuthResult<NativeCredentialCheckpoint> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .account_checkpoint(login)
+            .await
+    }
+    pub async fn oauth_account_preview(
+        &self,
+        login: &str,
+        recover: bool,
+    ) -> OAuthResult<NativeAccountPreview> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .account_preview(login, recover)
+            .await
+    }
+    pub async fn oauth_rotate_local(
+        &self,
+        input: LocalPasswordChange,
+    ) -> OAuthResult<NativeEnrollmentReceipt> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .rotate_local(input)
+            .await
+    }
+    pub async fn oauth_change_authenticated(
+        &self,
+        actor: &AuthContext,
+        current: String,
+        new: String,
+    ) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .change_authenticated(&actor.principal_id, current, new)
             .await
     }
     pub async fn oauth_register_client(

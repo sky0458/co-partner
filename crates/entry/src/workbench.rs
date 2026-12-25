@@ -67,6 +67,7 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     };
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
+        .route("/ui/account/password", post(change_password))
         .route("/ui/review/claim", post(human_review_claim))
         .route("/ui/review/renew", post(human_review_renew))
         .route("/ui/review/submit", post(human_review_submit))
@@ -79,6 +80,41 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(get(asset))
         .with_state(d))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: String,
+    new_password: String,
+}
+async fn change_password(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<PasswordChange>,
+) -> Response {
+    use co_partner_contracts::native_oauth::OAuthError;
+    // Only native bearer-authenticated HUMAN accounts, actual same-site Origin, and current
+    // password proof. No recovery request or recovery credential in HTTP.
+    if !d.http.service.native_oauth_enabled()
+        || auth.federated_credential.is_none()
+        || !from_site(&d, &h)
+        || !still_authorized(&d.http.service, &auth).await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let result = d
+        .http
+        .service
+        .oauth_change_authenticated(&auth.actor, cmd.current_password, cmd.new_password)
+        .await;
+    let status = match result {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(OAuthError::TemporarilyUnavailable) => StatusCode::TOO_MANY_REQUESTS,
+        Err(OAuthError::InvalidRequest) => StatusCode::BAD_REQUEST,
+        Err(_) => StatusCode::FORBIDDEN,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], status).into_response()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

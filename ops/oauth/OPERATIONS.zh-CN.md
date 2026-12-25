@@ -41,6 +41,21 @@ python3 local_owner_console.py --resource "$SITE/mcp" --client-id <console-id> -
 ```
 客户端用真实 OAuth 发现、PKCE 及动态本机端口回调，严格核 iss/state。调用写工具前展示参数并要求本人确认，退出时撤销授权；token 仅在本进程内存。持有真实 OWNER 的原成员权限，经正常 `co_partner_project_member_set` 使用当前 revision 批准新主体的具体项目角色；真实全局管理员另用 `co_partner_executor_register` 等依法定职责执行。禁止把真人 console、密码或 token 提供给代理、禁止猜测旧主人。对于独立 HUMAN 审核员可通过同一私有 TTY 使用 `oauth-enroll-human`（没有 admin/项目角色），由现有 OWNER 授予 REVIEWER，另由独立管理员登记人工审核能力。
 
+## 凭据自助变更、恢复与独立检查点
+
+- 初次真人登记/OWNER 绑定会在本人受保护交互终端**仅一次**显示高熵随机恢复凭据（256-bit）及非秘密随机 credential checkpoint。恢复凭据妥善私下保存（例如独立加密密码库）；绝不粘贴到聊天、命令参数、环境变量或过程日志。SQLite 仅存其 SHA-256 摘要，非可逆加密；密码仅 Argon2id PHC。所有数据库备份仍须加密、限权。凭据不进入自动化输出或普通日志。
+- 当前已登录的真实 HUMAN 可在工作台点击“修改密码”，输入当前及新口令，强制同站 Origin、本次 bearer、当前口令再次认证和持久限速。HTTP 绝不发放、显示或重置恢复凭据；原保存的独立恢复凭据仍有效。改密之后全部原 native 授权（包括本人此前授权的代理授权家族、尚未消费 code、access、refresh、活跃 WS）失效，须重新登录授权。其他真实授权者和机器凭据不受正常改密影响。旧 issuer/subject 与项目角色保持不变。
+- 本人本地完整旋转（同时换密码和高熵恢复凭据），或忘记/禁用后真实同一管理员/当前 OWNER 恢复：
+```sh
+"$BIN" oauth-change-password "$DB" <本人登录名>
+"$BIN" oauth-recover-login "$DB" <本人登录名>
+"$BIN" oauth-account-checkpoint "$DB" <本人登录名>
+```
+第一条真实当前口令重认证，不允许改其他账号；第二条要求独立已保存的恢复凭据，且该本人仍为既有 native admin 或当前实际项目 OWNER。先检查精确已登记身份和角色、确认该本人，再输入不回显的原独立恢复凭据与新口令；不接受任意 UUID、普通非OWNER复权或仅凭本地操作员声明。原子撤销原授权家族、更新 Argon2id/恢复摘要和单调代次；新恢复凭据只显示一次，旧值不能重复使用。任何主体、issuer/sub、原权限或 admin 标志均不得改动。缺恢复证明则不自动恢复。
+- 增量迁移 0013：先前 native 账户 recovery_digest NULL 不提供强行恢复；已启用且能证明原口令的本人应执行正常本地改密，建立首个独立恢复凭据和 checkpoint，历史角色不改。若原来无恢复凭据且已遗忘密码/禁用，须独立真实治理，不能靠 UUID、猜测账号或借用代理权限开启。现有 104 的 V3 不曾建立 native 账户。
+- 每次登记或改密/恢复都更新非秘密 credential checkpoint UUID 和单调 credential revision，并落审计。日常备份创建不执行失效命令，保留实际运行；在独立可信加密备份/审计记录中同时留存实际最新 checkpoint（正常 web 改密后也通过私有 TTY `oauth-account-checkpoint` 读取、保全真实最新记录）。锁住的恢复库不会提供其 checkpoint 供照抄。
+- 灾备恢复必须在隔离态先核对**恢复前独立可信最新**审计/credential checkpoint，而不是信任较旧备份本身。恢复命令默认锁住全部 native 账户，不复活旧密码或旧授权；恢复真实本人只输入真正从分别保全的最新记录取得的 checkpoint，程序要求与恢复库一致，再验证该本人独立恢复凭据。较旧备份早于有效轮换时，即使持有旧恢复凭据，也不能用最新 checkpoint 通过。缺最新可信见证、旧摘要与当前凭据不一致即保持锁定：选择最新已验证加密副本或由实际负责的独立治理重新确认，不从聊天猜测或凭本地 UUID 接管。普通非Owner的失效账号由真正OWNER在正常授权路径中重新核实、明确登记/授权；不恢复原隐藏权限。
+
 ## 3. Muse / Dot 独立客户端及标准协议
 
 核实真实产品版本、支持的 OAuth 客户类型、合法 redirect URI、client_id 预登记方法。MCP 允许预登记；本机不接受未知客户端、动态无限注册或未经核实的 CIMD URL 获取，不为猜测中的产品生成永久凭证。
@@ -72,7 +87,7 @@ python3 local_owner_console.py --resource "$SITE/mcp" --client-id <console-id> -
 ## 5. 一次切换及回退
 
 1. 正式维护前停旧写入，保存 V3 可重开的数据库一致性备份（SQLite Online Backup API，不拷贝活跃 WAL 的单独 db），完整校验 SHA、integrity_check/FK、角色、项目、Run/审核审计计数、旧程序及静态包/配置。私有文件 0600，目录 0700，加密限权。
-2. 已批准的同 SHA ARM64 候选先在另一个 loopback 端口和复制库演练 0008–0012 增量迁移、恢复、实际 TLS、WS/MCP、容量；不要误用本机模拟身份作为 Rui，旧路径原样验收。强制保持自动执行关。
+2. 已批准的同 SHA ARM64 候选先在另一个 loopback 端口和复制库演练 0008–0013 增量迁移、恢复、实际 TLS、WS/MCP、容量；不要误用本机模拟身份作为 Rui，旧路径原样验收。强制保持自动执行关。
 3. 同一批准窗口切换 18442 与静态包，可信 Pingap 内部转接；真人初始化/恢复其身份并使用真实客户端验收，分别测原 Dot、native Muse、native Dot、人工独审、41 个工具、并发及进度。未实际完成的现场项不得称通过。
-4. 切换前可完全恢复备份副本。接受新业务写入后不可盲目旧版覆盖恢复，应先冻结、备份新库、由有权人员审核对账及受控迁移。若恢复的是含 native OAuth 的备份，**不准先开放新入口或启动外部请求**；真人执行 `oauth-invalidate-grants DB` 并确认 `INVALIDATE ALL NATIVE GRANTS`，使所有历史 access/refresh/code/未完成授权失效，同时禁用所有非工作台客户端（包括机器凭据，避免较旧备份让撤销凭据复活）。独立核对最新已撤销账户、真实角色与审计，先禁用不再可信的恢复账户；之后仅可新登记已重新核实的客户端 ID，并由真人重新授权。原 V3 Dot 不受 native 失效操作影响。
+4. 切换前可完全恢复备份副本。接受新业务写入后不可盲目旧版覆盖恢复，应先冻结、备份新库、由有权人员审核对账及受控迁移。若恢复的是含 native OAuth 的备份，**不准先开放新入口或启动外部请求**；真人执行 `oauth-invalidate-grants DB` 并确认 `INVALIDATE ALL NATIVE GRANTS AND LOGINS`，使所有历史 access/refresh/code/未完成授权失效，同时锁住所有 native 登录并禁用所有非工作台客户端（包括机器凭据，避免较旧备份让撤销凭据复活）。独立核对最新已撤销账户、真实角色与审计，先禁用不再可信的恢复账户；之后仅可新登记已重新核实的客户端 ID，并由真人重新授权。原 V3 Dot 不受 native 失效操作影响。
 5. 新服务资源预算由真实 ARM64 上测量，不引入额外身份服务进程。云端 x86_64 资格证明与现场容量、真 Muse/Dot、Rui 决定是不同门禁。

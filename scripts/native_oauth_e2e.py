@@ -24,7 +24,8 @@ def port():
         return s.getsockname()[1]
 
 def main():
-    binary=str(Path(argparse.ArgumentParser().parse_known_args()[1][0]).resolve())
+    parser=argparse.ArgumentParser();parser.add_argument("binary");parser.add_argument("--credentials",action="store_true");args=parser.parse_args()
+    binary=str(Path(args.binary).resolve())
     assets=str(Path(__file__).resolve().parents[1]/"frontend-svelte/build")
     with tempfile.TemporaryDirectory(prefix="cp-native-oauth-") as tmp:
         root=Path(tmp)
@@ -46,12 +47,16 @@ def main():
             project=result["result"]["project"]["id"]
         pw="fixture-"+secrets.token_urlsafe(22)
         pw_admin="admin-"+secrets.token_urlsafe(22)
-        def tty(cmd, args, confirmation=None,password=None,expect_success=True):
+        def tty(cmd, args, confirmation=None,password=None,expect_success=True,proof=None,checkpoint=None):
             p=pexpect.spawn(binary,[cmd,db,*args],env=native,encoding="utf-8",timeout=45)
             try:
                 if confirmation:
                     p.expect_exact("Type exactly "+confirmation+" to confirm the inspected local action.")
                     p.sendline(confirmation)
+                if checkpoint:
+                    p.expect_exact("Latest independently verified credential checkpoint: ");p.sendline(checkpoint)
+                if proof:
+                    p.expect_exact(proof[0]);p.sendline(proof[1])
                 if password:
                     p.expect_exact("New account password (minimum 14 characters): ")
                     p.sendline(password)
@@ -62,6 +67,7 @@ def main():
                 p.close()
                 assert (p.exitstatus==0)==expect_success,(cmd,p.exitstatus)
                 assert password is None or password not in out
+                assert proof is None or proof[1] not in out
                 return out
             finally:
                 if p.isalive():p.terminate(force=True)
@@ -73,7 +79,7 @@ def main():
         aid=re.search(r"Principal UUID: ([0-9a-f-]{36})",admin_out).group(1)
         tty("oauth-enroll-admin",["notadmin","Duplicate administrator"],"ENROLL notadmin",pw_admin,expect_success=False)
         tty("oauth-recover-owner",[STRANGER,"stranger"],expect_success=False)
-        tty("oauth-recover-owner",[OWNER,"realowner"],f"BIND OWNER {OWNER} AS realowner",pw)
+        owner_out=tty("oauth-recover-owner",[OWNER,"realowner"],f"BIND OWNER {OWNER} AS realowner",pw)
         tty("oauth-recover-owner",[OWNER,"duplicate"],expect_success=False)
         tty("oauth-register-human-console",["owner-console","http://127.0.0.1:17170/callback",OWNER],"REGISTER HUMAN CONSOLE owner-console")
         tty("oauth-register-human-console",["admin-console","http://127.0.0.1:17171/callback",aid],"REGISTER HUMAN CONSOLE admin-console")
@@ -107,7 +113,7 @@ def main():
             r=h.request(method,path,**kw)
             if path=="/oauth/token" and r.status_code==200: timings.append(round((time.monotonic()-before)*1000,2))
             return r
-        def grant(cid,login,password,scope=MCP_SCOPE,redirect="http://127.0.0.1:18181/callback",check_bad=False):
+        def grant(cid,login,password,scope=MCP_SCOPE,redirect="http://127.0.0.1:18181/callback",check_bad=False,code_only=False,deny=False):
             verifier=secrets.token_urlsafe(32);state=secrets.token_urlsafe(32)
             challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
             data={"client_id":cid,"redirect_uri":redirect,"response_type":"code","resource":resource,"scope":scope,"state":state,"code_challenge":challenge,"code_challenge_method":"S256"}
@@ -130,10 +136,13 @@ def main():
             started=time.monotonic()
             r=h.post("/oauth/authorize",data={"csrf":csrf,"login":login,"password":password,"decision":"approve"},headers={"Origin":origin})
             login_timings.append(round((time.monotonic()-started)*1000,2))
+            if deny:
+                assert r.status_code==403,(cid,r.status_code);return None,None
             assert r.status_code==303,(cid,r.status_code)
             params=parse_qs(urlsplit(r.headers["location"]).query)
             assert params["state"]==[state] and params["iss"]==[origin] and len(params["code"])==1
             payload={"grant_type":"authorization_code","client_id":cid,"redirect_uri":redirect,"code":params["code"][0],"code_verifier":verifier,"resource":resource}
+            if code_only:return None,payload
             if check_bad:
                 assert h.post("/oauth/token",data={**payload,"code_verifier":secrets.token_urlsafe(32)}).status_code==400
                 assert h.post("/oauth/token",data={**payload,"resource":origin+"/other"}).status_code==400
@@ -158,6 +167,105 @@ def main():
             return jwt.encode({"iss":LEGACY_ISS,"aud":LEGACY_RESOURCE,"sub":"legacy-actual-owner","iat":now,"exp":now+300,"scope":MCP_SCOPE},old_key,algorithm="RS256",headers={"kid":"legacy","typ":"at+jwt"})
         def rotate(cid,t):
             return request("POST","/oauth/token",data={"grant_type":"refresh_token","client_id":cid,"refresh_token":t["refresh_token"],"resource":resource})
+        if args.credentials:
+            try:
+                def recovery_code(txt):
+                    return re.search(r"Recovery credential \(shown once on this private terminal; save separately\): ([\w-]{43})",txt).group(1)
+                def current_checkpoint(txt):
+                    return re.search(r"Credential checkpoint \(non-secret, retain in independently current audit\): ([0-9a-f-]{36})",txt).group(1)
+                owner_code=recovery_code(owner_out);owner_checkpoint=current_checkpoint(owner_out);admin_code=recovery_code(admin_out)
+                before=root/"old-account.sqlite";before.touch(mode=0o600)
+                with sqlite3.connect(db) as source,sqlite3.connect(before) as destination:source.backup(destination)
+                owner,_=grant("owner-console","realowner",pw,redirect="http://127.0.0.1:17172/callback")
+                admin,_=grant("admin-console","realadmin",pw_admin,scope=ADMIN_SCOPE,redirect="http://127.0.0.1:17173/callback")
+                agent,_=grant("synthetic-muse","realowner",pw)
+                _,unconsumed=grant("synthetic-dot","realowner",pw,code_only=True)
+                machine=request("POST","/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("synthetic-service",secret)).json()
+                headers={"Authorization":"Bearer "+owner["access_token"],"Origin":origin}
+                wrong=h.post("/ui/account/password",headers=headers,json={"current_password":"not-the-real-password","new_password":"fixture-new-password-long"})
+                assert wrong.status_code==403
+                cross=h.post("/ui/account/password",headers=headers,json={"current_password":pw,"new_password":"fixture-new-password-long","login":"realadmin"})
+                assert cross.status_code in (400,422)
+                assert rpc(owner["access_token"]).status_code==200
+                after_web="browser-"+secrets.token_urlsafe(24)
+                with sync_playwright() as play:
+                    browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={spki_hash}"],headless=True)
+                    page=browser.new_page(viewport={"width":1280,"height":900})
+                    page.goto(origin);page.get_by_role("button",name=re.compile("OAuth 登录")).click()
+                    page.get_by_label("登录名").fill("realowner");page.get_by_label("密码").fill(pw);page.get_by_role("button",name="本人同意并授权").click()
+                    page.get_by_role("button",name="修改密码",exact=True).wait_for(timeout=15000)
+                    other=browser.new_page(viewport={"width":1280,"height":900})
+                    closed=[]
+                    other.on("websocket",lambda ws:ws.on("close",lambda _:closed.append(True)))
+                    other.goto(origin);other.get_by_role("button",name=re.compile("OAuth 登录")).click()
+                    other.get_by_label("登录名").fill("realowner");other.get_by_label("密码").fill(pw);other.get_by_role("button",name="本人同意并授权").click()
+                    other.get_by_role("button",name="项目",exact=True).first.click()
+                    other.get_by_text("Real project owner",exact=False).first.wait_for(timeout=15000)
+                    page.get_by_role("button",name="修改密码",exact=True).click(timeout=15000)
+                    page.get_by_label("当前口令",exact=True).fill(pw);page.get_by_label("新口令",exact=True).fill(after_web);page.get_by_label("重复新口令",exact=True).fill(after_web)
+                    with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/account/password") as response:
+                        page.get_by_role("button",name="确认修改并退出").click()
+                    assert response.value.status==204
+                    page.get_by_role("button",name=re.compile("OAuth 登录")).wait_for(timeout=10000)
+                    other.get_by_role("button",name=re.compile("OAuth 登录")).wait_for(timeout=15000)
+                    assert closed, "other active native WSS was not closed after password rotation"
+                    browser.close()
+                # All sessions tied to this HUMAN, even a different agent client it authorized, are invalid.
+                for t in (owner,agent):assert rpc(t["access_token"]).status_code==401
+                assert rotate("owner-console",owner).status_code==400
+                assert h.post("/oauth/token",data=unconsumed).status_code==400
+                assert rpc(admin["access_token"]).status_code==200 and rpc(machine["access_token"]).status_code==200
+                assert rpc(old_token(),host="legacy-resource.example.invalid").status_code==200
+                changed,_=grant("owner-console","realowner",after_web,redirect="http://127.0.0.1:17172/callback")
+                tty_pw="local-"+secrets.token_urlsafe(24)
+                changed_tty=tty("oauth-change-password",["realowner"],"CHANGE PASSWORD realowner",tty_pw,proof=("Current account password: ",after_web))
+                code2=recovery_code(changed_tty);assert code2!=owner_code
+                assert rpc(changed["access_token"]).status_code==401
+                rec_pw="recovered-"+secrets.token_urlsafe(24)
+                # Old one-time recovery and another person's recovery must both be rejected.
+                tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",rec_pw,expect_success=False,proof=("Current one-time recovery credential: ",owner_code))
+                tty("oauth-disable-login",["realowner"],"DISABLE LOGIN realowner")
+                tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",rec_pw,expect_success=False,proof=("Current one-time recovery credential: ",admin_code))
+                recovered=tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",rec_pw,proof=("Current one-time recovery credential: ",code2))
+                assert recovery_code(recovered)!=code2
+                latest_checkpoint=current_checkpoint(recovered);assert latest_checkpoint!=owner_checkpoint
+                tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",rec_pw,expect_success=False,proof=("Current one-time recovery credential: ",code2))
+                final_owner,_=grant("owner-console","realowner",rec_pw,redirect="http://127.0.0.1:17172/callback")
+                assert tool(final_owner["access_token"],"co_partner_project_get",{"project_id":project})["ok"]
+                grant("owner-console","realowner",pw,redirect="http://127.0.0.1:17172/callback",deny=True)
+                assert rpc(admin["access_token"]).status_code==200
+                tty("oauth-disable-login",["realadmin"],"DISABLE LOGIN realadmin")
+                assert rpc(admin["access_token"]).status_code==401
+                new_admin="admin-rec-"+secrets.token_urlsafe(24)
+                recovered_admin=tty("oauth-recover-login",["realadmin"],f"RECOVER LOGIN realadmin FOR {aid}",new_admin,proof=("Current one-time recovery credential: ",admin_code))
+                assert recovery_code(recovered_admin)!=admin_code
+                final_admin,_=grant("admin-console","realadmin",new_admin,scope=ADMIN_SCOPE,redirect="http://127.0.0.1:17173/callback")
+                assert rpc(final_admin["access_token"]).status_code==200
+                assert rpc(final_owner["access_token"]).status_code==200 and rpc(machine["access_token"]).status_code==200
+                newcomer=tty("oauth-enroll-human",["nonowner","Non owner"],"ENROLL nonowner","fixture-new-human-password")
+                nonid=re.search(r"Principal UUID: ([0-9a-f-]{36})",newcomer).group(1)
+                tty("oauth-recover-login",["nonowner"],expect_success=False)
+                with sqlite3.connect(db) as c:
+                    assert c.execute("SELECT id,issuer,subject FROM principals WHERE id=?",(OWNER,)).fetchone()==(OWNER,LEGACY_ISS,"legacy-actual-owner")
+                    assert c.execute("SELECT role FROM project_members WHERE principal_id=? AND project_id=? AND revoked_at_ms IS NULL",(OWNER,project)).fetchone()==("OWNER",)
+                    assert c.execute("SELECT enabled,is_admin FROM oauth_accounts WHERE principal_id=?",(OWNER,)).fetchone()==(1,0)
+                    assert c.execute("SELECT enabled,is_admin FROM oauth_accounts WHERE principal_id=?",(aid,)).fetchone()==(1,1)
+                    assert c.execute("SELECT count(*) FROM oauth_admin_events WHERE event_name='ACCOUNT_RECOVERY'").fetchone()==(2,)
+                    assert c.execute("SELECT count(*) FROM oauth_admin_events WHERE event_name='PASSWORD_CHANGE'").fetchone()==(1,)
+                    assert c.execute("SELECT count(*) FROM oauth_admin_events WHERE event_name='PASSWORD_AND_RECOVERY_ROTATE'").fetchone()==(1,)
+                    assert all(len(x[0])==64 for x in c.execute("SELECT recovery_digest FROM oauth_accounts"))
+                # A genuine old consistent backup must not allow its superseded credential to
+                # be reactivated against the separately retained latest checkpoint.
+                db=str(before)
+                tty("oauth-invalidate-grants",[],"INVALIDATE ALL NATIVE GRANTS AND LOGINS")
+                tty("oauth-account-checkpoint",["realowner"],expect_success=False)
+                tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}","fixture-must-not-write-new-password",expect_success=False,proof=("Current one-time recovery credential: ",owner_code),checkpoint=latest_checkpoint)
+                with sqlite3.connect(db) as stale:
+                    assert stale.execute("SELECT enabled,restore_locked FROM oauth_accounts WHERE principal_id=?",(OWNER,)).fetchone()==(0,1)
+                print("PASS: actual authenticated browser password change, TTY normal rotation, disabled existing owner and admin recovery, wrong/cross-account/reused proofs rejected, non-owner refused, unchanged identity/roles/legacy and independent grants, active access+refresh+unconsumed codes and another live WSS revoked; historical backup locked and latest independent checkpoint rejects superseded recovery proof",flush=True)
+                return
+            finally:
+                h.close();proxy.shutdown();proxy.server_close();server.terminate();server.wait(timeout=10)
         try:
             metadata=h.get("/.well-known/oauth-authorization-server").json()
             assert metadata["issuer"]==origin and metadata["code_challenge_methods_supported"]==["S256"] and "oidc" not in metadata
@@ -331,15 +439,14 @@ def main():
             server,proxy,_=launch();h=httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=10,limits=httpx.Limits(max_keepalive_connections=0,max_connections=32))
             assert rpc(d2["access_token"]).status_code==401
             assert rpc(o).status_code==200
-            tty("oauth-invalidate-grants",[],"INVALIDATE ALL NATIVE GRANTS")
+            tty("oauth-invalidate-grants",[],"INVALIDATE ALL NATIVE GRANTS AND LOGINS")
             assert rpc(o).status_code==401
             assert rpc(old_token(),host="legacy-resource.example.invalid").status_code==200
             # Restore an actual older private backup, deliberately BEFORE re-exposing any
             # native endpoint. Invalidate grants & registrations using real local governance.
             h.close();proxy.shutdown();proxy.server_close();server.terminate();server.wait(timeout=10)
             db=str(backup)
-            tty("oauth-invalidate-grants",[],"INVALIDATE ALL NATIVE GRANTS")
-            tty("oauth-disable-login",["realadmin"],"DISABLE LOGIN realadmin")
+            tty("oauth-invalidate-grants",[],"INVALIDATE ALL NATIVE GRANTS AND LOGINS")
             for k in ["CO_PARTNER_OAUTH_ISSUER","CO_PARTNER_OAUTH_RESOURCE","CO_PARTNER_OAUTH_JWKS_FILE","CO_PARTNER_OAUTH_ADMIN_SUBJECTS"]:
                 server_env.pop(k,None)
             server_env["CO_PARTNER_NATIVE_ONLY"]="1"
@@ -347,7 +454,13 @@ def main():
             h=httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=10,limits=httpx.Limits(max_keepalive_connections=0,max_connections=32))
             assert rpc(d2["access_token"]).status_code==401
             assert h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("synthetic-service",secret)).status_code==401
-            again,_=grant("co-partner-workbench","realowner",pw,redirect=origin+"/oauth/callback")
+            grant("co-partner-workbench","realowner",pw,redirect=origin+"/oauth/callback",deny=True)
+            restore_proof=re.search(r"Recovery credential \(shown once on this private terminal; save separately\): ([\w-]{43})",owner_out).group(1)
+            restore_pw="restored-"+secrets.token_urlsafe(24)
+            restore_checkpoint=re.search(r"Credential checkpoint \(non-secret, retain in independently current audit\): ([0-9a-f-]{36})",owner_out).group(1)
+            tty("oauth-account-checkpoint",["realowner"],expect_success=False)
+            tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",restore_pw,proof=("Current one-time recovery credential: ",restore_proof),checkpoint=restore_checkpoint)
+            again,_=grant("co-partner-workbench","realowner",restore_pw,redirect=origin+"/oauth/callback")
             assert rpc(again["access_token"]).status_code==200
             assert rpc(old_token(),host="legacy-resource.example.invalid").status_code==403
             status=Path("/proc")/str(server.pid)/"status"

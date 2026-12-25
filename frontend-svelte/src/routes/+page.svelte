@@ -181,7 +181,50 @@
     desk.login(credential);
     logged = true;
   }
+  let passwordPanel = $state(false),
+    oldPassword = $state(""),
+    nextPassword = $state(""),
+    repeatPassword = $state(""),
+    passwordBusy = $state(false),
+    passwordNotice = $state("");
+  function clearPassword() {
+    passwordPanel = false;
+    oldPassword = "";
+    nextPassword = "";
+    repeatPassword = "";
+    passwordNotice = "";
+  }
+  async function changePassword() {
+    if (passwordBusy) return;
+    if (
+      nextPassword.length < 14 ||
+      nextPassword !== repeatPassword ||
+      nextPassword === oldPassword
+    ) {
+      passwordNotice = "新口令至少14个字符，须一致且与当前口令不同。";
+      return;
+    }
+    passwordBusy = true;
+    const current = oldPassword,
+      next = nextPassword;
+    oldPassword = "";
+    nextPassword = "";
+    repeatPassword = "";
+    try {
+      await desk.changePassword(current, next);
+      clearPassword();
+      signout();
+      oauthStatus =
+        "密码已变更，旧授权已撤销，请重新登录。本地保存的恢复凭据未改变。";
+    } catch (e) {
+      passwordNotice =
+        e instanceof Error ? e.message : "修改未确认，请重新登录核实。";
+    } finally {
+      passwordBusy = false;
+    }
+  }
   function signout() {
+    clearPassword();
     void oauthLogin.end().catch(() => {
       oauthStatus = "本页已退出；授权服务器未确认撤销，请在账户授权页核对。";
     });
@@ -508,7 +551,13 @@
         >{/if}<select class="appearance" aria-label="外观" bind:value={theme}
         >{#each appearance as m}<option value={m}>{modes[m]}</option
           >{/each}</select
-      >{#if isAuth}<button class="textbtn" onclick={signout}>退出</button>{/if}
+      >{#if isAuth}{#if oauthProfile && oauthProfile.issuer === oauthProfile.origin}<button
+            class="textbtn"
+            onclick={() => {
+              passwordPanel = !passwordPanel;
+              if (!passwordPanel) clearPassword();
+            }}>修改密码</button
+          >{/if}<button class="textbtn" onclick={signout}>退出</button>{/if}
     </header>
     <div class="body">
       <p class="eyebrow">研发控制台 <span> / </span> OBSERVER</p>
@@ -519,6 +568,54 @@
           : "查看你有权访问的" + names[nav] + "，选择一项筛选任务。"}
       </p>
 
+      {#if isAuth && passwordPanel}
+        <form
+          class="login"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void changePassword();
+          }}
+        >
+          <div>
+            <b>本人修改密码</b>
+            <p>
+              验证当前口令后撤销所有旧会话；恢复凭据在本机管理，不在网页展示。
+            </p>
+          </div>
+          <label
+            >当前口令<input
+              type="password"
+              autocomplete="current-password"
+              maxlength="256"
+              bind:value={oldPassword}
+              required
+            /></label
+          >
+          <label
+            >新口令<input
+              type="password"
+              autocomplete="new-password"
+              minlength="14"
+              maxlength="256"
+              bind:value={nextPassword}
+              required
+            /></label
+          >
+          <label
+            >重复新口令<input
+              type="password"
+              autocomplete="new-password"
+              minlength="14"
+              maxlength="256"
+              bind:value={repeatPassword}
+              required
+            /></label
+          >
+          <button type="submit" disabled={passwordBusy}>确认修改并退出</button
+          ><button type="button" onclick={clearPassword}>取消</button>
+          {#if passwordNotice}<span role="alert">{passwordNotice}</span>{/if}
+        </form>
+      {/if}
       {#if !isAuth && oauthProfile}
         <button
           onclick={() => {

@@ -102,3 +102,37 @@ pub struct OwnerBinding {
     pub subject: String,
     pub projects: Vec<String>,
 }
+/// Credential receipt: never Debug or Serialize; only genuine local TTY may display recovery.
+pub struct NativeEnrollmentReceipt {
+    pub principal_id: String,
+    pub recovery_code: Option<String>,
+    pub credential_checkpoint: String,
+}
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub struct NativeAccountPreview {
+    pub login: String,
+    pub principal_id: String,
+    pub display_name: String,
+    pub issuer: String,
+    pub subject: String,
+    pub projects: Vec<String>,
+    pub is_admin: bool,
+    pub enabled: bool,
+    pub recovery_configured: bool,
+    pub credential_revision: i64,
+    pub restore_locked: bool,
+}
+pub struct LocalPasswordChange {
+    pub expected: NativeAccountPreview,
+    pub proof: String,
+    pub new_password: String,
+    pub recovering: bool,
+    pub restore_checkpoint: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct NativeCredentialCheckpoint {
+    pub principal_id: String,
+    pub credential_revision: i64,
+    pub checkpoint: String,
+}
