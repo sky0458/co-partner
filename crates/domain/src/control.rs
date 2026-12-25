@@ -540,16 +540,18 @@ impl ControlDomain {
         }
         if let Some(git) = &self.git {
             let mut read = self.store.begin_read().await?;
-            let rows = read.workspace_retirements().await?;
+            let rows = read.workspace_retirements(now).await?;
             read.commit().await?;
-            for (proj, id, url, work_ref) in rows {
-                let status = if git.retire_workspace(&proj, &url, &work_ref).await.is_ok() {
-                    "RETIRED"
-                } else {
-                    "RETAINED"
-                };
+            for (proj, id, url, work_ref, attempts) in rows {
+                let result = git.retire_workspace(&proj, &url, &work_ref).await;
                 let mut t = self.store.begin_write().await?;
-                t.workspace_phase(&proj, &id, status, None).await?;
+                match result {
+                    Ok(()) => t.workspace_phase(&proj, &id, "RETIRED", None).await?,
+                    Err(e) if e.retryable => {
+                        t.workspace_cleanup_defer(&proj, &id, attempts, now).await?
+                    }
+                    Err(_) => t.workspace_phase(&proj, &id, "RETAINED", None).await?,
+                }
                 t.commit().await?;
             }
         }
@@ -4910,6 +4912,7 @@ impl ControlDomain {
         }
         let mut pre = self.store.begin_read().await?;
         authorize(&mut *pre, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *pre, actor, &input.project_id, &initial.run_id).await?;
         let project = pre
             .project(&input.project_id)
             .await?
@@ -5094,7 +5097,10 @@ impl ControlDomain {
         let mut tx = self.store.begin_write().await?;
         let still_authorized = authorize(&mut *tx, actor, &input.project_id, &["OWNER"])
             .await
-            .is_ok();
+            .is_ok()
+            && check_delivery_capabilities(&mut *tx, actor, &input.project_id, &initial.run_id)
+                .await
+                .is_ok();
         if !still_authorized && observed.is_none() {
             return Err(error(
                 ErrorCode::Forbidden,
@@ -7780,7 +7786,27 @@ async fn check_delivery_capabilities(
         .ok_or_else(deny)?;
     let actual: BTreeSet<String> =
         serde_json::from_str(&p.capabilities_json).map_err(|_| internal())?;
-    if needed.is_subset(&actual) {
+    let project_row = t.project(project).await?.ok_or_else(not_found)?;
+    let run_row = t.run_by_id(project, run).await?.ok_or_else(not_found)?;
+    let current = policy_dto(
+        &t.policy(project, project_row.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    let frozen = policy_dto(
+        &t.policy(project, run_row.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    if needed.is_subset(&actual)
+        && frozen.allowed_engines.contains(&p.engine)
+        && current.allowed_engines.contains(&p.engine)
+        && needed.iter().all(|cap| {
+            frozen.allowed_capabilities.contains(cap) && current.allowed_capabilities.contains(cap)
+        })
+    {
         Ok(())
     } else {
         Err(deny())

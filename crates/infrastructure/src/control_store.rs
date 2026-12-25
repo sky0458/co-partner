@@ -32,9 +32,17 @@ pub trait ControlTransaction: Send {
         phase: &str,
         path: Option<&str>,
     ) -> ControlResult<()>;
+    async fn workspace_cleanup_defer(
+        &mut self,
+        p: &str,
+        id: &str,
+        observed: i64,
+        now: i64,
+    ) -> ControlResult<()>;
     async fn workspace_retirements(
         &mut self,
-    ) -> ControlResult<Vec<(String, String, String, String)>>;
+        now: i64,
+    ) -> ControlResult<Vec<(String, String, String, String, i64)>>;
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)>;
     async fn observe(
         &mut self,
@@ -1072,10 +1080,24 @@ impl ControlTransaction for SqliteControlTransaction {
         }
         Ok(())
     }
+    async fn workspace_cleanup_defer(
+        &mut self,
+        p: &str,
+        id: &str,
+        observed: i64,
+        now: i64,
+    ) -> ControlResult<()> {
+        // Multiple processes can observe the same row; count each retry once.
+        let delay = 1000i64 << observed.clamp(0, 5);
+        sqlx::query("UPDATE executions SET workspace_cleanup_attempts=workspace_cleanup_attempts+1, workspace_cleanup_after_ms=?,workspace_phase=CASE WHEN workspace_cleanup_attempts>=5 THEN 'RETAINED' ELSE workspace_phase END WHERE project_id=? AND id=? AND workspace_cleanup_attempts=? AND workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING')")
+         .bind(now.saturating_add(delay)).bind(p).bind(id).bind(observed).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
     async fn workspace_retirements(
         &mut self,
-    ) -> ControlResult<Vec<(String, String, String, String)>> {
-        sqlx::query_as("SELECT e.project_id,e.id,json_extract(r.repository_base_json,'$.repository_url'),e.work_ref FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE e.workspace_phase IN ('PENDING','ACTIVE') AND e.state NOT IN ('LEASED','RUNNING') AND r.repository_base_json IS NOT NULL ORDER BY e.id LIMIT 32").fetch_all(&mut *self.tx).await.map_err(storage)
+        now: i64,
+    ) -> ControlResult<Vec<(String, String, String, String, i64)>> {
+        sqlx::query_as("SELECT e.project_id,e.id,json_extract(r.repository_base_json,'$.repository_url'),e.work_ref,e.workspace_cleanup_attempts FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE e.workspace_cleanup_after_ms<=? AND e.workspace_phase IN ('PENDING','ACTIVE') AND e.state NOT IN ('LEASED','RUNNING') AND r.repository_base_json IS NOT NULL ORDER BY e.workspace_cleanup_after_ms,e.id LIMIT 32").bind(now).fetch_all(&mut *self.tx).await.map_err(storage)
     }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
         sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)

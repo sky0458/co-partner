@@ -68,6 +68,7 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
         .route("/ui/review/claim", post(human_review_claim))
+        .route("/ui/review/renew", post(human_review_renew))
         .route("/ui/review/submit", post(human_review_submit))
         .route("/ui/review/evidence", post(human_review_evidence))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -141,6 +142,34 @@ async fn human_review_claim(
         }
         Err(e) => return business_failure(e),
     };
+    // A claim receipt is immutable. After a heartbeat/reload return the current deadline,
+    // not the initial receipt; an old fence never revives an ended execution.
+    let execution = match svc
+        .execution_get(
+            &auth.actor,
+            ExecutionGet {
+                project_id: cmd.project_id.clone(),
+                execution_id: assignment.execution.id.clone(),
+            },
+        )
+        .await
+    {
+        Ok(v)
+            if v.execution.actor_id == auth.actor.principal_id
+                && v.execution.fence == assignment.execution.fence
+                && active_review(&v.execution) =>
+        {
+            v.execution
+        }
+        Ok(_) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"EXECUTION_REVOKED","message":"审核租约不再有效。"})),
+            )
+                .into_response()
+        }
+        Err(e) => return business_failure(e),
+    };
     let query = EvidenceList {
         project_id: cmd.project_id,
         limit: Some(100),
@@ -155,7 +184,7 @@ async fn human_review_claim(
         Ok(v) => v,
         Err(e) => return business_failure(e),
     };
-    Json(json!({"execution":assignment.execution,"criteria":assignment.requirement_version.acceptance_criteria.iter().filter(|c|assignment.work_item.criterion_ids.contains(&c.id)).collect::<Vec<_>>(),"evidence":ev.items,"next_cursor":ev.next_cursor,"findings":assignment.unresolved_findings})).into_response()
+    Json(json!({"execution":execution,"criteria":assignment.requirement_version.acceptance_criteria.iter().filter(|c|assignment.work_item.criterion_ids.contains(&c.id)).collect::<Vec<_>>(),"evidence":ev.items,"next_cursor":ev.next_cursor,"findings":assignment.unresolved_findings})).into_response()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,11 +223,7 @@ async fn human_review_evidence(
         Ok(x) => x.execution,
         Err(e) => return business_failure(e),
     };
-    if ex.actor_id != auth.actor.principal_id
-        || ex.phase != WorkPhase::Review
-        || !matches!(ex.state, ExecutionState::Leased | ExecutionState::Running)
-        || ex.candidate_sha.is_none()
-    {
+    if ex.actor_id != auth.actor.principal_id || !active_review(&ex) || ex.candidate_sha.is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
     match service
@@ -218,6 +243,48 @@ async fn human_review_evidence(
         .await
     {
         Ok(v) => Json(v).into_response(),
+        Err(e) => business_failure(e),
+    }
+}
+fn active_review(ex: &co_partner_contracts::v1::Execution) -> bool {
+    use co_partner_contracts::v1::{ExecutionState, WorkPhase};
+    ex.phase == WorkPhase::Review
+        && matches!(ex.state, ExecutionState::Leased | ExecutionState::Running)
+        && chrono::DateTime::parse_from_rfc3339(&ex.lease_expires_at)
+            .is_ok_and(|d| d.timestamp_millis() > Utc::now().timestamp_millis())
+}
+async fn human_review_renew(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<co_partner_contracts::v1::ExecutionHeartbeat>,
+) -> Response {
+    use co_partner_contracts::v1::{ExecutionGet, WorkPhase};
+    if !from_site(&d, &h) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let svc = &d.http.service;
+    if let Err(e) = svc.check_human_reviewer(&auth.actor, &cmd.project_id).await {
+        return business_failure(e);
+    }
+    match svc
+        .execution_get(
+            &auth.actor,
+            ExecutionGet {
+                project_id: cmd.project_id.clone(),
+                execution_id: cmd.execution_id.clone(),
+            },
+        )
+        .await
+    {
+        Ok(v)
+            if v.execution.phase == WorkPhase::Review
+                && v.execution.actor_id == auth.actor.principal_id => {}
+        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(e) => return business_failure(e),
+    }
+    match svc.execution_heartbeat(&auth.actor, cmd).await {
+        Ok(v) => Json(v.result).into_response(),
         Err(e) => business_failure(e),
     }
 }

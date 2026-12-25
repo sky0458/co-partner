@@ -43,6 +43,8 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "workspace_cleanup_attempts":"结束执行的工作区清理临时故障计数，至多六次；超过后交人工检查。",
+    "workspace_cleanup_after_ms":"下一次允许清理的毫秒时间；幂等 CAS 与指数退避避免热循环。",
     "workspace_phase":"受管 Git 工作区状态：等待创建、已就绪、安全回收、保留待人工检查；历史执行为空。",
     "workspace_path":"服务端生成的实际执行路径，不接收客户端输入；清理后仅为审计历史。",
     "repository_base_json":"需求版本所选择、运行激活时冻结的受信仓库和完整分支；NULL 使用原项目默认。",
@@ -221,6 +223,7 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "idx_execution_worktree_next_cleanup": "按退避截止时刻索引已结束执行的待清理工作区，公平分页，不扫描活跃租约",
     "idx_execution_worktree_retirement":"按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。",
     "ix_project_page":"项目全局稳定创建时间与标识分页",
     "ix_principal_page":"认证主体创建时间与标识分页",

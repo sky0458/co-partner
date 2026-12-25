@@ -27,6 +27,7 @@ jobs:
         run: |
           cargo test --locked -p co-partner-domain --test durable_requirement scoped_multi_repository_claims_create_isolated_worktrees_and_conservatively_retire -- --exact
           python3 scripts/mcp_stdio_smoke.py target/debug/co-partner --human-browser
+          python3 scripts/mcp_stdio_smoke.py target/debug/co-partner --delivery-caps
       - name: Independently build V3 and migrate nonempty DB, then recover V3
         run: |
           old="$RUNNER_TEMP/cp-v3"; mkdir "$old"

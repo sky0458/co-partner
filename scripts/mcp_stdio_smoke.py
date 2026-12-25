@@ -94,11 +94,11 @@ def key(n): return "wire-test-"+str(n).zfill(20)
 
 def policy():
     return {
-        "allowed_engines":["test-engine","human-review"] if getattr(Client,"human_browser",False) else ["test-engine"],"allowed_capabilities":["develop","validate","review"],
+        "allowed_engines":["test-engine","human-review"] if getattr(Client,"human_browser",False) or getattr(Client,"delivery_caps",False) else ["test-engine"],"allowed_capabilities":["develop","validate","review"]+(["deliver"] if getattr(Client,"delivery_caps",False) else []),
         "allowed_paths":["**"],"max_parallel_executions":3,"max_attempts_per_phase":12 if Client.enable_local_merge or Client.extended_review else 8,
         "max_failed_attempts_per_item":10,
-        "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
-        "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
+        "lease":{"default_seconds":60 if getattr(Client,"human_browser",False) else 300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
+        "retry":{"base_seconds":1 if getattr(Client,"human_browser",False) else 10,"max_seconds":3 if getattr(Client,"human_browser",False) else 300,"max_reconciliation_seconds":1800},
         "validation":{"required":[{"check_key":"test","kind":"TEST","allowed_sources":["trusted-validator","trusted-secondary"]}]},
         "review":{"min_distinct_approvals":2,"blocking_severities":["BLOCKER","HIGH"],"independent":True},
         "delivery":{"allowed_modes":["MANUAL_ACCEPT","VERIFIED_MERGE"] if Client.enable_local_merge else ["MANUAL_ACCEPT"],"require_owner_authorization":True},
@@ -108,6 +108,7 @@ def policy():
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("binary")
+    parser.add_argument("--delivery-caps",action="store_true",help="Isolated real DELIVER policy revocation and legal regrant")
     parser.add_argument("--human-browser",action="store_true",help="Run the real browser review on isolated fixture identities only")
     parser.add_argument("--write-snapshot",action="store_true")
     parser.add_argument("--validate-schema",action="store_true")
@@ -121,6 +122,7 @@ def main():
     parser.add_argument("--expire-review",action="store_true")
     parser.add_argument("--validate-failure",action="store_true")
     args=parser.parse_args()
+    Client.delivery_caps=args.delivery_caps
     Client.human_browser=args.human_browser
     Client.extended_review=args.expire_review
     Client.enable_local_merge=args.verified_local_merge or args.external_gate_failure or args.external_cancel_effect or args.external_cancel_pending or args.external_crash_after_fact or args.external_concurrent_confirm
@@ -338,7 +340,13 @@ def main():
         with Client(binary,db,OWNER,git_config=(registration["repository_url"],str(repo))) as owner:
             third=owner.tool("co_partner_requirement_create",{**content,"idempotency_key":key(21),"external_ref":"wire-report"})
             assert third["ok"]
-            frozen=owner.tool("co_partner_requirement_activate",{"project_id":project,"idempotency_key":key(22),
+            override={}
+            if args.delivery_caps:
+                override={"plan":{"delivery_key":"anchor","items":[{"key":"anchor","title":"anchor","instructions":"implement","criterion_ids":["c1"],"depends_on":[],"required_capabilities":[],"phase_required_capabilities":{"DEVELOP":["develop"],"VALIDATE":["validate"],"REVIEW":["review"],"DELIVER":["deliver"]},"allowed_paths":["**"],"resource_keys":[]}]}}
+                with Client(binary,db,ADMIN,admin=True) as admin:
+                    grant=admin.tool("co_partner_executor_register",{"principal_id":OWNER,"idempotency_key":key(2100),"engine":"human-review","capabilities":["deliver"],"enabled":True,"reason":"synthetic distinct delivery owner"})
+                    assert grant["ok"],grant
+            frozen=owner.tool("co_partner_requirement_activate",{**override,"project_id":project,"idempotency_key":key(22),
                 "expected_revision":"1","requirement_id":third["result"]["requirement"]["id"],"version":"1","base_sha":base})
             assert frozen["ok"]
         with Client(binary,db,EXECUTOR,git_config=(registration["repository_url"],str(repo))) as worker:
@@ -561,6 +569,29 @@ def main():
             assert not owner.tool("co_partner_delivery_prepare",bad)["ok"]
             authorized=owner.tool("co_partner_delivery_prepare",prepare)
             assert authorized["ok"] and authorized["result"]["state"]=="AUTHORIZED",authorized
+            if args.delivery_caps:
+                def change(allow,k):
+                    cur=owner.tool("co_partner_project_get",{"project_id":project})["result"]
+                    pol=cur["policy"]["policy"]; pol["allowed_capabilities"]=[c for c in pol["allowed_capabilities"] if c!="deliver"]
+                    if allow:pol["allowed_capabilities"].append("deliver")
+                    result=owner.tool("co_partner_project_policy_update",{"project_id":project,"expected_revision":cur["project"]["revision"],"policy":pol,"idempotency_key":key(k),"reason":"synthetic delivery policy scope change"})
+                    assert result["ok"],result
+                change(False,2101)
+                replay=owner.tool("co_partner_delivery_prepare",prepare)
+                denied=owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(2102)})
+                assert all(not r["ok"] and r["error"]["code"]=="FORBIDDEN" for r in [replay,denied]),(replay,denied)
+                change(True,2103)
+                restored=owner.tool("co_partner_delivery_prepare",prepare)
+                assert restored==authorized,restored
+                cur=owner.tool("co_partner_project_get",{"project_id":project})["result"]; narrowed=cur["policy"]["policy"];narrowed["allowed_engines"]=["test-engine"]
+                assert owner.tool("co_partner_project_policy_update",{"project_id":project,"expected_revision":cur["project"]["revision"],"policy":narrowed,"idempotency_key":key(2104),"reason":"fixture disables delivery profile engine"})["ok"]
+                eg=owner.tool("co_partner_delivery_prepare",prepare)
+                assert not eg["ok"] and eg["error"]["code"]=="FORBIDDEN",eg
+                cur=owner.tool("co_partner_project_get",{"project_id":project})["result"]; renewed=cur["policy"]["policy"];renewed["allowed_engines"].append("human-review")
+                assert owner.tool("co_partner_project_policy_update",{"project_id":project,"expected_revision":cur["project"]["revision"],"policy":renewed,"idempotency_key":key(2105),"reason":"fixture reauthorizes exact engine"})["ok"]
+                assert owner.tool("co_partner_delivery_prepare",prepare)==authorized
+                print("PASS: actual delivery preparation; revoking current-project capability rejects original receipt and new attempt; legal regrant restores the same immutable receipt")
+                return
             assert owner.tool("co_partner_delivery_prepare",prepare)==authorized
             assert not owner.tool("co_partner_delivery_prepare",{**prepare,"idempotency_key":key(72)})["ok"]
             confirm={"project_id":project,"idempotency_key":key(71),"delivery_id":authorized["result"]["id"],"expected_revision":"1","outcome":"ACCEPTED","observed_sha":fixed_candidate,"evidence_ids":[healed_verify["result"]["id"]],"reason":"maintenance"}

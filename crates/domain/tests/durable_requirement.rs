@@ -2904,6 +2904,16 @@ async fn scoped_multi_repository_claims_create_isolated_worktrees_and_conservati
     d.requirement_cancel(&auth(OWNER, false), current(&b.run, 9141))
         .await
         .unwrap();
+    // Another process has the directory lock; do not permanently misclassify a busy clean tree.
+    let held = std::fs::File::open(repos[0].1.path()).unwrap();
+    held.try_lock().unwrap();
+    d.reap_expired().await.unwrap();
+    assert!(p0.exists());
+    assert!(p1.join("uncommitted.txt").exists());
+    drop(held);
+    d.reap_expired().await.unwrap();
+    assert!(p0.exists(), "bounded retry must obey backoff");
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     d.reap_expired().await.unwrap();
     assert!(!p0.exists());
     assert_eq!(

@@ -655,6 +655,8 @@ CREATE TABLE work_item_dependencies (
 | `reconciled_at_ms` | INTEGER | 是 | — | — | 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `workspace_phase` | TEXT | 是 | — | — | 受管 Git 工作区状态：等待创建、已就绪、安全回收、保留待人工检查；历史执行为空。 取值：`PENDING`=对账待完成；`ACTIVE`=运行已激活；`RETIRED`=工作区已安全回收（保留 Git 引用）；`RETAINED`=有未保存文件或归属不能核实，已保留待人工复核。 |
 | `workspace_path` | TEXT | 是 | — | — | 服务端生成的实际执行路径，不接收客户端输入；清理后仅为审计历史。 |
+| `workspace_cleanup_attempts` | INTEGER | 否 | 0 | — | 结束执行的工作区清理临时故障计数，至多六次；超过后交人工检查。 |
+| `workspace_cleanup_after_ms` | INTEGER | 否 | 0 | — | 下一次允许清理的毫秒时间；幂等 CAS 与指数退避避免热循环。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -713,7 +715,7 @@ CREATE TABLE executions (
     -- 字典：reconciled_by — 完成外部副作用核对的授权主体 UUID。
     reconciled_by TEXT REFERENCES principals(id),
     -- 字典：reconciled_at_ms — 完成外部对账时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    reconciled_at_ms INTEGER, workspace_phase TEXT CHECK(workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE','RETIRED','RETAINED')), workspace_path TEXT,
+    reconciled_at_ms INTEGER, workspace_phase TEXT CHECK(workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE','RETIRED','RETAINED')), workspace_path TEXT, workspace_cleanup_attempts INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_attempts BETWEEN 0 AND 6), workspace_cleanup_after_ms INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_after_ms>=0),
     UNIQUE (project_id,id),
     UNIQUE (project_id,work_item_id,id),
     UNIQUE (project_id,work_item_id,phase,attempt_no),
@@ -728,6 +730,8 @@ CREATE TABLE executions (
 ```
 
 **索引：**
+- `idx_execution_worktree_next_cleanup`：按退避截止时刻索引已结束执行的待清理工作区，公平分页，不扫描活跃租约。
+  `CREATE INDEX idx_execution_worktree_next_cleanup ON executions(workspace_cleanup_after_ms,id)     WHERE workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING')`
 - `idx_execution_worktree_retirement`：按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。。
   `CREATE INDEX idx_execution_worktree_retirement ON executions(workspace_phase,state,id) WHERE workspace_phase IN ('PENDING','ACTIVE')`
 - `ix_exec_project_actor`：按项目和执行主体查询状态历史。

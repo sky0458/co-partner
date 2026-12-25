@@ -1,3 +1,10 @@
+export class ReviewFailure extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 export type Row = { id: string; [key: string]: any };
 export type Meta = {
   total?: number;
@@ -215,7 +222,10 @@ type Slot = {
 export class LiveDesk {
   private token = "";
   /** Explicit human action only; keep the credential private and never follow redirects with it. */
-  async review(operation: "claim" | "submit" | "evidence", body: object) {
+  async review(
+    operation: "claim" | "submit" | "evidence" | "renew",
+    body: object,
+  ) {
     if (!this.token) throw new Error("请先登录");
     const epoch = this.epoch;
     const r = await fetch("/ui/review/" + operation, {
@@ -231,8 +241,18 @@ export class LiveDesk {
     });
     if (epoch !== this.epoch) throw new Error("登录身份已更换");
     const out = await r.json().catch(() => ({}));
+    if (epoch !== this.epoch) throw new Error("登录身份已更换");
     if (!r.ok)
-      throw new Error(
+      throw new ReviewFailure(
+        out.code ||
+          (
+            {
+              401: "AUTHENTICATION_REQUIRED",
+              403: "FORBIDDEN",
+              404: "NOT_FOUND",
+            } as Record<number, string>
+          )[r.status] ||
+          "HTTP_ERROR",
         out.code
           ? out.code + "：" + (out.message || "")
           : "审核请求失败：" + r.status,

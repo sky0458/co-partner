@@ -71,6 +71,14 @@ pub struct LocalGitManager {
 fn unverified() -> ControlError {
     ControlError{code:ErrorCode::EvidenceUnverified,message:"The trusted local Git checkout could not verify the requested repository, reference and commit.".into(),retryable:false,details:Default::default()}
 }
+fn git_temporarily_unavailable() -> ControlError {
+    ControlError {
+        code: ErrorCode::ServiceUnavailable,
+        message: "Trusted Git temporarily unavailable; no workspace was force-removed.".into(),
+        retryable: true,
+        details: Default::default(),
+    }
+}
 fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
@@ -180,7 +188,7 @@ impl LocalGitManager {
         command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let mut child = command.spawn().map_err(|_| unverified())?;
+        let mut child = command.spawn().map_err(|_| git_temporarily_unavailable())?;
         let mut stdout = child.stdout.take().ok_or_else(unverified)?.take(limit + 1);
         let mut stderr = child.stderr.take().ok_or_else(unverified)?.take(4097);
         let mut out = Vec::new();
@@ -193,8 +201,17 @@ impl LocalGitManager {
             )
         })
         .await
-        .map_err(|_| unverified())?
-        .map_err(|_| unverified())?;
+        .map_err(|_| git_temporarily_unavailable())?
+        .map_err(|_| git_temporarily_unavailable())?;
+        if !result.2.success() && err.len() <= 4096 {
+            let msg = String::from_utf8_lossy(&err);
+            if msg.contains("Unable to create")
+                && msg.contains(".lock")
+                && msg.contains("File exists")
+            {
+                return Err(git_temporarily_unavailable());
+            }
+        }
         if !result.2.success() || out.len() as u64 > limit || err.len() > 4096 {
             return Err(unverified());
         }

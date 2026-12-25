@@ -884,3 +884,10 @@ ALTER TABLE executions ADD COLUMN workspace_phase TEXT CHECK(workspace_phase IS 
 ALTER TABLE executions ADD COLUMN workspace_path TEXT;
 -- 字典：按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。
 CREATE INDEX idx_execution_worktree_retirement ON executions(workspace_phase,state,id) WHERE workspace_phase IN ('PENDING','ACTIVE');
+
+-- 有限重试只针对已结束执行上的临时故障；未知身份、脏工作区绝不删除。
+ALTER TABLE executions ADD COLUMN workspace_cleanup_attempts INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_attempts BETWEEN 0 AND 6);
+ALTER TABLE executions ADD COLUMN workspace_cleanup_after_ms INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_after_ms>=0);
+-- 字典：按退避截止时刻索引已结束执行的待清理工作区，公平分页，不扫描活跃租约
+CREATE INDEX idx_execution_worktree_next_cleanup ON executions(workspace_cleanup_after_ms,id)
+    WHERE workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING');

@@ -2,6 +2,8 @@
 
 import base64, hashlib, json, os, re, selectors, socket, socketserver, ssl, subprocess, threading, time
 from pathlib import Path
+from datetime import datetime, timezone
+from mcp_stdio_smoke import Client, OWNER, ADMIN, REVIEWER2, key as command_key
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -143,27 +145,19 @@ def exercise(
             page = browser.new_page()
             page.set_default_timeout(15000)
             page.goto(site)
-            page.get_by_label("访问令牌").fill(fixture_token("reviewer2"))
-            page.get_by_role("button", name="连接", exact=True).click()
-            page.get_by_placeholder("标题或外部引用").fill("wire-report")
-            page.locator("tr").filter(has_text=requirement[:8]).get_by_role(
-                "button", name="需求", exact=True
-            ).click()
-            sec = page.get_by_role("region", name="人工审核").filter(has_text=sha)
-            details = page.get_by_label("需求详情", exact=True)
-            # The new server orders actionable REVIEW items on the first detail page.
-            # Wait for the *new* subscription, not buttons from the previous empty/old snapshot.
-            details.locator("[data-fact-kind=requirement]").wait_for()
-            visible_items = details.locator("[data-fact-kind=item]").all_inner_texts()
-            if not sec.count():
-                print(
-                    "fixture selected first-page items",
-                    visible_items[:3],
-                    "regions",
-                    details.get_by_role("region").all_inner_texts()[:1],
-                    flush=True,
-                )
-            sec.get_by_text(sha, exact=True).wait_for()
+
+            def open_review():
+                page.get_by_label("访问令牌").fill(fixture_token("reviewer2"))
+                page.get_by_role("button", name="连接", exact=True).click()
+                page.get_by_placeholder("标题或外部引用").fill("wire-report")
+                page.locator("tr").filter(has_text=requirement[:8]).get_by_role(
+                    "button", name="需求", exact=True
+                ).click()
+                sec = page.get_by_role("region", name="人工审核").filter(has_text=sha)
+                sec.get_by_text(sha, exact=True).wait_for()
+                return sec
+
+            sec = open_review()
             with page.expect_response(
                 lambda r: r.url.endswith("/ui/review/claim")
             ) as claimed:
@@ -182,6 +176,141 @@ def exercise(
                 payload.get("criteria") and payload["execution"]["candidate_sha"] == sha
             ), ("incomplete assignment", list(payload))
 
+            def active_click(label, path):
+                with page.expect_response(
+                    lambda r: r.url.endswith("/ui/review/" + path)
+                ) as pending:
+                    sec.get_by_role("button", name=label).click()
+                return pending.value
+
+            def freshclaim():
+                with page.expect_response(
+                    lambda r: r.url.endswith("/ui/review/claim")
+                ) as pending:
+                    sec.get_by_role("button", name=re.compile("领取.*候选")).click()
+                return pending.value
+
+            def checked(response):
+                assert response.status == 200, (
+                    response.status,
+                    response.json().get("code"),
+                )
+                return response.json()
+
+            def admin_profile(enabled, revision, k):
+                with Client(binary, db, ADMIN, admin=True) as admin:
+                    reply = admin.tool(
+                        "co_partner_executor_register",
+                        {
+                            "principal_id": REVIEWER2,
+                            "idempotency_key": command_key(k),
+                            "expected_revision": str(revision),
+                            "engine": "human-review",
+                            "capabilities": ["review"],
+                            "enabled": enabled,
+                            "reason": "fixture profile lifecycle",
+                        },
+                    )
+                    assert reply["ok"], reply
+
+            def settle(exec, k):
+                with Client(binary, db, OWNER, evidence_root=records) as owner:
+                    item = owner.tool(
+                        "co_partner_work_item_get",
+                        {"project_id": project, "work_item_id": exec["work_item_id"]},
+                    )["result"]["work_item"]
+                    target = {
+                        "project_id": project,
+                        "work_item_id": item["id"],
+                        "run_id": item["run_id"],
+                        "execution_id": exec["id"],
+                        "candidate_epoch": exec["candidate_epoch"],
+                        "candidate_sha": sha,
+                    }
+                    stop = owner.tool(
+                        "co_partner_evidence_attest",
+                        {
+                            **target,
+                            "idempotency_key": command_key(k),
+                            "kind": "RECONCILIATION",
+                            "source": "MANUAL_ATTEST",
+                            "conclusion": "PASS",
+                            "source_check_ref": "STOPPED",
+                            "reason": "observed disposable reviewer stopped",
+                        },
+                    )
+                    assert stop["ok"], stop
+                    rec = owner.tool(
+                        "co_partner_execution_reconcile",
+                        {
+                            "project_id": project,
+                            "idempotency_key": command_key(k + 1),
+                            "execution_id": exec["id"],
+                            "outcome": "STOPPED",
+                            "evidence_ids": [stop["result"]["id"]],
+                            "reason": "independent disposable owner reconciliation",
+                        },
+                    )
+                    assert (
+                        rec["ok"]
+                        and rec["result"]["work_item"]["state"] == "RETRY_WAIT"
+                    ), rec
+                    delay = (
+                        datetime.fromisoformat(
+                            rec["result"]["work_item"]["available_at"]
+                        )
+                        - datetime.now(timezone.utc)
+                    ).total_seconds()
+                    if delay > 0:
+                        time.sleep(delay + 0.25)
+
+            first = payload["execution"]
+            renewed = checked(active_click("续期审核租约", "renew"))
+            assert renewed["id"] == first["id"] and int(renewed["heartbeat_seq"]) == 1
+            page.reload()
+            sec = open_review()
+            restored = checked(freshclaim())["execution"]
+            assert (
+                restored["id"] == first["id"]
+                and restored["heartbeat_seq"] == renewed["heartbeat_seq"]
+                and restored["lease_expires_at"] == renewed["lease_expires_at"]
+            )
+            admin_profile(False, 1, 2200)
+            refused = active_click("续期审核租约", "renew")
+            assert refused.status == 403, refused.status
+            assert freshclaim().status == 403
+            page.reload()
+            sec = open_review()
+            assert freshclaim().status == 403
+            admin_profile(True, 2, 2201)
+            assert freshclaim().status == 409
+            settle(first, 2202)
+            second = checked(freshclaim())["execution"]
+            assert second["id"] != first["id"] and int(second["fence"]) > int(
+                first["fence"]
+            )
+            page.wait_for_timeout(
+                max(
+                    0,
+                    (
+                        datetime.fromisoformat(second["lease_expires_at"])
+                        - datetime.now(timezone.utc)
+                    ).total_seconds()
+                    * 1000,
+                )
+                + 1000
+            )
+            sec.get_by_role("button", name="重新领取此候选").wait_for()
+            assert freshclaim().status == 409
+            settle(second, 2204)
+            third = checked(freshclaim())["execution"]
+            assert third["id"] != second["id"] and int(third["fence"]) > int(
+                second["fence"]
+            )
+            print(
+                "PASS: same browser tab renew/reload, revoked reviewer rejected before and after reload, no self-reconciliation, actual 60s expiry and two independently reconciled new fences",
+                flush=True,
+            )
             sec.locator("fieldset select").first.select_option("PASS")
             checks = sec.locator("fieldset input[type=checkbox]")
             assert checks.count() > 0

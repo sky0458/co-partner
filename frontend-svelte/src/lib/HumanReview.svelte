@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { LiveDesk } from "./live";
+  import { ReviewFailure, type LiveDesk } from "./live";
   let {
     desk,
     project,
@@ -20,8 +20,12 @@
   let resolved = $state<string[]>([]);
   // Only the idempotency UUID is persisted in this tab; it is not a credential.
   // The server revalidates the authenticated principal and fence on every replay.
+  const keyName = () => "cp:human-review:" + project + ":" + item + ":" + sha;
+  let retry = $state(false),
+    renewKey = "",
+    renewSeq = "";
   function claimKey() {
-    const key = "cp:human-review:" + project + ":" + item + ":" + sha;
+    const key = keyName();
     let id = sessionStorage.getItem(key);
     if (!id) {
       id = crypto.randomUUID();
@@ -33,6 +37,81 @@
     decisionKey = "";
   function err(e: unknown) {
     return e instanceof Error ? e.message : "审核操作失败";
+  }
+  function discardLease() {
+    sessionStorage.removeItem(keyName());
+    assignment = null;
+    retry = true;
+    perCriterion = {};
+    resolved = [];
+    reason = "";
+    problem = "";
+    choice = "";
+    severity = "HIGH";
+    previous = "";
+    decisionKey = "";
+    renewKey = "";
+    renewSeq = "";
+  }
+  function fail(e: unknown) {
+    if (
+      e instanceof ReviewFailure &&
+      [
+        "LEASE_EXPIRED",
+        "EXECUTION_REVOKED",
+        "STALE_FENCE",
+        "FORBIDDEN",
+        "AUTHENTICATION_REQUIRED",
+        "NOT_FOUND",
+        "NOT_CLAIMED",
+        "RECONCILIATION_REQUIRED",
+        "CANDIDATE_MISMATCH",
+      ].includes(e.code)
+    ) {
+      discardLease();
+      notice = err(e) + "；恢复资格或完成独立对账后，可重新领取。";
+    } else {
+      notice = err(e);
+    }
+  }
+  $effect(() => {
+    const expiry = assignment?.execution?.lease_expires_at;
+    if (!expiry || complete || busy) return;
+    const id = setTimeout(
+      () => {
+        discardLease();
+        notice = "审核租约已到期，旧表单失效。完成独立对账后可重新领取。";
+      },
+      Math.max(0, Date.parse(expiry) - Date.now()),
+    );
+    return () => clearTimeout(id);
+  });
+  async function renew() {
+    if (!assignment || busy || complete) return;
+    const ex = assignment.execution;
+    busy = true;
+    try {
+      const seq = (BigInt(ex.heartbeat_seq) + 1n).toString();
+      if (renewSeq !== seq) {
+        renewKey = crypto.randomUUID();
+        renewSeq = seq;
+      }
+      const updated = await desk.review("renew", {
+        project_id: project,
+        execution_id: ex.id,
+        fence: ex.fence,
+        heartbeat_seq: seq,
+        idempotency_key: renewKey,
+      });
+      if (assignment?.execution.id === updated.id) {
+        assignment.execution = updated;
+        notice = "审核租约已续期。";
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy = false;
+    }
   }
   async function claim() {
     if (busy || complete) return;
@@ -51,7 +130,7 @@
       );
       assignment = r;
     } catch (e) {
-      notice = err(e);
+      fail(e);
     } finally {
       busy = false;
     }
@@ -74,7 +153,7 @@
       assignment.evidence = page.items;
       assignment.next_cursor = page.next_cursor;
     } catch (e) {
-      notice = err(e);
+      fail(e);
     } finally {
       busy = false;
     }
@@ -149,7 +228,7 @@
         (out.review?.id ?? "已提交") +
         "。实际阶段以工作台进度为准。";
     } catch (e) {
-      notice = err(e);
+      fail(e);
     } finally {
       busy = false;
     }
@@ -159,12 +238,13 @@
 <section aria-label="人工审核" class="review">
   <p><strong>独立人工审核</strong> · 候选 <code>{sha}</code></p>
   {#if !assignment}<button disabled={busy || complete} onclick={claim}
-      >领取此候选并查看证据</button
+      >{retry ? "重新领取此候选" : "领取此候选并查看证据"}</button
     >
   {:else if !complete}<small
       >租约到期：{assignment.execution
         .lease_expires_at}；提交后会重新核验权限和候选。</small
     >
+    <button disabled={busy} onclick={renew}>续期审核租约</button>
     {#if assignment.next_cursor}<button disabled={busy} onclick={more}
         >下一页证据（保留当前勾选）</button
       >{/if}

@@ -162,7 +162,10 @@ impl Entry {
     fn host_lock(&self) -> ControlResult<fs::File> {
         root(&self.root)?;
         let file = fs::File::open(&self.root).map_err(|_| unverified())?;
-        file.try_lock().map_err(|_| unverified())?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => git_temporarily_unavailable(),
+            _ => unverified(),
+        })?;
         Ok(file)
     }
 }
