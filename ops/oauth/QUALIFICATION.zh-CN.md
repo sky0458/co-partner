@@ -1,18 +1,16 @@
-# 三项统一候选：验收证据及边界
+# 原生 OAuth / 并发 Worktree / 独立阶段与人工审核：资格说明
 
-**基线**：d1311fd2184073d7b75b2c07f04b54a8d90f22d5。以下是本次联合开发工作树的本地验证结果，不是 GitHub CI、独立 Review 或 104 部署结果。源码和部署工件的完整 Git SHA 应从交付清单读取。
+以用户批准一次交付的三个需求为准；原 V3 d1311fd、先前 a5da159 已有功能保留。新版本不增加独立服务或数据库。以 Git SHA 与工件 SHA256SUMS 为准。
 
-| 范围 | 实测与结果 | 未证明 |
-|---|---|---|
-| OAuth + 工作台 | 官方 Keycloak 26.8.4，以真实 HTTPS 表单完成工作台及两个独立测试客户端 S256 登录；错误 verifier 被拒，续期轮换、独立撤销、另一个客户端仍能读任务。Chromium 从真实授权页返回工作台，通过真实 WSS 看到已登记项目并注销。未生成永久 bearer。 | 真实 Muse 产品/版本/授权支持、实际 Dot OAuth 及真实内部 DNS/Pingap/WSS 尚未验收。 |
-| V3 老入口 | 独立旧 RSA/issuer/resource 按原方式 initialize/list/call；41 工具、82 输入/输出契约；并行 32 个 HTTP 请求、16 工作者；拒绝错误 Origin/Host、错票/过期/越权。 | 新版本未升级到现有 104 实例；不能宣称实际 Dot 已在候选上工作。 |
-| worktree 与能力隔离 | 建立真实 SHA-1 和 SHA-256 本地仓、多需求、多分支、重复认领、不同 worktree、基线前移拒绝、脏/含忽略文件的目录保留。真实文件锁忙时先保留并持久化退避，解锁后重新核验才回收。两个租约真实到期、旧 fence 被拒、干净目录回收；未强推、未自动合并。 | 生产受信仓、项目范围、独占目录由部署者登记验证。 |
-| 人工审核 | 真实 Chromium 访问原生工作台，独立的测试人工身份核对并提交精确候选、证据和理由；另一独立进程再次读取同一 review ID、候选 SHA。租约续期/刷新回读、撤权被拒、实际 60 秒过期及独立证据对账后旧标签页重新领取（必须新 fence）均实测。业务逻辑拒绝自行审核。DELIVER 同时核验冻结能力、项目现行能力/引擎和执行身份；撤权后旧回执和新请求均拒绝，合法恢复后不篡改原回执。 | 测试操作者不代表 Rui；真正人员须以受控身份亲自审核，不能代签。 |
-| 迁移与恢复 | 由独立构建的真实 V3 生成非空数据库。迁移 0008–0011 前后比较 28 张旧表、18 行数据的全部旧列值；SQLite integrity / FK 正常。备份恢复后用原 V3 查询同一需求。 | 仅新实例无新写入时允许用切换前副本恢复；已有新业务数据须对账。 |
-| 软件回归 | Rust workspace 61 通过、0 失败；Clippy 严格检查；Svelte/TypeScript 检查、测试和静态构建通过。真实 V3 原工作台大快照、撤权、重连及宽分片复测（帧最大 305834 字节，峰值 RSS 117300 KiB）。 | 压测是隔离环境。CI 和现场结果须单独记录。 |
+## 可复跑门禁
+- `cargo test --locked --workspace`、fmt、严格 Clippy、四层架构门禁、中文数据库字典与真实迁移。
+- `scripts/native_oauth_e2e.py`：隔离真实 SQLite、TTY 初始化/口令、独立 owner/角色、TLS 发现、实际标准 OAuth 授权、客户端与资源绑定、错误 PKCE/CSRF、独立刷新撤销与并发重放、原 V3 RSA 入口；真正 Chromium 工作台授权与 WSS；官方 MCP SDK 接入和独立令牌；重启恢复及明确备份授权失效。依赖仅在测试环境，不安装至正式服务。
+- `scripts/migrate_v3_e2e.py`：独立 V3 程序生成非空库，经 0008–0012 保全全部旧表旧列值，然后从一致性副本恢复原 V3。
+- `scripts/mcp_stdio_smoke.py --validate-schema / --human-browser / --delivery-caps`、`scripts/mcp_http_smoke.py`、`scripts/observer_browser_e2e.py`、`scripts/mcp_concurrent_reaper.py`：41 工具、旧协议、原 UI/WSS、角色/租约/工作树及真实独立人工审查合成测试。
 
-## 实测环境和复跑
+所有真实账号/证书只在临时测试库生成，测试本人不是 Rui。实际现有部署、Pingap 证书及路由、真正 Muse/Dot 产品支持、真人 OWNER 的真实身份和决策、ARM64 现场容量与正式切换并不由这些测试代替。独立张飞审核与最终工件、现场验收结果另列。
 
-- Linux x86_64，临时 TLS CA、独立数据库和测试身份，无生产密钥。一次未优化 Keycloak 冷启动 37.27 秒；进程累计 CPU 47.25 秒（包含登录及 Chromium 验证）；RSS 501176 KiB，峰值 527272 KiB；三个真实授权交换中位 168.04 毫秒、旋转刷新中位 20.49 毫秒。后续修复候选复跑冷启动 34.53 秒，RSS/峰值 518348 KiB，累计 CPU 37.72 秒，三次登录交换中位 101.78 毫秒、刷新中位 24.29 毫秒。这些是小样本，不是 104 ARM64 的 SLA 或容量承诺。
-- 构建与端到端命令见 [.github/workflows/integrated-qualification.yml](../../.github/workflows/integrated-qualification.yml)。全套用的是真 Git、SQLite、TLS、Keycloak、Chromium；账号和数据全部临时创建。运行时不需要 Python。
-- 生产前还需独立审阅本候选、同 SHA 工件，按照[部署与回退](OPERATIONS.zh-CN.md)核实真实角色/资源和容量；分别完成原 Dot 与新客户端现场验证。服务仍只接受手动请求，不新增定时执行。
+## 已实测的候选证据（非现场）
+- 隔离云 x86_64 Debug 本机完整流程通过：真实 TTY 初次管理员与已存在 OWNER 合法绑定、老 RSA/JWKS 独立、标准发现、PKCE/CSRF/resource/redirect 负例；官方 MCP SDK 1.29.0 自动 OAuth 发现/登录/41工具、原生 Chromium 工作台登录/WSS/退出；旋转和并发重放、独立撤销、admin scope 缩小、慢请求撤销后不泄露数据；真实旧备份恢复前授权失效、机器秘密不可复活、纯原生启动无需旧密钥。
+- x86_64 调试构建一次实际全流程（测试 Chromium、TLS bridge、同时编译其他工件）：冷启动 508.86ms，单 Rust 进程全流程峰值 163892KiB、累计 CPU 5.92s；授权表单口令核验样本 538–774ms、成功 token 样本约 8–58ms；重启后 RSS/HWM 56240KiB。并发 16 个真正 TLS 请求全部 200，临时 TLS bridge 端到端尾部约 1.09s，包含其排队与握手，**不代表104上的延迟SLA**。没有 JVM/额外身份进程。
+- 真 V3 非空库迁移 0008–0012：旧 28 表 18 行全部旧列值完整、SQLite integrity/FK 正常、从备份用原版重新查询成功。

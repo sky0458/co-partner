@@ -234,15 +234,22 @@ impl ServerHandler for McpHandler {
         let actor = if let Some(identity) = self.identity.as_ref() {
             identity.request_context()
         } else {
-            _context
+            let authorization = _context
                 .extensions
                 .get::<axum::http::request::Parts>()
                 .and_then(|parts| parts.extensions.get::<HttpAuthorization>())
-                .filter(|authorization| authorization.expires_at > Utc::now().timestamp())
-                .map(|authorization| authorization.actor.clone())
                 .ok_or_else(|| {
                     ErrorData::invalid_request("Authenticated HTTP request context required.", None)
-                })?
+                })?;
+            // Recheck after body parsing: a revoked token cannot wait with a partial request
+            // and begin a new business operation after authorization has been withdrawn.
+            if !authorization_current(&self.service, authorization).await {
+                return Err(ErrorData::invalid_request(
+                    "HTTP authorization is no longer current.",
+                    None,
+                ));
+            }
+            authorization.actor.clone()
         };
         if request.request_state.is_some() || request.input_responses.is_some() {
             return Err(ErrorData::invalid_params(
@@ -454,6 +461,7 @@ impl ServerHandler for McpHandler {
 /// only; a deployment-owned TLS reverse proxy is required for external clients.
 /// Public issuer keys are supplied by the operator (no caller-provided URLs/JWKs).
 pub(crate) struct HttpConfig {
+    legacy_enabled: bool,
     bind: std::net::SocketAddr,
     issuer: String,
     resource: String,
@@ -496,6 +504,48 @@ impl HttpConfig {
             return Err(
                 "HTTP listener must bind loopback behind a trusted TLS reverse proxy.".into(),
             );
+        }
+        // Fresh installations can explicitly choose native-only, without inventing legacy JWKS.
+        // Never infer this mode from missing or partial legacy configuration.
+        match env::var("CO_PARTNER_NATIVE_ONLY").as_deref() {
+            Ok("1") => {
+                if [
+                    "CO_PARTNER_OAUTH_ISSUER",
+                    "CO_PARTNER_OAUTH_RESOURCE",
+                    "CO_PARTNER_OAUTH_JWKS_FILE",
+                    "CO_PARTNER_OAUTH_ADMIN_SUBJECTS",
+                    "CO_PARTNER_FEDERATED_PROFILE",
+                ]
+                .iter()
+                .any(|k| env::var_os(k).is_some())
+                {
+                    return Err(
+                        "Native-only mode rejects legacy or external federation configuration."
+                            .into(),
+                    );
+                }
+                let origin = env::var("CO_PARTNER_NATIVE_OAUTH_ORIGIN").map_err(|_| reject())?;
+                let url = url::Url::parse(&origin).map_err(|_| reject())?;
+                if url.scheme() != "https"
+                    || url.host_str().is_none()
+                    || url.origin().ascii_serialization() != origin
+                {
+                    return Err(reject());
+                }
+                return Ok(Self {
+                    legacy_enabled: false,
+                    bind,
+                    issuer: origin.clone(),
+                    resource: format!("{origin}/mcp"),
+                    host: url.host_str().ok_or_else(reject)?.into(),
+                    origin: origin.clone(),
+                    metadata_uri: format!("{origin}/.well-known/oauth-protected-resource/mcp"),
+                    keys: Default::default(),
+                    admin_subjects: Default::default(),
+                });
+            }
+            Ok("0") | Err(&env::VarError::NotPresent) => {}
+            _ => return Err(reject()),
         }
         let issuer = env::var("CO_PARTNER_OAUTH_ISSUER").map_err(|_| reject())?;
         let resource = env::var("CO_PARTNER_OAUTH_RESOURCE").map_err(|_| reject())?;
@@ -591,6 +641,7 @@ impl HttpConfig {
             return Err(reject());
         }
         Ok(Self {
+            legacy_enabled: true,
             bind,
             issuer,
             resource,
@@ -604,7 +655,10 @@ impl HttpConfig {
 
     fn claims(&self, token: &str) -> Result<AccessClaims, AuthFailure> {
         use jsonwebtoken::{Algorithm, Validation};
-        if token.is_empty() || token.len() > 8192 || token.bytes().any(|b| b.is_ascii_whitespace())
+        if !self.legacy_enabled
+            || token.is_empty()
+            || token.len() > 8192
+            || token.bytes().any(|b| b.is_ascii_whitespace())
         {
             return Err(AuthFailure::Invalid);
         }
@@ -727,6 +781,20 @@ struct HttpState {
     >,
 }
 
+async fn authorization_current(service: &ControlService, auth: &HttpAuthorization) -> bool {
+    if auth.expires_at <= Utc::now().timestamp() {
+        return false;
+    }
+    if let Some(token) = &auth.federated_credential {
+        service.federated_auth(token).await.is_ok_and(|(a, e)| {
+            a.principal_id == auth.actor.principal_id
+                && a.global_admin == auth.actor.global_admin
+                && e == auth.expires_at
+        })
+    } else {
+        true
+    }
+}
 fn external_lane(h: &axum::http::HeaderMap, state: &HttpState) -> Result<bool, ()> {
     use axum::http::header::{HOST, ORIGIN};
     if h.get_all(HOST).iter().count() != 1 {
@@ -748,6 +816,9 @@ fn external_lane(h: &axum::http::HeaderMap, state: &HttpState) -> Result<bool, (
         .service
         .federated_profile()
         .is_some_and(|p| p.origin == rendered);
+    if !external && !state.config.legacy_enabled {
+        return Err(());
+    }
     let legacy = url::Url::parse(&state.config.origin)
         .map_err(|_| ())?
         .origin()
@@ -900,6 +971,8 @@ async fn authenticate_http(
     }
 }
 
+#[path = "native_oauth_http.rs"]
+mod native_oauth_http;
 #[path = "workbench.rs"]
 mod workbench;
 pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> Result<(), String> {
@@ -931,13 +1004,17 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
             .origin()
             .ascii_serialization(),
     ];
+    if !config.legacy_enabled && !service.native_oauth_enabled() {
+        return Err("Native-only startup requires initialized native OAuth.".into());
+    }
     if let Some(p) = service.federated_profile() {
-        if p.issuer == config.issuer
-            || p.origin
-                == url::Url::parse(&config.origin)
-                    .map_err(|_| "Invalid origin")?
-                    .origin()
-                    .ascii_serialization()
+        if config.legacy_enabled
+            && (p.issuer == config.issuer
+                || p.origin
+                    == url::Url::parse(&config.origin)
+                        .map_err(|_| "Invalid origin")?
+                        .origin()
+                        .ascii_serialization())
         {
             return Err("Federated and legacy trust domains must be separate.".into());
         }
@@ -967,7 +1044,7 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
         async move {
             use axum::response::IntoResponse;
             match external_lane(&host,&ms) {
-            Ok(true)=>{let p=ms.service.federated_profile().expect("configured lane"); Json(serde_json::json!({"resource":p.resource,"authorization_servers":[p.issuer],"scopes_supported":["co-partner:mcp"],"bearer_methods_supported":["header"]})).into_response()},
+            Ok(true)=>{let p=ms.service.federated_profile().expect("configured lane"); Json(serde_json::json!({"resource":p.resource,"authorization_servers":[p.issuer],"scopes_supported":["co-partner:mcp","co-partner:admin"],"bearer_methods_supported":["header"]})).into_response()},
             Ok(false)=>Json(serde_json::json!({"resource":ms.config.resource,"authorization_servers":[ms.config.issuer],"scopes_supported":["co-partner:mcp","co-partner:admin"],"bearer_methods_supported":["header"]})).into_response(),
             Err(())=>axum::http::StatusCode::FORBIDDEN.into_response()
         }
@@ -993,6 +1070,11 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
         ))
         .route("/.well-known/oauth-protected-resource/mcp", get(meta))
         .route("/ui/oauth", get(oauth));
+    let app = if service.native_oauth_enabled() {
+        app.merge(native_oauth_http::routes(state.clone()))
+    } else {
+        app
+    };
     let app = if let Some(path) = std::env::var_os("CO_PARTNER_WORKBENCH_ASSETS") {
         app.merge(workbench::routes(state, path.into())?)
     } else {

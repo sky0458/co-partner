@@ -43,3 +43,5 @@ pub enum RequirementError {
 pub mod v1;
 
 pub mod observer;
+
+pub mod native_oauth;

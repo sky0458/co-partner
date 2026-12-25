@@ -16,11 +16,13 @@ schemars = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws", "form", "query"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 tower = { version = "0.5", features = ["limit", "util"] }
 
 url = "2"
 base64 = "0.22"
+rpassword = "7"
+zeroize = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = {version = "1", features = ["process"]}

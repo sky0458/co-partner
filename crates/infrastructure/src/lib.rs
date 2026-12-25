@@ -50,3 +50,6 @@ pub use oauth_provider::OAuthProvider;
 
 #[cfg(target_os = "linux")]
 pub use git_manager::LocalGitRegistry;
+
+mod native_oauth;
+pub use native_oauth::NativeOAuth;

@@ -1,35 +1,78 @@
-# CP-01 / CP-02 / CP-03：同一候选的配置、验收与回退
+# Co-Partner 原生 OAuth、并发工作树与独立审核：配置、验收、回退
 
-适用范围：V3 d1311fd2184073d7b75b2c07f04b54a8d90f22d5 上的统一改动。此文不是发布批准；云端演练不等于 104 或真实 Muse/Dot/真人审核验收。程序集不提供自签通行凭证，不发行永久 bearer，不自动认领、合并或执行任务。
+本版本基于 V3 d1311fd / 联合候选 a5da159，三项一次交付。授权服务器、资源服务器、业务、静态工作台都在同一 Rust 进程和 SQLite 中；不安装 Keycloak、其他身份提供服务、JVM、额外数据库、Python 服务或定时任务。老 V3 Dot 的 RSA/JWKS 资源入口保持独立并兼容。
 
-## 一、确认真正的身份提供方和客户端
-优先使用家庭环境已管理、能提供 RFC 7662 与 RFC 7009 的成熟授权服务器。确认真实 Muse 的产品、版本、client 类型、合法回调、是否支持 RFC 8707、S256 PKCE、刷新及撤销；用同样方式确认实际 Dot。二者采用**不同** client ID、主体、授权与会话，不能把测试客户端替换为产品名称来充数。无适配证明则保持原接入，记录该项未通过。只有真实产品明确支持时才独立登记机密 Client Credentials 客户端；它代表服务主体，不代表真人，通常不发 refresh token。人工审核一律为 HUMAN。
+## 1. 正式部署前的受控配置
 
-本仓库提供 Keycloak 空 realm 模板作为一种选项，不是另一套 OAuth 服务。在**空的新环境**由管理员运行 `python3 ops/oauth/keycloak_realm.py --site https://<真实私有工作台域名[:端口]>` 查看并导入配置；模板不含用户、密码和任何项目授权。不要把模板导入同名运行中 realm；变更现有 IdP 走其管理员控制台与备份流程。
-- HTTPS、confidential introspection client（client ID 与完整资源 URI 一致）、精确 HTTP-origin/回调、S256、公有客户端无 secret、禁止 password / implicit grant、access 5 分钟、refresh 旋转且旧值不可再用。不得给工作台/代理配置动态任意回调。为 Muse/Dot 单独注册真实回调，不能复用示例工作台地址；定制角色/范围由该 IdP 管理。
-- 默认只发 `co-partner:mcp`；维护身份确有需要时，由独立 IdP 管理员仅对获准的 HUMAN 客户端和人员配置 `co-partner:admin`。签发此范围**不等于**项目 OWNER。普通工作台不会申请该范围。
-- 服务注册的 issuer 与 introspection endpoint 同源。授权方需在 introspection 答复提供 active、iss、唯一精确 aud、sub、client_id、scope、iat、exp、Bearer 类型。ASCII 大小写/斜线一致；不允许同一 sub 同时绑定两个 client 以避免身份混用。Keycloak 要求内省调用方位于 audience，所以模板的保密客户端 ID 就是该资源 URI，而不是放开 audience 校验；通过标准 subject mapper 输出 sub。
-- 操作员通过 IdP 管理面独立核实已经存在的人员/服务主体的不可变 sub，选择一个合法 UUID；本机 `provision-human` / `provision-executor` 由受控服务操作员执行：顺序参数为绝对数据库路径、UUID、合法 issuer、核实过的 sub、显示名，要求 `CO_PARTNER_LOCAL_OPERATOR=1` 和受保护操作系统账户。只登记身份，不授予项目成员资格。不可用聊天昵称或令牌中的未经验证值冒充上述核实。
-- 对**既有**项目，由既有独立且有权的真实 OWNER，通过授权身份正常调用 `co_partner_project_member_set`，带当前 revision，只授予批准的项目/职责。登记审核员另由独立 HUMAN 管理员登记 human-review 执行资料。初始项目只能经正规管理员 `co_partner_project_register` 指定已登记且独立的真实项目 OWNER。若当前无法确认任何负责的管理员或 OWNER，先由实际部署管理人恢复其正规 IdP/账户；停止写入，不借令牌、不直接改 SQLite、不自我提权。
-- 身份密钥由 IdP 托管；Co-Partner 仅使用范围最小的内省凭据文件（0600），不保存 AS 签名密钥、用户密码或 refresh token。运维日志只允许错误类别，不记录 Authorization、密码、票据或 OAuth callback 查询串。
+- 现有系统继续监听 104 的 `127.0.0.1:18442`，18441 与现有生产容器不动。Pingap 保留私有 HTTPS、准确 Host/Origin、WSS Upgrade 与 WebSocket 子协议；禁止通过转发头构造身份，禁止公开后端端口。
+- 使用真实独立 HTTPS origin（例如用户批准的私有域名与实际端口），以 `CO_PARTNER_NATIVE_OAUTH_ORIGIN=https://<真实域名[:端口]>` 配置；不含末尾斜杠，资源为同 origin 的 `/mcp`，授权签发方即此 origin。原 V3 的 `CO_PARTNER_OAUTH_ISSUER` / `RESOURCE` / `JWKS_FILE` / 原管理员子集配置原样保留。两套资源、issuer 和入口不可相同，也不会相互回退。
+- 新安装确实无旧入口时显式 `CO_PARTNER_NATIVE_ONLY=1`，并且不设任何旧 RSA/JWKS 或外部 federation 配置，无需伪造旧密钥。默认仍要求完整旧配置以防误伤。上个候选的外部 federation 适配仅为源码兼容，默认禁用；`CO_PARTNER_FEDERATED_PROFILE` 与内置配置互斥。正式本次**不启用外部配置**。
+- 数据库目录及实际文件沿用私有 0700/0600，禁止共享账户与不可信读写。TLS 只终止于信任的本机反代；防止 HTTP 降级、Cache、Callback 查询串、Authorization/Set-Cookie、表单 body 及 OAuth 响应秘密进入反代日志。所有操作只在实际管理员被授权的终端进行，不能让代理、后台任务或第三方替代真人。
 
-## 二、两个入口并存，一次部署
-保留旧 V3 Dot 的完整 CO_PARTNER_OAUTH_RESOURCE、ISSUER、JWKS、可信主机/Origin 配置和项目 READER 权限。不要替换其 audience；同一进程只接受两组不同且精确的 HTTPS origin，不在两种身份间回退。新域名由已有 Pingap 私有转接；后端 104 仍只监听 127.0.0.1:18442，18441 不动。Pingap 要保留核准的 Host、浏览器 Origin、WSS Upgrade 与 WebSocket 子协议，只允许两个明确的虚拟主机，不能用 X-Forwarded-* 构造身份或接受任意外部来源。旧客户端的原有私有链路保持原状。基础配置示例（全部为占位，不是生产可用参数）：
-```json
-{"issuer":"https://idp.example.invalid/realms/family","resource":"https://work.example.invalid:8443/mcp","introspection_endpoint":"https://idp.example.invalid/realms/family/protocol/openid-connect/token/introspect","introspection_client_id":"https://work.example.invalid:8443/mcp","introspection_secret_file":"/etc/co-partner/secure/introspection","workbench_client_id":"co-partner-workbench","clients":{"co-partner-workbench":{"kind":"HUMAN","subjects":["<independently-verified-reviewer-sub>"]},"<registered-Muse-client>":{"kind":"EXECUTOR","subjects":["<distinct-muse-sub>"]},"<registered-Dot-client>":{"kind":"EXECUTOR","subjects":["<distinct-dot-sub>"]}}}
+## 2. 真实本人首次初始化、恢复现有 OWNER（无 OWNER_TOKEN 死循环）
+
+先在停写且已备份的私有**复制库**演示。使用真实服务账户/受控 OS 操作员与同一真实配置（包括现有受信 Git 与资源注册配置），手动打开私有交互终端。以下用 `$BIN` 与 `$DB` 表示两个实际绝对路径，`$SITE` 为已核实 origin。仅由真人执行：
+
+```sh
+export CO_PARTNER_LOCAL_OPERATOR=1
+export CO_PARTNER_NATIVE_OAUTH_ORIGIN="$SITE"
+"$BIN" oauth-init "$DB"
+"$BIN" oauth-enroll-admin "$DB" <管理员登录名> <真实姓名或显示名>
 ```
-绝对路径指向此配置（CO_PARTNER_FEDERATED_PROFILE）；非公有 CA 另加 ca_pem_file，证书链与 SAN 必须正确。预注册 HUMAN 的 admin_subjects 仅在独立审核通过后可配置，默认空。在内省服务故障时新通道拒绝请求，不回退为旧信任。已开 WSS 再校验；UI bearer 仅存内存，PKCE 临时状态单次使用后清理。工作台必须位于真正的 HTTPS 上，静态文件由同一 Rust 服务提供。
 
-如需新设 Keycloak：单节点仅供小规模试点。104 ARM64 必须独立确认镜像 manifest 含 linux/arm64，按官方上游非变更镜像摘要固定版本及供应链；正常生产模式、独立服务账户、宿主内部网络、TLS/固定 hostname、受限管理入口、单独的持久 PostgreSQL 数据库、健康检查和恢复过的数据库备份，绝不用 dev-mem。云端 x86_64 单机三次登录的小样本**不是** ARM64 容量证明。起点建议另外预留至少 1 GiB 封顶/约 2 vCPU 给授权服务，另计数据库、内核可用空间、更新/备份和现有12容器；部署前在104只读核实 CPU/内存/磁盘实际余量，按压力测量调整，不足则复用既有 IdP 或另机。不要搬迁测试 realm/账号、替换家庭现有 IdP、开放公网管理端口。
+1. 首次初始化要求精确确认 `INITIALIZE NATIVE OAUTH`，固定 issuer、创建内置公开浏览器客户端；无默认密码、默认管理员或自动授权。
+2. 真实系统所有者交互确认 `ENROLL <登录名>` 并私下输入两遍自选长口令，不回显，禁止写入命令行、环境变量或聊天。Argon2id（m=19456KiB,t=2,p=1）随机盐摘要持久化。第一次独立管理员登记返回不可变 UUID；重复管理员创建拒绝。此身份仅有明确的全局管理职责，**没有任何旧项目 OWNER 成员权**。
+3. 如实际旧 OWNER 的合法 OAuth 凭据不存在，由真实系统所有者先在授权环境只读核验既有真人 UUID、显示名、issuer/sub、真实人员对应关系及已存在 OWNER 成员清单；未知、非真人、非 OWNER 或无法确认即停止。不要从聊天昵称猜测身份。
+```sh
+"$BIN" oauth-recover-owner "$DB" <已核验的原OWNER-UUID> <本人的新本地登录名>
+```
+此时程序显示真实旧身份、当前项目名单并等待本人精确输入 `BIND OWNER <UUID> AS <登录名>`，随后在本机不回显地设置本人专属密码。提交前再次验证完整身份与成员集合的快照。仅多绑定一个 native 认证手段，原 issuer/sub、UUID、项目角色、历史与权限均不修改；不自动提升 admin；不允许覆盖任何已有登录绑定。此入口没有 HTTP/MCP 暴露、拒绝非 TTY，依赖受保护操作系统权威、真实操作员和本人合法身份核验。审计含 UUID、操作类型和时间，不含密码、令牌。无法独立确认身份时不以此代签。
+4. 真人专用本地 console（不是给代理的客户端）：
+```sh
+"$BIN" oauth-register-human-console "$DB" <唯一console-id> http://127.0.0.1:17170/callback <本人UUID>
+```
+本人确认客户端及回调。已登记、已启用的 HUMAN 同时为授权者/主体，不能绑定给其他人。标准本机回调允许仅端口变化、主机/路径完全相同。使用任何合法支持预登记与 S256 的本机 MCP 客户端；也提供可选的 `local_owner_console.py`（用户客户端，需要 Python MCP SDK 1.29.0，并非服务运行依赖）。运行时通过浏览器本人登录授权，不复制 token：
+```sh
+# 在该真人的本机专用 Python 环境安装官方 MCP SDK（不要在服务实例安装）
+python3 -m pip install 'mcp==1.29.0'
+python3 local_owner_console.py --resource "$SITE/mcp" --client-id <console-id>
+# 受信 HUMAN 管理员才可以自行显式指定 --admin；OWNER 本人无需 --admin
+python3 local_owner_console.py --resource "$SITE/mcp" --client-id <console-id> --tool co_partner_project_member_set --args-file <本人审阅的本机JSON>
+```
+客户端用真实 OAuth 发现、PKCE 及动态本机端口回调，严格核 iss/state。调用写工具前展示参数并要求本人确认，退出时撤销授权；token 仅在本进程内存。持有真实 OWNER 的原成员权限，经正常 `co_partner_project_member_set` 使用当前 revision 批准新主体的具体项目角色；真实全局管理员另用 `co_partner_executor_register` 等依法定职责执行。禁止把真人 console、密码或 token 提供给代理、禁止猜测旧主人。对于独立 HUMAN 审核员可通过同一私有 TTY 使用 `oauth-enroll-human`（没有 admin/项目角色），由现有 OWNER 授予 REVIEWER，另由独立管理员登记人工审核能力。
 
-2026-12-25 的 104 只读预检：总内存 3794 MiB、可用 1209 MiB、swap 已用 628 MiB、load 约 3.1，已有 12 个容器。**不建议在原机直接混部 Keycloak 与数据库**；优先受控的独立节点。若选择同机，须另行在 ARM64 隔离资源配额和真实负载下验证峰值、交换、冷启、重启、续期与旧服务延迟，再决定。轻量替代也须满足完整协议；例如 Rauthy [该版本的内省结构](https://github.com/sebadob/rauthy/blob/6b51df0/src/api_types/src/oidc.rs) 尚不能证明提供此资源端要求的 iss/token_type，不能把缺省字段当作通过。Kanidm [官方 stable 内省实现](https://kanidm.github.io/kanidm/stable/rustdoc/src/kanidmd_lib/idm/oauth2.rs.html#2920-2933) 的用户活动令牌将 aud 和 client_id 都取当前 client ID；与这里所需的多客户端共用同一精确资源 URI 不同。不允许为兼容而共享客户端身份。
+## 3. Muse / Dot 独立客户端及标准协议
 
-## 三、仓库与人工审核
-CO_PARTNER_GIT_REGISTRY 指向权限受控的 JSON 数组。每条记录包含 repository_url、checkout、workspace_root、projects（批准的项目 UUID 列表）。每仓有独占私有 checkout 和独占空 worktree 根；使用真实标准绝对路径、0700、同服务账号、目录不重叠；先通过现有受信发布流程取得源仓及目标分支，不接收请求提供的路径、协议或任意远端。源不新鲜时先经正常 Git 流程同步；分支头与激活 SHA 不符须重新核实，绝不静默改基线。需求冻结 repo/ref/SHA；每次有效新领取服务端另建分支和目录；同一幂等请求沿用原租约，取消/到期只收已核验且干净的目录，未跟踪或被忽略的数据也保留，不删 branch，不自动 merge/push。暂时锁忙或 Git 服务不可用时，最多尝试六次，按 1、2、4、8、16 秒持久退避；超过上限、脏目录或未知身份均保留给运维核实。
-工作台 WS 读取任务、精确 SHA、进度与归属。具备真实项目职责且独立的 HUMAN 对 REVIEW 候选：领取 → 核实 SHA、逐项证据 → 主动选择通过或退回并填写理由 → 提交后回读。仅有 REVIEW 标签不是授权。既有冻结 Run 默认保留旧策略，不重写历史；新 Run 可逐阶段冻结能力，领取、重试、心跳和操作重新核验。
+核实真实产品版本、支持的 OAuth 客户类型、合法 redirect URI、client_id 预登记方法。MCP 允许预登记；本机不接受未知客户端、动态无限注册或未经核实的 CIMD URL 获取，不为猜测中的产品生成永久凭证。
 
-## 四、一次验收与回退
-1. 在正式变更窗口确认无进行中的旧应答/租约写入，停旧写入入口；用 SQLite Online Backup API（或 sqlite3 .backup）做一致性副本，保留 V3 程序、静态包、配置和启动方法。备份与恢复文件由服务账号在 0700 目录内以 0600 预创建，避免工具默认 0644 被拒，且避免瞬时暴露。不要只复制活跃 WAL 的 .db 文件。记录文件 SHA、PRAGMA integrity_check/foreign_key_check、项目/版本/Run/审核/审计计数；备份加密、限权。
-2. 先在独立复制库和不同 loopback 端口运行**同 SHA**服务+前端；保持自动执行关闭，执行权限/并发/迁移/完整真客户端检查。V3→新库迁移为增量 0008–0011；为旧任务保留 NULL/默认行为，不能反过来让 V3 在新 schema 写入。已存在历史不得重写。
-3. 在批准的同一窗口切换 18442，Pingap 仍私有。验证旧 Dot 不变、新 Muse/Dot 各自登录/刷新/任务查询/隔离撤销，WS 真实 UI、两仓/多分支、本人完整独立审核、健康/41工具/审计/无自动调度。真实人类只做自己的决定，不照抄示例、不由代理签批。未经人类确认不宣称这些验收完成。
-4. 若尚未开放新写入，立即停新实例并用已核验 V3 备份副本和同版本程序切回原端点。若已接受新业务写入，先冻结并备份**新**库和审计，再逐项对账/采用前向修复或经授权的数据迁移；禁止直接覆盖恢复造成丢失。确认旧 Dot 服务健康；单独撤回新 Pingap/IdP 客户端配置，不撤销原 Dot 访问。
+独立 EXECUTOR 由受控操作员为真实产品创建普通身份（现有本机 `provision-executor`，使用 native issuer 并由真实 OWNER 授予项目角色）。每客户端有独立 actor，不继承真人权限：
+```sh
+"$BIN" provision-executor "$DB" <新的唯一EXECUTOR-UUID> "$SITE" <真实独立产品subject> <真实产品显示名>
+"$BIN" oauth-register-public "$DB" <独立client-id> <准确redirect-uri> <已登记真人授权者UUID> <EXECUTOR-UUID>
+# 若产品明确要求机密授权码客户端：
+"$BIN" oauth-register-confidential "$DB" <独立client-id> <准确redirect-uri> <真人UUID> <EXECUTOR-UUID>
+# 若真正是无人值守且能安全保管秘密：
+"$BIN" oauth-register-service "$DB" <独立服务ID> <EXECUTOR-UUID>
+```
+实际本机命令要求精确确认。机密客户端随机高熵 secret 仅在本人私有终端展示一次，安全保存，禁止日志/聊天/配置提交；库仅保存 SHA-256。机器 grant 使用标准 client_secret_basic/post + client_credentials，短期 access，无 refresh，不代表真人。公开/机密 interactive 客户端授权者在浏览器明确确认；发放的主体是独立 EXECUTOR，不可能因真人授权者是管理员而获得其 admin/OWNER 或人工审批资格。实际权限始终由项目成员、阶段能力与冻结/当前策略控制。
+
+- RFC 9728 资源元数据 `GET /.well-known/oauth-protected-resource/mcp`（401 challenge 含 resource_metadata 和 scope）。
+- RFC 8414 `GET /.well-known/oauth-authorization-server`，RFC 9207 authorization response `iss`；不声称 OIDC ID Token 或 OpenID discovery。
+- `/oauth/authorize` 只允许登记 client_id、精确 URI、code + S256 PKCE + state + 精确 RFC 8707 resource；本人浏览器明示授权，短期一次性 cookie/CSRF，防跨站及 iframe，限制请求和 Argon2 并发。
+- `POST /oauth/token` x-www-form-urlencoded authorization_code / refresh_token / 允许的 client_credentials。授权码 60 秒；access 300 秒，refresh 闲置 30 天、授权绝对 180 天，旋转后旧 access 停止、旧 refresh 或 code 被重放则事务性销毁该家族，不影响另一客户端；不扩大 scope。刷新同样指定精确 resource。
+- `POST /oauth/revoke` RFC 7009。已登记客户端可撤销自己授权，已失效/不存在令牌幂等，不撤销其他独立客户端。RFC 7662 的在线资源端判断在同一 Rust 进程内部执行，不额外暴露公开内省接口；MCP/HTTP/WS 均重验授权和当前角色。
+- 本人私有管理 `oauth-disable-client DB CLIENT` 只撤销指定客户端所有家族、不可恢复旧 secret；须新 ID 正常登记。必要时 `oauth-disable-login DB LOGIN` 原生登录失效/授权撤销，不修改任何旧角色或旧凭据。必须先确认另有合法本人管理员/OWNER 恢复路径，不得禁用唯一可用身份或冒充。
+- 请核对真实客户端是否兼容；在标准支持尚未知时只标注未验收，保留当前 Dot 原连接。不要替用户人工审阅或自动调度、领取、派发。
+
+## 4. 并行工作树和人工审核
+
+`CO_PARTNER_GIT_REGISTRY` 为受控 JSON，记录 repository_url、checkout、workspace_root、projects（明确的项目 UUID）。每个受信仓独立私有 checkout 和专用空根（0700），目录不重叠；禁止外部请求任意决定路径、协议、仓。需求冻结授权 repo/ref/SHA；每次有效领取服务端独立分支及目录，幂等重试使用原租约。基线变动拒绝；取消/过期只回收通过身份和干净检查的目录，不删除分支或自动 merge/push。脏目录、忽略数据或未知身份安全保留；暂时锁忙最多六次，1/2/4/8/16 秒退避后保留。
+工作台 WS 查任务、准确进度及 SHA。真实独立 HUMAN 对 REVIEW 候选亲自领取、检查证据、在租约内主动选择通过/退回、填写理由、提交并回读；续期或过期后须合规对账才能再领。DEVELOP/VALIDATE/REVIEW/DELIVER 冻结各阶段能力，并在活跃策略变动、撤销、再领、心跳和操作中复核。历史不改写。
+
+## 5. 一次切换及回退
+
+1. 正式维护前停旧写入，保存 V3 可重开的数据库一致性备份（SQLite Online Backup API，不拷贝活跃 WAL 的单独 db），完整校验 SHA、integrity_check/FK、角色、项目、Run/审核审计计数、旧程序及静态包/配置。私有文件 0600，目录 0700，加密限权。
+2. 已批准的同 SHA ARM64 候选先在另一个 loopback 端口和复制库演练 0008–0012 增量迁移、恢复、实际 TLS、WS/MCP、容量；不要误用本机模拟身份作为 Rui，旧路径原样验收。强制保持自动执行关。
+3. 同一批准窗口切换 18442 与静态包，可信 Pingap 内部转接；真人初始化/恢复其身份并使用真实客户端验收，分别测原 Dot、native Muse、native Dot、人工独审、41 个工具、并发及进度。未实际完成的现场项不得称通过。
+4. 切换前可完全恢复备份副本。接受新业务写入后不可盲目旧版覆盖恢复，应先冻结、备份新库、由有权人员审核对账及受控迁移。若恢复的是含 native OAuth 的备份，**不准先开放新入口或启动外部请求**；真人执行 `oauth-invalidate-grants DB` 并确认 `INVALIDATE ALL NATIVE GRANTS`，使所有历史 access/refresh/code/未完成授权失效，同时禁用所有非工作台客户端（包括机器凭据，避免较旧备份让撤销凭据复活）。独立核对最新已撤销账户、真实角色与审计，先禁用不再可信的恢复账户；之后仅可新登记已重新核实的客户端 ID，并由真人重新授权。原 V3 Dot 不受 native 失效操作影响。
+5. 新服务资源预算由真实 ARM64 上测量，不引入额外身份服务进程。云端 x86_64 资格证明与现场容量、真 Muse/Dot、Rui 决定是不同门禁。

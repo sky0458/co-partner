@@ -21,7 +21,7 @@ jobs:
       - name: Activate throwaway test tooling (no deployed credentials)
         run: |
           python3 -m venv "$RUNNER_TEMP/cp-python"
-          "$RUNNER_TEMP/cp-python/bin/pip" install requests==2.32.5 playwright==1.62.0 jsonschema==4.26.0 PyJWT==2.13.0 cryptography==50.0.0
+          "$RUNNER_TEMP/cp-python/bin/pip" install requests==2.32.5 playwright==1.62.0 jsonschema==4.26.0 PyJWT==2.13.0 cryptography==50.0.0 httpx==0.28.1 pexpect==4.9.0 mcp==1.29.0
           echo "$RUNNER_TEMP/cp-python/bin" >> "$GITHUB_PATH"
       - name: Genuine Git isolation and native Chromium human review
         run: |
@@ -34,12 +34,5 @@ jobs:
           git archive d1311fd2184073d7b75b2c07f04b54a8d90f22d5 | tar -x -C "$old"
           (cd "$old" && CARGO_TARGET_DIR="$RUNNER_TEMP/cp-v3-target" cargo build --locked -p co-partner-bootstrap)
           python3 scripts/migrate_v3_e2e.py "$RUNNER_TEMP/cp-v3-target/debug/co-partner" "$PWD/target/debug/co-partner"
-      - name: Pinned official Keycloak, native S256 form/WSS and RFC 7662/7009
-        run: |
-          export JAVA_HOME="${JAVA_HOME_21_X64:?runner must provide Java 21}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          archive="$RUNNER_TEMP/keycloak-26.8.4.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' -o "$archive" https://github.com/keycloak/keycloak/releases/download/26.8.4/keycloak-26.8.4.tar.gz
-          echo "2668ac3b86df262d3ee1356ab90610606d2648ef7f0cce7b718d62be52e9f9cd  $archive" | sha256sum -c -
-          tar -xf "$archive" -C "$RUNNER_TEMP"
-          python3 scripts/oauth_keycloak_e2e.py "$RUNNER_TEMP/keycloak-26.8.4/bin/kc.sh" "$PWD/target/debug/co-partner"
+      - name: Native single-process OAuth, official MCP SDK, real TTY and Chromium
+        run: python3 scripts/native_oauth_e2e.py target/debug/co-partner

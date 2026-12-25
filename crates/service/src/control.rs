@@ -1,4 +1,5 @@
 //! Application use-case entry points, delegating behavior to Domain only.
+use co_partner_contracts::native_oauth::*;
 use co_partner_contracts::v1::*;
 use co_partner_domain::ControlDomain;
 
@@ -53,6 +54,48 @@ impl ControlService {
     }
     pub fn new(domain: ControlDomain) -> Self {
         Self { domain }
+    }
+    pub fn native_oauth_enabled(&self) -> bool {
+        self.domain.native_oauth_enabled()
+    }
+    pub async fn oauth_initialize(&self) -> OAuthResult<()> {
+        self.domain.oauth_initialize().await
+    }
+    pub async fn oauth_owner_preview(&self, id: &str) -> OAuthResult<OwnerBinding> {
+        self.domain.oauth_owner_preview(id).await
+    }
+    pub async fn oauth_enroll(&self, input: LocalNativeAccount) -> OAuthResult<String> {
+        self.domain.oauth_enroll(input).await
+    }
+    pub async fn oauth_register_client(
+        &self,
+        input: LocalNativeClient,
+    ) -> OAuthResult<Option<String>> {
+        self.domain.oauth_register_client(input).await
+    }
+    pub async fn oauth_reset_grants(&self) -> OAuthResult<()> {
+        self.domain.oauth_reset_grants().await
+    }
+    pub async fn oauth_begin(&self, input: AuthorizationRequest) -> OAuthResult<AuthorizationPage> {
+        self.domain.oauth_begin(input).await
+    }
+    pub async fn oauth_decide(
+        &self,
+        input: AuthorizationDecision,
+    ) -> OAuthResult<AuthorizationRedirect> {
+        self.domain.oauth_decide(input).await
+    }
+    pub async fn oauth_token(&self, input: TokenRequest) -> OAuthResult<TokenReply> {
+        self.domain.oauth_token(input).await
+    }
+    pub async fn oauth_revoke(&self, client: ClientAuthentication, token: &str) -> OAuthResult<()> {
+        self.domain.oauth_revoke(client, token).await
+    }
+    pub async fn oauth_disable_login(&self, login: &str) -> OAuthResult<()> {
+        self.domain.oauth_disable_login(login).await
+    }
+    pub async fn oauth_disable_client(&self, id: &str) -> OAuthResult<()> {
+        self.domain.oauth_disable_client(id).await
     }
     pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
         self.domain.provision_local_human(human).await

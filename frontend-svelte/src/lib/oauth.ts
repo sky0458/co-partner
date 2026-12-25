@@ -37,7 +37,7 @@ export async function getProfile(): Promise<Profile | null> {
 }
 async function metadata(p: Profile) {
   const issuer = new URL(p.issuer);
-  const r = await oauth.discoveryRequest(issuer, { algorithm: "oidc" });
+  const r = await oauth.discoveryRequest(issuer, { algorithm: p.issuer === p.origin ? "oauth2" : "oidc" });
   const as = await oauth.processDiscoveryResponse(issuer, r);
   if (
     !as.code_challenge_methods_supported?.includes("S256") ||

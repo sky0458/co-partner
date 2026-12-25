@@ -23,6 +23,7 @@ class _Forward(socketserver.BaseRequestHandler):
 
 class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
+    allow_reuse_address = True
 
 
 def start(backend, port, cert, key):

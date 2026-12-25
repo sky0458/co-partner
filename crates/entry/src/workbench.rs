@@ -113,6 +113,9 @@ async fn human_review_claim(
     if !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !still_authorized(&d.http.service, &auth).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let svc = &d.http.service;
     if let Err(e) = svc.check_human_reviewer(&auth.actor, &cmd.project_id).await {
         return business_failure(e);
@@ -203,6 +206,9 @@ async fn human_review_evidence(
     if !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !still_authorized(&d.http.service, &auth).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let service = &d.http.service;
     if let Err(e) = service
         .check_human_reviewer(&auth.actor, &cmd.project_id)
@@ -263,6 +269,9 @@ async fn human_review_renew(
     if !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !still_authorized(&d.http.service, &auth).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let svc = &d.http.service;
     if let Err(e) = svc.check_human_reviewer(&auth.actor, &cmd.project_id).await {
         return business_failure(e);
@@ -296,6 +305,9 @@ async fn human_review_submit(
 ) -> Response {
     if !from_site(&d, &h) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !still_authorized(&d.http.service, &auth).await {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Err(e) = d
         .http
@@ -608,15 +620,9 @@ fn tag(s: &str) -> bool {
 }
 /// Connection-local state. Subscriptions, identity and cached facts never cross peers.
 async fn still_authorized(service: &ControlService, auth: &HttpAuthorization) -> bool {
-    if let Some(token) = &auth.federated_credential {
-        service
-            .federated_auth(token)
-            .await
-            .is_ok_and(|(a, e)| a.principal_id == auth.actor.principal_id && e == auth.expires_at)
-    } else {
-        true
-    }
+    super::authorization_current(service, auth).await
 }
+
 struct ObserverConnection {
     last_introspection: Instant,
     service: ControlService,
@@ -683,6 +689,12 @@ impl ObserverConnection {
         }
     }
     async fn frame(&mut self, s: &mut WebSocket, id: &str, sub: &mut Sub) -> Refresh {
+        if self.service.native_oauth_enabled()
+            && self.auth.federated_credential.is_some()
+            && !still_authorized(&self.service, &self.auth).await
+        {
+            return Refresh::Close;
+        }
         // Wait briefly for a globally bounded projection slot, holding it through
         // serialization and send. A busy observer receives an explicit scoped error.
         let Ok(Ok(_permit)) = tokio::time::timeout(

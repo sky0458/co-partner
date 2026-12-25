@@ -31,6 +31,25 @@ async fn start() -> Result<(), String> {
         .await
         .map_err(|_| "Trusted resource registry generation rejected.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
+    if let Some(raw) = std::env::var_os("CO_PARTNER_NATIVE_OAUTH_ORIGIN") {
+        let origin = raw
+            .into_string()
+            .map_err(|_| "Invalid native origin encoding.")?;
+        if std::env::var_os("CO_PARTNER_FEDERATED_PROFILE").is_some() {
+            return Err(
+                "Native and external compatibility profiles are mutually exclusive.".into(),
+            );
+        }
+        domain = domain.with_native_oauth(Arc::new(
+            co_partner_infrastructure::NativeOAuth::connect(
+                repository.clone(),
+                &origin,
+                invocation.native_oauth_bootstrap,
+            )
+            .await
+            .map_err(|_| "Native OAuth origin/init rejected.")?,
+        ));
+    }
     #[cfg(unix)]
     if let Some(file) = std::env::var_os("CO_PARTNER_FEDERATED_PROFILE") {
         domain = domain.with_oauth(Arc::new(

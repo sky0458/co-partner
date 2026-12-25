@@ -1,6 +1,7 @@
 //! Durable project and requirement invariants. No SQLx, HTTP, MCP or external I/O.
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use co_partner_contracts::native_oauth::*;
 use co_partner_contracts::v1::{records::*, *};
 use co_partner_infrastructure::{
     ControlStore, ControlTransaction, SummaryFacts, TrustedDelivery, TrustedEvidence, TrustedGit,
@@ -26,6 +27,7 @@ pub struct ControlDomain {
     store: Arc<dyn ControlStore>,
     #[cfg(unix)]
     oauth: Option<Arc<co_partner_infrastructure::OAuthProvider>>,
+    native_oauth: Option<Arc<co_partner_infrastructure::NativeOAuth>>,
     git: Option<Arc<dyn TrustedGit>>,
     evidence_manager: Option<Arc<dyn TrustedEvidence>>,
     delivery_manager: Option<Arc<dyn TrustedDelivery>>,
@@ -102,6 +104,7 @@ impl ControlDomain {
             resource_manager: None,
             #[cfg(unix)]
             oauth: None,
+            native_oauth: None,
             scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
             reaper_position: Arc::new(Mutex::new(None)),
         }
@@ -112,7 +115,17 @@ impl ControlDomain {
         self.oauth = Some(p);
         self
     }
+    pub fn with_native_oauth(mut self, p: Arc<co_partner_infrastructure::NativeOAuth>) -> Self {
+        self.native_oauth = Some(p);
+        self
+    }
+    pub fn native_oauth_enabled(&self) -> bool {
+        self.native_oauth.is_some()
+    }
     pub fn federated_profile(&self) -> Option<FederatedProfile> {
+        if let Some(p) = self.native_oauth.as_ref() {
+            return Some(p.profile().clone());
+        }
         #[cfg(unix)]
         {
             self.oauth.as_ref().map(|v| v.profile().clone())
@@ -129,6 +142,17 @@ impl ControlDomain {
                 "OAuth authorization is inactive, unavailable, or unregistered.",
             )
         };
+        if let Some(p) = self.native_oauth.as_ref() {
+            let x = p.validate(token).await.map_err(|_| denied())?;
+            return Ok((
+                AuthContext {
+                    principal_id: x.principal_id,
+                    global_admin: x.global_admin,
+                    request_id: new_id(),
+                },
+                x.expires_at,
+            ));
+        }
         #[cfg(unix)]
         {
             let s = self
@@ -159,6 +183,89 @@ impl ControlDomain {
             let _ = token;
             Err(denied())
         }
+    }
+    pub async fn oauth_initialize(&self) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .initialize()
+            .await
+    }
+    pub async fn oauth_owner_preview(&self, id: &str) -> OAuthResult<OwnerBinding> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .owner_preview(id)
+            .await
+    }
+    pub async fn oauth_enroll(&self, input: LocalNativeAccount) -> OAuthResult<String> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .enroll(input)
+            .await
+    }
+    pub async fn oauth_register_client(
+        &self,
+        input: LocalNativeClient,
+    ) -> OAuthResult<Option<String>> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .register_client(input)
+            .await
+    }
+    pub async fn oauth_reset_grants(&self) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .reset_grants()
+            .await
+    }
+    pub async fn oauth_begin(&self, input: AuthorizationRequest) -> OAuthResult<AuthorizationPage> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .begin_authorization(input)
+            .await
+    }
+    pub async fn oauth_decide(
+        &self,
+        input: AuthorizationDecision,
+    ) -> OAuthResult<AuthorizationRedirect> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .decide(input)
+            .await
+    }
+    pub async fn oauth_token(&self, input: TokenRequest) -> OAuthResult<TokenReply> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .token(input)
+            .await
+    }
+    pub async fn oauth_revoke(&self, client: ClientAuthentication, token: &str) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .revoke(client, token)
+            .await
+    }
+    pub async fn oauth_disable_login(&self, login: &str) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .disable_login(login)
+            .await
+    }
+    pub async fn oauth_disable_client(&self, id: &str) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .disable_client(id)
+            .await
     }
     fn validate_repository_base(
         &self,
