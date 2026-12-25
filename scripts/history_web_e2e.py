@@ -172,6 +172,16 @@ def main(old,new):
                         assert h.post("/ui/manage/history-preview",headers=web_headers(wrong,csrf,origin),json=original).status_code==401
                     wrong=jwt.encode(claims,secrets.token_bytes(32),algorithm="HS256",headers={"typ":"cp-web+jwt","kid":kid})
                     assert h.post("/ui/manage/history-preview",headers=web_headers(wrong,csrf,origin),json=original).status_code==401
+                    for alg,wrong_type,wrong_kid in [("HS384","cp-web+jwt",kid),("HS256","JWT",kid),("HS256","cp-web+jwt",uid())]:
+                        wrong=jwt.encode(claims,k,algorithm=alg,headers={"typ":wrong_type,"kid":wrong_kid})
+                        assert h.post("/ui/manage/history-preview",headers=web_headers(wrong,csrf,origin),json=original).status_code==401
+                    alg_none=jwt.encode(claims,key="",algorithm="none",headers={"typ":"cp-web+jwt","kid":kid})
+                    assert h.post("/ui/manage/history-preview",headers=web_headers(alg_none,csrf,origin),json=original).status_code==401
+                    # Multiple cookie values or duplicate header values must not select
+                    # whichever happens to be parsed first by the application.
+                    assert h.post("/ui/manage/history-preview",headers={**headers,"Cookie":headers["Cookie"]+"; __Host-cp_web_session="+token},json=original).status_code==401
+                    duplicate=[("Cookie",headers["Cookie"]),("Cookie",headers["Cookie"]),("Origin",origin),("X-CP-CSRF",csrf)]
+                    assert h.post("/ui/manage/history-preview",headers=duplicate,json=original).status_code==401
                 # Actual restart persists the current cookie but not authenticated old OAuth as Web.
                 old_sid=claims["sid"];stop(server,proxy);server,proxy=launch(new)
                 page.reload();page.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000)
@@ -195,9 +205,9 @@ def main(old,new):
                 # Current OWNER permission is not the historical owner field nor global admin.
                 # Grant a second independent actual owner, then revoke the original's access
                 # while its browser is live. The old session and exact receipt must fail.
-                def owner_role(h,hh,principal,enabled):
-                    with sqlite3.connect(db) as c:revision=str(c.execute("SELECT revision FROM projects WHERE id=?",(existing,)).fetchone()[0])
-                    return h.post("/ui/manage/business",headers=hh,json={"action":"memberSet","input":{"project_id":existing,"principal_id":principal,"expected_revision":revision,"idempotency_key":uid(),"enabled":enabled,"roles":["OWNER"] if enabled else [],"reason":"synthetic exact history permission test"}})
+                def owner_role(h,hh,principal,enabled,target=existing):
+                    with sqlite3.connect(db) as c:revision=str(c.execute("SELECT revision FROM projects WHERE id=?",(target,)).fetchone()[0])
+                    return h.post("/ui/manage/business",headers=hh,json={"action":"memberSet","input":{"project_id":target,"principal_id":principal,"expected_revision":revision,"idempotency_key":uid(),"enabled":enabled,"roles":["OWNER"] if enabled else [],"reason":"synthetic exact history permission test"}})
                 with client() as h:
                     assert owner_role(h,headers,owner2,True).status_code==200
                     with client() as second_client:second_headers=web_login(second_client,"secondadmin",p2,origin)
@@ -209,21 +219,74 @@ def main(old,new):
                     assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code in (403,404)
                     assert owner_role(h,second_headers,owner,True).status_code==200
                     assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code==200
+                # An explicitly delegated history project for another real owner
+                # returns only the creator's content-free own-batch acknowledgment,
+                # even on the original request. It never grants a membership.
+                delegation={"batch_id":uid(),"projects":[{"key":"delegated-project","name":"Delegated Fixture","repository_url":repo_url,"owner_principal_id":owner2,"link":{"mode":"create_trusted","target_ref":"refs/heads/main","policy":policy()},"tasks":[task("delegated","PARTIAL","Independent owner history fact")]}]}
+                with client() as h:
+                    dp=h.post("/ui/manage/history-preview",headers=headers,json=delegation);assert dp.status_code==200,dp.status_code
+                    delegated_input={"preview_id":dp.json()["preview_id"],"batch":delegation}
+                    ack=h.post("/ui/manage/history-commit",headers=headers,json=delegated_input);assert ack.status_code==200,ack.status_code
+                    minimal={"batch_id":delegation["batch_id"],"kind":"HISTORICAL_IMPORTED","success":True,"receipt_limited":True,"request_digest":dp.json()["digest"]}
+                    assert ack.json()==minimal
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).json()==minimal
+                    assert h.post("/ui/manage/history-preview",headers=headers,json=delegation).json()=={"alreadyImported":True,"receipt":minimal}
+                    with sqlite3.connect(db) as c:
+                        delegated_project,delegated_task=c.execute("SELECT p.linked_project_id,t.id FROM historical_projects p JOIN historical_tasks t ON t.history_project_id=p.id WHERE p.external_key='delegated-project'").fetchone()
+                        assert c.execute("SELECT count(*) FROM project_members WHERE project_id=? AND principal_id=?",(delegated_project,owner)).fetchone()==(0,)
+                    deny_archive={"operation_id":uid(),"task_id":delegated_task,"expected_revision":"1","archived":True,"reason":"creator is not actual OWNER"}
+                    assert h.post("/ui/manage/history-archive",headers=headers,json=deny_archive).status_code in (403,404)
+                actual_owner=browser.new_page();actual_owner.goto(origin);browser_login(actual_owner,"secondadmin",p2)
+                actual_owner.get_by_title("Delegated Fixture · 历史记录").click(timeout=15000)
+                actual_owner.get_by_role("button",name="Independent owner history fact",exact=True).wait_for(timeout=15000)
+                actual_owner.close()
+                assert page.get_by_title("Delegated Fixture · 历史记录").count()==0
+                with client() as h:
+                    assert owner_role(h,second_headers,owner,True,delegated_project).status_code==200
+                    full=h.post("/ui/manage/history-commit",headers=headers,json=delegated_input);assert full.status_code==200 and full.json()["projects"][0]["linked_project_id"]==delegated_project
+                    assert owner_role(h,second_headers,owner,False,delegated_project).status_code==200
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).status_code==401
+                page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
+                token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
+                with client() as h:
+                    # A once-held and revoked role must not fall into the limited
+                    # never-held-member receipt exception after fresh login.
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).status_code in (403,404)
+                    assert h.post("/ui/manage/history-preview",headers=headers,json=delegation).status_code in (403,404)
                 # Actual cross-tab logout clears auth; exact old JWT remains blacklisted.
                 page.get_by_role("button",name="退出",exact=True).click()
                 page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
                 with client() as h:assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==401
+                # Emergency Web-only key rotation is a real protected UI operation.
+                token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
+                active_peer=browser.new_page();active_peer.goto(origin);active_peer_token,active_peer_csrf=browser_login(active_peer,"secondadmin",p2)
+                page.get_by_role("button",name="管理",exact=True).click();page.get_by_role("tab",name="Web 会话",exact=True).click()
+                page.get_by_text("紧急撤销全部 Web 会话",exact=True).click()
+                def rotate_attempt(secret):
+                    page.get_by_label("管理员当前密码").fill(secret);page.once("dialog",lambda d:d.accept())
+                    with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/web/rotate") as attempt:
+                        page.get_by_role("button",name="轮换 Web 签名密钥").click()
+                    return attempt.value.status
+                assert rotate_attempt("wrong synthetic password")==403
+                with client() as h:assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==200
+                assert rotate_attempt(pw)==204
+                page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
+                active_peer.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
+                with client() as h:
+                    assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==401
+                    assert h.post("/ui/manage/history-preview",headers=web_headers(active_peer_token,active_peer_csrf,origin),json=original).status_code==401
+                    assert rpc(h,old_machine).status_code==200
                 browser.close()
             with sqlite3.connect(db) as c:
                 assert c.execute("PRAGMA integrity_check").fetchone()==("ok",) and not c.execute("PRAGMA foreign_key_check").fetchall()
-                assert c.execute("SELECT count(*) FROM historical_tasks").fetchone()==(4,)
+                assert c.execute("SELECT count(*) FROM historical_tasks").fetchone()==(5,)
                 assert c.execute("SELECT count(*) FROM historical_archive_events").fetchone()==(2,)
-                assert c.execute("SELECT count(*) FROM historical_import_batches").fetchone()==(1,)
+                assert c.execute("SELECT count(*) FROM historical_import_batches").fetchone()==(2,)
                 assert c.execute("SELECT revoked_sec FROM web_jwt_sessions WHERE id=?",(old_sid,)).fetchone()[0] is not None
-                assert c.execute("SELECT count(*) FROM projects").fetchone()==(2,)
+                assert c.execute("SELECT count(*) FROM projects").fetchone()==(3,)
                 assert counts()==old_counts
                 assert git("worktree","list","--porcelain").count("worktree ")==1
                 assert token not in "\n".join(c.iterdump()) and secret not in "\n".join(c.iterdump())
-            print("PASS old 520 exact nonempty rows preserved, existing OAuth service/access/refresh, native 7-day HttpOnly browser JWT, current session revocation/restart, real historical upload/preview/confirmation/navigation/archive/restore, trusted and metadata link, immutable receipt/concurrent replay, no fake execution records",flush=True)
+            print("PASS old 520 exact nonempty rows preserved, existing OAuth service/access/refresh, native 7-day HttpOnly browser JWT, current session revocation/restart, real historical upload/preview/confirmation/navigation/archive/restore, trusted and metadata link, immutable receipt/concurrent replay, delegated content-free acknowledgment, later revoked membership denied, actual Web-only key rotation and no fake execution records",flush=True)
         finally:stop(server,proxy)
 if __name__=="__main__":main(sys.argv[1],sys.argv[2])

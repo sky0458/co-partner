@@ -53,19 +53,28 @@ export type HistoricalPreview = {
     tasks: { key: string; disposition: "NEW" | "UNCHANGED" }[];
   }[];
 };
-export type HistoricalReceipt = {
-  batch_id: string;
-  kind: string;
-  new_tasks: number;
-  imported_by: string;
-  imported_at_ms: number;
-  projects: {
-    history_id: string;
-    linked_project_id: string | null;
-    key: string;
-    task_ids: string[];
-  }[];
-};
+export type HistoricalReceipt =
+  | {
+      receipt_limited?: false;
+      batch_id: string;
+      kind: string;
+      new_tasks: number;
+      imported_by: string;
+      imported_at_ms: number;
+      projects: {
+        history_id: string;
+        linked_project_id: string | null;
+        key: string;
+        task_ids: string[];
+      }[];
+    }
+  | {
+      batch_id: string;
+      kind: string;
+      success: true;
+      receipt_limited: true;
+      request_digest: string;
+    };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const projectKey = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const taskKey = /^[a-zA-Z0-9._:-]+$/;

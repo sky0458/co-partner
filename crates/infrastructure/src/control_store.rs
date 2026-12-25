@@ -46,6 +46,12 @@ pub trait ControlTransaction: Send {
     async fn history_consume_preview(&mut self, id: &str, now: i64) -> ControlResult<bool>;
     async fn history_batch(&mut self, id: &str) -> ControlResult<Option<HistoryBatchRow>>;
     async fn history_add_batch(&mut self, r: &HistoryBatchRow) -> ControlResult<()>;
+    async fn history_delegated_creation_receipt(
+        &mut self,
+        project: &str,
+        batch: &str,
+        actor: &str,
+    ) -> ControlResult<bool>;
     async fn history_project_key(
         &mut self,
         key: &str,
@@ -1287,6 +1293,17 @@ impl ControlTransaction for SqliteControlTransaction {
     async fn history_add_batch(&mut self, r: &HistoryBatchRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO historical_import_batches(id,actor_id,request_digest,result_json,created_at_ms) VALUES(?,?,?,?,?)").bind(&r.id).bind(&r.actor_id).bind(&r.request_digest).bind(&r.result_json).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
+    }
+    async fn history_delegated_creation_receipt(
+        &mut self,
+        project: &str,
+        batch: &str,
+        actor: &str,
+    ) -> ControlResult<bool> {
+        // Only an actual audit of this exact original creation, and no historical
+        // membership whatsoever, can support the submitter's content-free receipt.
+        // Revoked memberships retain rows and therefore never satisfy this test.
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_events e WHERE e.project_id=?1 AND e.aggregate_id=?1 AND e.aggregate_type='PROJECT' AND e.event_type='PROJECT_REGISTERED' AND e.actor_id=?3 AND json_extract(e.payload_json,'$.history_import_batch')=?2) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=?1 AND m.principal_id=?3)").bind(project).bind(batch).bind(actor).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn history_project_key(
         &mut self,

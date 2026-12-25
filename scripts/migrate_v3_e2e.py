@@ -161,11 +161,11 @@ def main():
             ).fetchone() == (None,)
             assert c.execute(
                 "SELECT max(version) FROM _sqlx_migrations WHERE success=1"
-            ).fetchone() == (14,)
+            ).fetchone() == (16,)
         backup(bak, restore)
         verify(v3, restore)
         print(
-            f"PASS: real V3 nonempty project, frozen run, work items, history and audit intact across 0008–0015; SQLite integrity/FK and {len(cols)} old tables / {sum(counts.values())} rows preserved byte-for-byte by column value; independently restored V3 reopened and queried same requirement"
+            f"PASS: real V3 nonempty project, frozen run, work items, history and audit intact across 0008–0016; SQLite integrity/FK and {len(cols)} old tables / {sum(counts.values())} rows preserved byte-for-byte by column value; independently restored V3 reopened and queried same requirement"
         )
 
 

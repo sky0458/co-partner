@@ -161,18 +161,48 @@ impl ControlDomain {
         }
         Ok(())
     }
+    /// Exact original idempotency subject and digest are checked by the caller.
+    /// A deliberate delegated project creation never grants the administrator
+    /// permission to see project or historical facts. When the creator has never
+    /// held any project membership, only acknowledge its own successful batch.
     async fn history_receipt_access(
         &self,
         tx: &mut dyn ControlTransaction,
         actor: &AuthContext,
         receipt: &Value,
-    ) -> ControlResult<()> {
+    ) -> ControlResult<bool> {
+        let batch = receipt["batch_id"].as_str().ok_or_else(internal)?;
+        let mut limited = false;
         for p in receipt["projects"].as_array().ok_or_else(internal)? {
             let id = p["history_id"].as_str().ok_or_else(internal)?;
             let row = tx.history_project_id(id).await?.ok_or_else(not_found)?;
-            self.history_edit_access(tx, actor, &row).await?;
+            match self.history_edit_access(tx, actor, &row).await {
+                Ok(()) => {}
+                Err(e) => {
+                    if !matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden)
+                        || row.owner_principal_id == actor.principal_id
+                        || row.created_by != actor.principal_id
+                        || row.linked_batch_id.as_deref() != Some(batch)
+                    {
+                        return Err(e);
+                    }
+                    let Some(project) = row.linked_project_id.as_deref() else {
+                        return Err(e);
+                    };
+                    if !tx
+                        .history_delegated_creation_receipt(project, batch, &actor.principal_id)
+                        .await?
+                    {
+                        return Err(e);
+                    }
+                    limited = true;
+                }
+            }
         }
-        Ok(())
+        Ok(limited)
+    }
+    fn history_limited_receipt(batch: &str, digest: &str) -> Value {
+        json!({"batch_id":batch,"kind":"HISTORICAL_IMPORTED","success":true,"receipt_limited":true,"request_digest":digest})
     }
     async fn history_plan(
         &self,
@@ -300,9 +330,11 @@ impl ControlDomain {
             }
             let value: Value =
                 serde_json::from_str(&receipt.result_json).map_err(|_| internal())?;
-            self.history_receipt_access(&mut *tx, actor, &value).await?;
+            let limited = self.history_receipt_access(&mut *tx, actor, &value).await?;
             tx.commit().await?;
-            return Ok(json!({"alreadyImported":true,"receipt":value}));
+            return Ok(
+                json!({"alreadyImported":true,"receipt":if limited {Self::history_limited_receipt(&batch.batch_id,&hash)} else {value}}),
+            );
         }
         let plan = self.history_plan(&mut *tx, actor, &batch).await?;
         let id = new_id();
@@ -345,10 +377,15 @@ impl ControlDomain {
             }
             let result: Value =
                 serde_json::from_str(&receipt.result_json).map_err(|_| internal())?;
-            self.history_receipt_access(&mut *tx, actor, &result)
+            let limited = self
+                .history_receipt_access(&mut *tx, actor, &result)
                 .await?;
             tx.commit().await?;
-            return Ok(result);
+            return Ok(if limited {
+                Self::history_limited_receipt(&batch.batch_id, &hash)
+            } else {
+                result
+            });
         }
         let preview = tx
             .history_preview(&input.preview_id)
@@ -395,7 +432,7 @@ impl ControlDomain {
         tx.history_add_batch(&HistoryBatchRow {
             id: batch.batch_id.clone(),
             actor_id: actor.principal_id.clone(),
-            request_digest: hash,
+            request_digest: hash.clone(),
             result_json: canonical(&receipt)?,
             created_at_ms: now,
         })
@@ -466,8 +503,15 @@ impl ControlDomain {
                 }
             }
         }
+        let limited = self
+            .history_receipt_access(&mut *tx, actor, &receipt)
+            .await?;
         tx.commit().await?;
-        Ok(receipt)
+        Ok(if limited {
+            Self::history_limited_receipt(&batch.batch_id, &hash)
+        } else {
+            receipt
+        })
     }
     pub async fn history_archive(
         &self,

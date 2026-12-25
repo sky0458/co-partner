@@ -203,6 +203,47 @@ def main(binary):
                 page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
                 page.get_by_label("独立客户端 ID").fill("fixture-muse");select_principal(page,"代理主体","Fixture Agent");select_principal(page,"授权真人（可选）","Fixture Administrator");page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18902/callback")
                 mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
+                # A different real enabled HUMAN, not the acting admin, is explicitly
+                # selected through the live search control. Consent can be performed
+                # only by that selected actual grantor.
+                # Each active OAuth actor intentionally has one unique independent client.
+                page.get_by_role("tab",name="用户与代理",exact=True).click()
+                page.get_by_label("独立代理名称").fill("Peer Agent")
+                peer_actor=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
+                page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
+                page.get_by_label("独立客户端 ID").fill("fixture-peer")
+                select_principal(page,"代理主体","Peer Agent")
+                select_principal(page,"授权真人（可选）","Independent reviewer")
+                page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18903/callback")
+                mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
+                with client() as h:
+                    ah=web_headers(admin_token,admin_csrf,origin)
+                    with sqlite3.connect(db) as c:rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0])
+                    peer_member={"action":"memberSet","input":{"idempotency_key":str(uuid.uuid4()),"project_id":project,"principal_id":peer_actor,"expected_revision":rev,"enabled":True,"roles":["READER"],"reason":"fixture peer explicit independent read role"}}
+                    assert h.post("/ui/manage/business",headers=ah,json=peer_member).status_code==200
+                    peer_uri="http://127.0.0.1:18903/callback"
+                    def peer_consent(login,pw,expected):
+                        v=secrets.token_urlsafe(32);st=secrets.token_urlsafe(32)
+                        params={"client_id":"fixture-peer","redirect_uri":peer_uri,"response_type":"code","resource":resource,"scope":"co-partner:mcp","state":st,"code_challenge":base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).decode().rstrip("="),"code_challenge_method":"S256"}
+                        f=h.get("/oauth/authorize",params=params);assert f.status_code==200
+                        cs=re.search(r'name="csrf" value="([^"]+)"',f.text).group(1)
+                        r=h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":cs,"login":login,"password":pw,"decision":"approve"});assert r.status_code==expected
+                        if expected==303:
+                            co=parse_qs(urlsplit(r.headers["location"]).query)["code"][0]
+                            t=h.post("/oauth/token",data={"grant_type":"authorization_code","client_id":"fixture-peer","redirect_uri":peer_uri,"code":co,"code_verifier":v,"resource":resource})
+                            assert t.status_code==200
+                            return t.json()["access_token"]
+                    peer_consent("fixtureadmin",password,403)
+                    peer_token=peer_consent("reviewer",invite_password,303)
+                    assert h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==200
+                    peek=h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":project}}})
+                    assert peek.status_code==200 and '"isError":false' in peek.text.replace(" ","")
+                    with sqlite3.connect(db) as c:assert c.execute("SELECT actor_id,grantor_id FROM oauth_grants WHERE client_id='fixture-peer' AND revoked_sec IS NULL").fetchone()==(peer_actor,reviewer)
+                    ah=web_headers(admin_token,admin_csrf,origin)
+                    def register_bad(cid,kind,grantor,redirect):
+                        return h.post("/ui/manage/identity",headers=ah,json={"operation_id":str(uuid.uuid4()),"command":{"action":"registerClient","client_id":cid,"client_type":kind,"grantor_id":grantor,"actor_id":worker,"redirect_uri":redirect}})
+                    assert register_bad("fixture-wrongkind","PUBLIC",worker,peer_uri).status_code==403
+                    assert register_bad("fixture-badservice","SERVICE",reviewer,None).status_code==400
                 # Token/client old reset evidence: independently create dedicated service
                 page.get_by_role("tab",name="用户与代理",exact=True).click();page.get_by_label("独立代理名称").fill("Machine Agent")
                 machine_id=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
@@ -280,6 +321,8 @@ def main(binary):
                         return h.post("/ui/manage/business",headers=auth,json=cmd)
                     assert member_set(reviewer,True,["OWNER","REVIEWER"]).status_code==200
                     disable_login(db,"reviewer",True)
+                    assert h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+                    assert ident_action({"action":"registerClient","client_id":"fixture-disabled-grantor","client_type":"PUBLIC","grantor_id":reviewer,"actor_id":worker,"redirect_uri":peer_uri}).status_code==403
                     assert member_set(admin_id,False,[]).status_code==409
                     assert member_set(reviewer,True,["OWNER"]).status_code==400
                     bad_owner={"action":"projectCreate","input":{"idempotency_key":str(uuid.uuid4()),"slug":"inactive-owner","name":"Disabled Owner","repository_url":repo_url,"target_ref":"refs/heads/main","owner_principal_id":reviewer,"policy":registered["policy"]["policy"]}}
@@ -350,7 +393,7 @@ def main(binary):
                 assert c.execute("SELECT count(*) FROM oauth_web_receipts WHERE result_json LIKE '%invitation_code%' OR result_json LIKE '%client_secret%'").fetchone()==(0,)
                 dump="\n".join(c.iterdump())
                 for raw in [setup,rotated,password,invite_password,recovery,invitation,machine_secret,admin_token,old_machine_token]:assert raw not in dump
-            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, actual login OWNER/admin protection via TTY, concurrent demotion and invitation redemption, no invite resurrection after regrant, explicit operator repository UUID binding, arbitrary URL rejection, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools, authorized query and manual isolated Git claim",flush=True)
+            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; distinct selected HUMAN consent, wrong/disabled grantor and invalid SERVICE grantor rejected; manual roles, actual login OWNER/admin protection via TTY, concurrent demotion and invitation redemption, no invite resurrection after regrant, explicit operator repository UUID binding, arbitrary URL rejection, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools, authorized query and manual isolated Git claim",flush=True)
         finally:stop(server,proxy)
         # New runtime DB at the SAME canonical issuer; old credentials cannot be authorized.
         fresh=str(root/"fresh.db");bind_repo([])

@@ -1168,7 +1168,7 @@
                   <b>{fieldNames[k] ?? k}</b>
                   {String(v)}
                 </p>{/if}{/each}
-            {#if authMode !== "legacy" && fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
+            {#if fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
               {#key fact.id + fact.data["候选提交"]}<HumanReview
                   {desk}
                   project={picked.project}

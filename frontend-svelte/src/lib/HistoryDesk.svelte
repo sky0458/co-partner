@@ -510,14 +510,24 @@
         {#if receipt}<section class="history-preview" aria-label="历史补录回执">
             <h3>提交完成</h3>
             <p>事务回执：<code>{receipt.batch_id}</code></p>
-            <p>新任务：{receipt.new_tasks} · {date(receipt.imported_at_ms)}</p>
-            <ul>
-              {#each receipt.projects as p (p.key)}<li>
-                  {p.key} · {p.task_ids.length} 条事实 · {p.linked_project_id
-                    ? "已关联"
-                    : "未绑定"}
-                </li>{/each}
-            </ul>
+            {#if receipt.receipt_limited}
+              <p>
+                已确认该批次成功。委托其他真人 OWNER
+                的项目内容不能由此回执读取。
+              </p>
+              <p>原请求摘要：<code>{receipt.request_digest}</code></p>
+            {:else}
+              <p>
+                新任务：{receipt.new_tasks} · {date(receipt.imported_at_ms)}
+              </p>
+              <ul>
+                {#each receipt.projects as p (p.key)}<li>
+                    {p.key} · {p.task_ids.length} 条事实 · {p.linked_project_id
+                      ? "已关联"
+                      : "未绑定"}
+                  </li>{/each}
+              </ul>
+            {/if}
           </section>{/if}
       {/if}
     {:else}<p>
