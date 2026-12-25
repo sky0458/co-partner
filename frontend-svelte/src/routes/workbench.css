@@ -632,3 +632,122 @@ footer {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* Native administration: restrained forms, same workbench surfaces, no framework-heavy layout. */
+.admin-card {
+  border: 1px solid var(--line, #d7dce2);
+  border-radius: 12px;
+  padding: 18px;
+  margin: 12px 0;
+  background: var(--panel, transparent);
+  max-width: 1050px;
+}
+.admin-card h2,
+.admin-card h3 {
+  margin: 8px 0 12px;
+}
+.admin-form {
+  display: grid;
+  gap: 10px;
+  padding: 12px 0;
+  max-width: 820px;
+}
+.admin-form label,
+.admin-card > label,
+.admin-actions label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 180px;
+}
+.admin-form input:not([type="checkbox"]),
+.admin-card textarea,
+.admin-card select,
+.admin-actions input:not([type="checkbox"]) {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line, #a5afbd);
+  border-radius: 6px;
+  padding: 8px;
+  background: transparent;
+  color: inherit;
+}
+.admin-card textarea {
+  font-family: ui-monospace, monospace;
+  resize: vertical;
+}
+.admin-actions,
+.admin-tabs,
+.admin-roles {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.admin-roles label {
+  min-width: 0;
+  flex-direction: row;
+  align-items: center;
+}
+.admin-tabs {
+  padding: 8px 0 14px;
+}
+.admin-tabs button.active {
+  background: #345d9d;
+  color: white;
+}
+.admin-card button:not([class]) {
+  border: 1px solid var(--line, #a5afbd);
+  border-radius: 6px;
+  padding: 7px 10px;
+  color: inherit;
+  cursor: pointer;
+}
+.admin-card button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.admin-list {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0;
+}
+.admin-list article {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px;
+  border-bottom: 1px solid var(--line, #cbd5e1);
+}
+.admin-list small {
+  overflow-wrap: anywhere;
+  flex: 1;
+  min-width: 180px;
+}
+.admin-card details {
+  padding: 8px 0;
+}
+.admin-card summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.admin-secret,
+.secret-output {
+  overflow-wrap: anywhere;
+}
+.admin-secret {
+  border: 1px solid #d39b39;
+  padding: 10px;
+  margin: 12px 0;
+  border-radius: 6px;
+}
+.secret-output {
+  display: block;
+  font-family: ui-monospace, monospace;
+  font-size: 1rem;
+  padding: 12px;
+  border: 1px solid #d39b39;
+  border-radius: 6px;
+  margin: 6px 0;
+}

@@ -13,6 +13,9 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "oauth_web_receipts":"授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。",
+    "oauth_web_setup":"一次性Web初始化授权：本机可信操作员签发、消费后永久关闭、持久限速。",
+    "oauth_web_invites":"人类独立登记邀请：真实管理员签发，本人设置密码，短时可撤销。",
     "oauth_account_rate":"原生OAuth：账号摘要对应的短期限速窗口。",
     "oauth_configuration":"原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。",
     "oauth_accounts":"原生OAuth：真人登录名及Argon2id口令摘要，独立角色绑定。",
@@ -265,6 +268,7 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "uq_oauth_pending_invite_login":"每个登录名同一时刻只有一条未消费未撤销的邀请。",
     "uq_oauth_live_client_actor":"每个主体仅有一个有效独立客户端；撤销后仅允许新ID重新登记。",
     "ix_oauth_pending_expiry":"查找过期授权交互。",
     "ix_oauth_grants_expiry":"查找绝对到期授权家族。",
@@ -313,6 +317,8 @@ INDEX = {
     "ix_audit_aggregate":"按聚合读取其审计历史",
 }
 def meaning(name, field):
+    specific={"operation_id":"客户端幂等意图ID，不含秘密。","ticket_digest":"高熵一次性授权的SHA256摘要，不存原值。","invited_by":"真实签发邀请的人类管理员主体UUID。","archived_at_ms":"逻辑归档时间，空为活跃；永不抹除历史。","archived_by":"执行归档的真实授权主体UUID。"}
+    if field in specific: return specific[field]
     if field in TIME:
         return TIME[field] + "时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。"
     if name=="resource_registry" and field=="singleton":

@@ -59,7 +59,7 @@ async function metadata(p: Profile) {
   }
   return as;
 }
-export async function start(p: Profile) {
+export async function start(p: Profile, admin = false) {
   const as = await metadata(p),
     verifier = oauth.generateRandomCodeVerifier(),
     state = oauth.generateRandomState();
@@ -68,7 +68,7 @@ export async function start(p: Profile) {
     client_id: p.workbench_client_id,
     redirect_uri: callback(),
     response_type: "code",
-    scope: "co-partner:mcp",
+    scope: admin ? "co-partner:mcp co-partner:admin" : "co-partner:mcp",
     resource: p.resource,
     state,
     code_challenge: await oauth.calculatePKCECodeChallenge(verifier),

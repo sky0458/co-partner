@@ -3,9 +3,9 @@ use super::{authenticate_http, HttpAuthorization, HttpState};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        DefaultBodyLimit, State,
     },
-    http::{header, HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
@@ -67,6 +67,8 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     };
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
+        .route("/ui/manage/identity", post(identity_mutation))
+        .route("/ui/manage/business", post(business_mutation))
         .route("/ui/account/password", post(change_password))
         .route("/ui/review/claim", post(human_review_claim))
         .route("/ui/review/renew", post(human_review_renew))
@@ -76,10 +78,178 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
             http,
             authenticate_http,
         ))
+        .route(
+            "/ui/setup",
+            get(setup_status)
+                .post(setup_enroll)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/ui/invitation",
+            post(invite_enroll).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/observe", get(upgrade))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(get(asset))
         .with_state(d))
+}
+
+fn native_site(d: &Desk, h: &HeaderMap) -> bool {
+    d.http.service.native_oauth_enabled() && super::external_lane(h, &d.http) == Ok(true)
+}
+fn management_response(r: Response) -> Response {
+    let mut r = r;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    r.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    r
+}
+fn management_error(e: co_partner_contracts::native_oauth::OAuthError) -> Response {
+    use co_partner_contracts::native_oauth::OAuthError::*;
+    let status = match e {
+        TemporarilyUnavailable => StatusCode::TOO_MANY_REQUESTS,
+        AccessDenied | InvalidGrant | InvalidScope => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    management_response((status, Json(json!({"error":e.code()}))).into_response())
+}
+fn setup_cookie(h: &HeaderMap) -> Option<String> {
+    let mut result = None;
+    for hdr in h.get_all(header::COOKIE).iter() {
+        for p in hdr.to_str().ok()?.split(';') {
+            if let Some(v) = p.trim().strip_prefix("__Host-cp_setup_csrf=") {
+                if result.is_some() {
+                    return None;
+                };
+                result = Some(v.to_owned())
+            }
+        }
+    }
+    result
+}
+async fn setup_status(State(d): State<Desk>, h: HeaderMap) -> Response {
+    if !native_site(&d, &h) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let status = match d.http.service.web_setup_status().await {
+        Ok(v) => v,
+        Err(e) => return management_error(e),
+    };
+    let csrf = Uuid::new_v4().to_string();
+    let mut r=management_response(Json(json!({"initialized":status.initialized,"available":status.available&&!d.http.config.legacy_enabled,"csrf":csrf})).into_response());
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&format!(
+            "__Host-cp_setup_csrf={csrf}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Strict"
+        ))
+        .expect("uuid cookie"),
+    );
+    r
+}
+async fn enroll_web(
+    d: Desk,
+    h: HeaderMap,
+    input: co_partner_contracts::web_admin::WebEnrollment,
+    setup: bool,
+) -> Response {
+    if !native_site(&d, &h)
+        || !from_site(&d, &h)
+        || setup && d.http.config.legacy_enabled
+        || setup_cookie(&h).as_deref() != Some(&input.csrf)
+        || random_id(&input.csrf).is_none()
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if input.code.len() > 64
+        || input.password.len() > 256
+        || input.login.len() > 64
+        || input.display.len() > 200
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(_permit) = d.http.in_flight.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let mut r = match d.http.service.web_enroll(input, setup).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_error(e),
+    };
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-cp_setup_csrf=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+        ),
+    );
+    r
+}
+async fn setup_enroll(
+    State(d): State<Desk>,
+    h: HeaderMap,
+    Json(input): Json<co_partner_contracts::web_admin::WebEnrollment>,
+) -> Response {
+    enroll_web(d, h, input, true).await
+}
+async fn invite_enroll(
+    State(d): State<Desk>,
+    h: HeaderMap,
+    Json(input): Json<co_partner_contracts::web_admin::WebEnrollment>,
+) -> Response {
+    enroll_web(d, h, input, false).await
+}
+async fn identity_mutation(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<co_partner_contracts::web_admin::IdentityEnvelope>,
+) -> Response {
+    if !native_site(&d, &h)
+        || !from_site(&d, &h)
+        || !auth.actor.global_admin
+        || !still_authorized(&d.http.service, &auth).await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(token) = auth.federated_credential.as_deref() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match d.http.service.identity_mutate(token, cmd).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_error(e),
+    }
+}
+async fn business_mutation(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(cmd): Json<co_partner_contracts::web_admin::BusinessMutation>,
+) -> Response {
+    if !native_site(&d, &h)
+        || !from_site(&d, &h)
+        || auth.federated_credential.is_none()
+        || !still_authorized(&d.http.service, &auth).await
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(token) = auth.federated_credential.as_deref() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if d.http.service.workbench_identity(token).await.as_deref()
+        != Ok(auth.actor.principal_id.as_str())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Domain independently verifies principal kind, current project role, CAS and business invariants.
+    match d.http.service.web_business(&auth.actor, cmd).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_response(business_failure(e)),
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -66,6 +66,48 @@ impl SqliteControlTransaction {
         let n = i64::from(q.limit);
         let offset = n * i64::from(q.page);
         let result = match q.topic {
+            Topic::ManageProject
+            | Topic::ManageMembers
+            | Topic::ManageRequirements
+            | Topic::ManageRequirement
+            | Topic::ManageReconcile
+            | Topic::ManageDecisions => {
+                // Domain has already required OWNER/EDITOR membership where appropriate.
+                let p = q.project.as_deref().ok_or_else(absent)?;
+                let rel=match q.topic {
+                    Topic::ManageProject=>"SELECT json_object('id',p.id,'label',p.name,'slug',p.slug,'revision',CAST(p.revision AS TEXT),'enabled',p.enabled,'repository',p.repository_url,'baseRef',p.target_ref,'policy',json(s.policy_json)) AS row FROM projects p JOIN project_policies s ON p.id=s.project_id AND p.policy_version=s.version WHERE p.id=?1 AND ?2 IS NULL",
+                    Topic::ManageMembers=>"SELECT json_object('id',u.id,'label',u.display_name,'kind',u.kind,'enabled',u.enabled,'roles',json(coalesce((SELECT json_group_array(role) FROM (SELECT role FROM project_members n WHERE n.project_id=?1 AND n.principal_id=u.id AND n.revoked_at_ms IS NULL ORDER BY role)),'[]'))) AS row FROM principals u WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=?1 AND m.principal_id=u.id) AND ?2 IS NULL ORDER BY u.display_name,u.id",
+                    Topic::ManageRequirements=>"SELECT json_object('id',r.id,'label',v.title,'revision',CAST(r.revision AS TEXT),'version',CAST(r.head_version AS TEXT),'archived',r.archived_at_ms IS NOT NULL,'priority',v.priority,'runId',x.id,'runState',x.state,'runRevision',CAST(x.revision AS TEXT),'base',json(v.repository_base_json)) AS row FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs x ON x.id=(SELECT a.id FROM requirement_runs a WHERE a.project_id=r.project_id AND a.requirement_id=r.id ORDER BY run_no DESC LIMIT 1) WHERE r.project_id=?1 AND ?2 IS NULL ORDER BY r.updated_at_ms DESC,r.id",
+                    Topic::ManageReconcile=>"SELECT json_object('id',e.id,'label',w.title,'state',e.state,'run',w.run_id,'item',w.id,'candidateEpoch',CAST(e.candidate_epoch AS TEXT),'candidateSha',e.candidate_sha,'principal',e.principal_id,'ended',e.ended_at_ms,'external',e.external_ref IS NOT NULL) AS row FROM executions e JOIN work_items w ON w.id=e.work_item_id AND w.project_id=e.project_id WHERE e.project_id=?1 AND ?2 IS NULL AND e.reconciliation_state='PENDING' ORDER BY e.ended_at_ms,e.id",
+                    Topic::ManageDecisions=>"SELECT json_object('id',d.id,'label',d.question,'revision',CAST(d.revision AS TEXT),'options',json(d.options_json),'freeText',d.allow_free_text,'run',d.run_id,'item',d.work_item_id) AS row FROM decisions d WHERE d.project_id=?1 AND ?2 IS NULL AND d.state='OPEN' ORDER BY d.created_at_ms,d.id",
+                    Topic::ManageRequirement=>"SELECT json_object('id',r.id,'label',v.title,'revision',CAST(r.revision AS TEXT),'version',CAST(r.head_version AS TEXT),'archived',r.archived_at_ms IS NOT NULL,'priority',v.priority,'base',json(v.repository_base_json),'criteria',json(v.acceptance_json),'references',json(v.references_json),'body',v.body_markdown) AS row FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version WHERE r.project_id=?1 AND r.id=?2",
+                    _=>unreachable!()
+                };
+                let rows: Vec<String> =
+                    sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ?3 OFFSET ?4"))
+                        .bind(p)
+                        .bind(&q.requirement)
+                        .bind(n)
+                        .bind(offset)
+                        .fetch_all(&mut *self.tx)
+                        .await
+                        .map_err(storage)?;
+                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                    .bind(p)
+                    .bind(&q.requirement)
+                    .fetch_one(&mut *self.tx)
+                    .await
+                    .map_err(storage)?;
+                ObservationPage {
+                    rows: decode(rows)?,
+                    meta: json!({"total":total}),
+                }
+            }
+            Topic::ManageMe
+            | Topic::ManageUsers
+            | Topic::ManageClients
+            | Topic::ManageInvites
+            | Topic::ManageGrants => return Err(invalid_row()),
             Topic::Projects | Topic::Agents => {
                 let rel = if q.topic == Topic::Projects {
                     "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2) AND ?3 IS NULL"

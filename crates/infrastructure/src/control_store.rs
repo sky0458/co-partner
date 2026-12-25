@@ -25,6 +25,30 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn web_principal_disable_allowed(
+        &mut self,
+        administrator: &str,
+        target: &str,
+    ) -> ControlResult<bool>;
+    async fn web_principal_disable(&mut self, target: &str, now: i64) -> ControlResult<bool>;
+    async fn web_project_rename(
+        &mut self,
+        p: &str,
+        name: &str,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn requirement_archived(&mut self, p: &str, id: &str) -> ControlResult<bool>;
+    async fn web_requirement_archive(
+        &mut self,
+        p: &str,
+        id: &str,
+        actor: &str,
+        archived: bool,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+
     async fn workspace_phase(
         &mut self,
         p: &str,
@@ -1075,6 +1099,65 @@ const WORKSPACE_JOINS: &str = " FROM executions e JOIN work_items i ON i.project
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn web_principal_disable_allowed(
+        &mut self,
+        administrator: &str,
+        target: &str,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN') AND EXISTS(SELECT 1 FROM principals p WHERE p.id=? AND p.kind IN ('HUMAN','EXECUTOR') AND p.enabled=1) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM project_members n JOIN principals u ON u.id=n.principal_id JOIN oauth_accounts oa ON oa.principal_id=u.id AND oa.enabled=1 AND oa.restore_locked=0 WHERE n.project_id=m.project_id AND n.role='OWNER' AND n.revoked_at_ms IS NULL AND u.enabled=1 AND u.kind='HUMAN' AND u.id<>?)) AND NOT EXISTS(SELECT 1 FROM oauth_accounts a WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND NOT EXISTS(SELECT 1 FROM oauth_accounts n JOIN principals p ON p.id=n.principal_id WHERE n.is_admin=1 AND n.enabled=1 AND n.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND n.principal_id<>?))").bind(administrator).bind(target).bind(target).bind(target).bind(target).bind(target).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn web_principal_disable(&mut self, target: &str, now: i64) -> ControlResult<bool> {
+        let n=sqlx::query("UPDATE principals SET enabled=0 WHERE id=? AND enabled=1 AND kind IN ('HUMAN','EXECUTOR')").bind(target).execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
+        if n != 1 {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE oauth_accounts SET enabled=0 WHERE principal_id=?")
+            .bind(target)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(storage)?;
+        sqlx::query("UPDATE oauth_clients SET enabled=0 WHERE actor_id=? OR grantor_id=?")
+            .bind(target)
+            .bind(target)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(storage)?;
+        sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE revoked_sec IS NULL AND (actor_id=? OR grantor_id=?)").bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("DELETE FROM oauth_pending WHERE client_id IN (SELECT client_id FROM oauth_clients WHERE actor_id=? OR grantor_id=?)").bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE oauth_web_invites SET revoked_sec=? WHERE invited_by=? AND revoked_sec IS NULL AND consumed_sec IS NULL").bind(now/1000).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(true)
+    }
+    async fn web_project_rename(
+        &mut self,
+        p: &str,
+        name: &str,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE projects SET name=?,revision=revision+1,updated_at_ms=? WHERE id=? AND revision=?").bind(name).bind(now).bind(p).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn requirement_archived(&mut self, p: &str, id: &str) -> ControlResult<bool> {
+        sqlx::query_scalar(
+            "SELECT archived_at_ms IS NOT NULL FROM requirements WHERE project_id=? AND id=?",
+        )
+        .bind(p)
+        .bind(id)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)
+    }
+    async fn web_requirement_archive(
+        &mut self,
+        p: &str,
+        id: &str,
+        actor: &str,
+        archived: bool,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE requirements SET archived_at_ms=?,archived_by=?,revision=revision+1,updated_at_ms=? WHERE project_id=? AND id=? AND revision=?").bind(archived.then_some(now)).bind(archived.then_some(actor)).bind(now).bind(p).bind(id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+
     async fn workspace_phase(
         &mut self,
         p: &str,
@@ -1125,7 +1208,7 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)
     }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
-        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM oauth_admin_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn observe(
         &mut self,
@@ -1184,7 +1267,7 @@ impl ControlTransaction for SqliteControlTransaction {
             co_partner_contracts::v1::RequirementStatus::Cancelled => "CANCELLED",
             co_partner_contracts::v1::RequirementStatus::Done => "DONE",
         });
-        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
+        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND r.archived_at_ms IS NULL AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
     }
     async fn versions_page(
         &mut self,

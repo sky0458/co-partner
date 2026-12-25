@@ -1692,3 +1692,6 @@ mod tests {
         db.close().await;
     }
 }
+
+#[path = "native_admin.rs"]
+mod native_admin;

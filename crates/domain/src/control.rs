@@ -85,7 +85,77 @@ impl ControlDomain {
         if q.topic == Topic::ProjectRef && q.project.is_none() {
             return Err(invalid("project"));
         }
+        if matches!(
+            q.topic,
+            Topic::ManageMe
+                | Topic::ManageUsers
+                | Topic::ManageClients
+                | Topic::ManageInvites
+                | Topic::ManageGrants
+        ) {
+            if q.project.is_some() || q.requirement.is_some() {
+                return Err(invalid("management_query"));
+            }
+            return self
+                .native_oauth
+                .as_ref()
+                .ok_or_else(not_found)?
+                .management_read(&actor.principal_id, actor.global_admin, q)
+                .await
+                .map_err(|_| {
+                    error(
+                        ErrorCode::Forbidden,
+                        "Management observation requires the authorized human scope.",
+                    )
+                });
+        }
         let mut tx = self.store.begin_read().await?;
+        if matches!(
+            q.topic,
+            Topic::ManageProject
+                | Topic::ManageMembers
+                | Topic::ManageRequirements
+                | Topic::ManageRequirement
+                | Topic::ManageReconcile
+                | Topic::ManageDecisions
+        ) {
+            let project = q.project.as_deref().ok_or_else(|| invalid("project"))?;
+            if matches!(q.topic, Topic::ManageRequirement)
+                && (!q.requirement.as_deref().is_some_and(canonical_uuid) || q.limit != 1)
+            {
+                return Err(invalid("requirement"));
+            }
+            if !matches!(q.topic, Topic::ManageRequirement) && q.requirement.is_some() {
+                return Err(invalid("requirement"));
+            }
+            authorize(
+                &mut *tx,
+                actor,
+                project,
+                if matches!(
+                    q.topic,
+                    Topic::ManageProject
+                        | Topic::ManageMembers
+                        | Topic::ManageReconcile
+                        | Topic::ManageDecisions
+                ) {
+                    &["OWNER"]
+                } else {
+                    &["OWNER", "EDITOR"]
+                },
+            )
+            .await?;
+            if !tx
+                .principal(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.kind == "HUMAN")
+            {
+                return Err(error(ErrorCode::Forbidden, "Human management required."));
+            }
+            return tx
+                .observe(&actor.principal_id, q, Utc::now().timestamp_millis())
+                .await;
+        }
         if let Some(project) = &q.project {
             authorize(&mut *tx, actor, project, &[]).await?
         } else {
@@ -183,6 +253,51 @@ impl ControlDomain {
             let _ = token;
             Err(denied())
         }
+    }
+    pub async fn issue_web_setup(&self) -> OAuthResult<String> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .issue_web_setup()
+            .await
+    }
+    pub async fn web_setup_status(
+        &self,
+    ) -> OAuthResult<co_partner_contracts::web_admin::SetupStatus> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_setup_status()
+            .await
+    }
+    pub async fn web_enroll(
+        &self,
+        input: co_partner_contracts::web_admin::WebEnrollment,
+        setup: bool,
+    ) -> OAuthResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_enroll(input, setup)
+            .await
+    }
+    pub async fn workbench_identity(&self, token: &str) -> OAuthResult<String> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .workbench_identity(token)
+            .await
+    }
+    pub async fn identity_mutate(
+        &self,
+        token: &str,
+        cmd: co_partner_contracts::web_admin::IdentityEnvelope,
+    ) -> OAuthResult<Value> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .identity_mutate(token, cmd)
+            .await
     }
     pub async fn oauth_initialize(&self) -> OAuthResult<()> {
         self.native_oauth
@@ -965,6 +1080,188 @@ impl ControlDomain {
         Ok(response)
     }
 
+    pub async fn web_project_rename(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::ProjectRename,
+    ) -> ControlResult<ApiSuccess<Project>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.name, 1024, "name")?;
+        let cx = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "web_project_rename",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut p = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if p.revision != expected
+            || !tx
+                .web_project_rename(&p.id, &input.name, expected, cx.now)
+                .await?
+        {
+            return Err(conflict(p.revision));
+        }
+        p.name = input.name;
+        p.revision += 1;
+        p.updated_at_ms = cx.now;
+        let result = project_dto(&p)?;
+        let event = cx.event(
+            &p.id,
+            "PROJECT",
+            &p.id,
+            "PROJECT_RENAMED",
+            json!({"revision":p.revision.to_string()}),
+        );
+        let response = cx.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn web_requirement_archive(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::ArchiveRequirement,
+    ) -> ControlResult<ApiSuccess<Value>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let cx = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "web_requirement_archive",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let row = tx
+            .requirement(&input.project_id, &input.requirement_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if row.revision != expected {
+            return Err(conflict(row.revision));
+        }
+        if tx
+            .latest_run(&row.project_id, &row.id, None)
+            .await?
+            .is_some_and(|r| matches!(r.state.as_str(), "ACTIVE" | "PAUSED" | "CANCELLING"))
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Cancel and independently reconcile the active Run before archiving.",
+            ));
+        }
+        if !tx
+            .web_requirement_archive(
+                &row.project_id,
+                &row.id,
+                &actor.principal_id,
+                input.archived,
+                expected,
+                cx.now,
+            )
+            .await?
+        {
+            return Err(conflict(expected));
+        }
+        let event = cx.event(
+            &row.project_id,
+            "REQUIREMENT",
+            &row.id,
+            if input.archived {
+                "REQUIREMENT_ARCHIVED"
+            } else {
+                "REQUIREMENT_RESTORED"
+            },
+            json!({"revision":(expected+1).to_string(),"reason":audit_reason(&input.reason)}),
+        );
+        let response = cx
+            .finish(
+                &mut *tx,
+                json!({"id":row.id,"archived":input.archived,"revision":(expected+1).to_string()}),
+                event,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn web_disable_principal(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::DisablePrincipal,
+    ) -> ControlResult<ApiSuccess<Value>> {
+        let mut tx = self.store.begin_write().await?;
+        authenticate(&mut *tx, actor).await?;
+        if !actor.global_admin
+            || actor.principal_id == input.principal_id
+            || !canonical_uuid(&input.principal_id)
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Only another authorized human administrator may disable an identity.",
+            ));
+        }
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let cx = WriteContext::new(
+            actor,
+            None,
+            "web_disable_principal",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        if !tx
+            .web_principal_disable_allowed(&actor.principal_id, &input.principal_id)
+            .await?
+        {
+            return Err(error(ErrorCode::Forbidden,"The identity cannot be disabled; preserve the last enabled administrator and project OWNER."));
+        }
+        let live = tx.live_executions(Some(&input.principal_id), None).await?;
+        revoke_executions(&mut *tx, &cx, live).await?;
+        invalidate_manual_authorizations(&mut *tx, &cx, None, Some(&input.principal_id)).await?;
+        if !tx
+            .web_principal_disable(&input.principal_id, cx.now)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Identity already inactive.",
+            ));
+        }
+        let mut event = cx.event(
+            "",
+            "PRINCIPAL",
+            &input.principal_id,
+            "PRINCIPAL_DISABLED",
+            json!({"reason":audit_reason(&input.reason)}),
+        );
+        event.project_id = None;
+        let response = cx
+            .finish(
+                &mut *tx,
+                json!({"id":input.principal_id,"enabled":false}),
+                event,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
     /// Disable new scheduling/delivery eligibility without directly changing existing leases.
     pub async fn project_set_enabled(
         &self,
@@ -1110,6 +1407,12 @@ impl ControlDomain {
             .requirement(&input.project_id, &input.requirement_id)
             .await?
             .ok_or_else(not_found)?;
+        if tx.requirement_archived(&row.project_id, &row.id).await? {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Restore the archived requirement before editing.",
+            ));
+        }
         if row.revision != expected {
             return Err(conflict(row.revision));
         }
@@ -1250,6 +1553,15 @@ impl ControlDomain {
             .requirement(&input.project_id, &input.requirement_id)
             .await?
             .ok_or_else(not_found)?;
+        if tx
+            .requirement_archived(&requirement.project_id, &requirement.id)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Restore the archived requirement before activation.",
+            ));
+        }
         let expected = positive_integer(&input.expected_revision, "expected_revision")?;
         if requirement.revision != expected {
             return Err(conflict(requirement.revision));

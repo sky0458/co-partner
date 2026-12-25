@@ -21,6 +21,17 @@ pub enum Topic {
     Body,
     ProjectRef,
     ActiveAgents,
+    ManageMe,
+    ManageUsers,
+    ManageClients,
+    ManageInvites,
+    ManageGrants,
+    ManageProject,
+    ManageMembers,
+    ManageRequirements,
+    ManageRequirement,
+    ManageReconcile,
+    ManageDecisions,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

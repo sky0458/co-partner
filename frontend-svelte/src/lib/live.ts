@@ -31,7 +31,18 @@ export type Query = {
     | "detail"
     | "body"
     | "projectRef"
-    | "activeAgents";
+    | "activeAgents"
+    | "manageMe"
+    | "manageUsers"
+    | "manageClients"
+    | "manageInvites"
+    | "manageGrants"
+    | "manageProject"
+    | "manageMembers"
+    | "manageRequirements"
+    | "manageRequirement"
+    | "manageReconcile"
+    | "manageDecisions";
   version?: string;
   project?: string;
   requirement?: string;
@@ -260,6 +271,26 @@ export class LiveDesk {
     return out;
   }
 
+  async manage(type: "identity" | "business", body: object) {
+    if (!this.token) throw new Error("请先登录");
+    const epoch = this.epoch;
+    const r = await fetch("/ui/manage/" + type, {
+      method: "POST",
+      redirect: "error",
+      cache: "no-store",
+      credentials: "omit",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + this.token,
+      },
+      body: JSON.stringify(body),
+    });
+    const out = await r.json().catch(() => ({}));
+    if (epoch !== this.epoch) throw new Error("登录身份已更换");
+    if (!r.ok)
+      throw new Error(out.message || out.error || "请求失败：" + r.status);
+    return out;
+  }
   async changePassword(current: string, next: string) {
     if (!this.token) throw new Error("请先登录");
     const r = await fetch("/ui/account/password", {

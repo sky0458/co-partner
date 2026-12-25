@@ -58,6 +58,72 @@ impl ControlService {
     pub fn native_oauth_enabled(&self) -> bool {
         self.domain.native_oauth_enabled()
     }
+    pub async fn issue_web_setup(&self) -> OAuthResult<String> {
+        self.domain.issue_web_setup().await
+    }
+    pub async fn web_setup_status(
+        &self,
+    ) -> OAuthResult<co_partner_contracts::web_admin::SetupStatus> {
+        self.domain.web_setup_status().await
+    }
+    pub async fn web_enroll(
+        &self,
+        input: co_partner_contracts::web_admin::WebEnrollment,
+        setup: bool,
+    ) -> OAuthResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+        self.domain.web_enroll(input, setup).await
+    }
+    pub async fn workbench_identity(&self, token: &str) -> OAuthResult<String> {
+        self.domain.workbench_identity(token).await
+    }
+    pub async fn identity_mutate(
+        &self,
+        token: &str,
+        cmd: co_partner_contracts::web_admin::IdentityEnvelope,
+    ) -> OAuthResult<serde_json::Value> {
+        self.domain.identity_mutate(token, cmd).await
+    }
+    pub async fn web_business(
+        &self,
+        actor: &AuthContext,
+        cmd: co_partner_contracts::web_admin::BusinessMutation,
+    ) -> ControlResult<serde_json::Value> {
+        use co_partner_contracts::web_admin::BusinessMutation::*;
+        macro_rules! result {
+            ($method:ident,$input:expr) => {
+                serde_json::to_value(self.domain.$method(actor, $input).await?.result).map_err(
+                    |_| ControlError {
+                        code: ErrorCode::InternalError,
+                        message: "Result encoding failed.".into(),
+                        retryable: false,
+                        details: Default::default(),
+                    },
+                )
+            };
+        }
+        match cmd {
+            ProjectCreate(v) => result!(project_register, v),
+            ProjectRename(v) => result!(web_project_rename, v),
+            ProjectPolicy(v) => result!(project_policy_update, v),
+            ProjectEnabled(v) => result!(project_set_enabled, v),
+            MemberSet(v) => result!(project_member_set, v),
+            ExecutorRegister(v) => result!(executor_register, v),
+            PrincipalDisable(v) => result!(web_disable_principal, v),
+            RequirementCreate(v) => result!(requirement_create, v),
+            RequirementUpdate(v) => result!(requirement_update, v),
+            RequirementArchive(v) => result!(web_requirement_archive, v),
+            RequirementActivate(v) => result!(requirement_activate, v),
+            RunPause(v) => result!(requirement_pause, v),
+            RunResume(v) => result!(requirement_resume, v),
+            RunCancel(v) => result!(requirement_cancel, v),
+            WorkPause(v) => result!(work_item_pause, v),
+            WorkResume(v) => result!(work_item_resume, v),
+            WorkCancel(v) => result!(work_item_cancel, v),
+            DecisionResolve(v) => result!(decision_resolve, v),
+            Reconcile(v) => result!(execution_reconcile, v),
+            EvidenceAttest(v) => result!(evidence_attest, v),
+        }
+    }
     pub async fn oauth_initialize(&self) -> OAuthResult<()> {
         self.domain.oauth_initialize().await
     }

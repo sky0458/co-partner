@@ -45,7 +45,7 @@ pub fn parse_local_invocation() -> Result<LocalInvocation, String> {
             use std::io::IsTerminal;
             if env::var("CO_PARTNER_LOCAL_OPERATOR").as_deref()!=Ok("1") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || env::var_os("CO_PARTNER_NATIVE_OAUTH_ORIGIN").is_none() {return Err("Native OAuth management requires a trusted local operator, configured origin and interactive private TTY.".into());}
             let mut values=vec![command.clone()];values.extend(rest.iter().cloned());
-            LocalInvocation{native_oauth_bootstrap:command=="oauth-init",database_path:db.into(),trusted_git:None,trusted_evidence_root:None,github_bindings:None,github_delivery_bindings:None,local_verified_merge:false,trusted_resources_file:None,action:Action::Native(values)}
+            LocalInvocation{native_oauth_bootstrap:command=="oauth-init"||command=="oauth-setup-issue",database_path:db.into(),trusted_git:None,trusted_evidence_root:None,github_bindings:None,github_delivery_bindings:None,local_verified_merge:false,trusted_resources_file:None,action:Action::Native(values)}
         }
         [command,db] if command=="serve-http"=>{
             LocalInvocation{native_oauth_bootstrap:false,database_path:db.into(),trusted_git:None,trusted_evidence_root:None,github_bindings:None,github_delivery_bindings:None,local_verified_merge:false,trusted_resources_file:None,action:Action::ServeHttp(Box::new(HttpConfig::from_env()?))}
@@ -174,6 +174,15 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
         "Native OAuth request rejected; no authority was assumed or credential printed.".to_owned()
     };
     match args {
+        [cmd] if cmd=="oauth-setup-issue"=>{
+            if env::var("CO_PARTNER_NATIVE_ONLY").as_deref()!=Ok("1"){return Err("Web first-run setup is allowed only in explicit native-only mode.".into())}
+            let p=service.federated_profile().ok_or("Missing configured native origin.")?;
+            println!("Issue/rotate a single-use ten-minute setup authorization for the verified empty database and exact HTTPS origin {}. It cannot reopen an initialized instance.",p.issuer);
+            confirm("ISSUE WEB SETUP")?;
+            let code=service.issue_web_setup().await.map_err(bad)?;
+            println!("Private setup authorization (one-time, ten minutes, do not paste into chat): {code}");
+            println!("Open the exact HTTPS homepage and enter it privately in the initialization form.");
+        }
         [cmd] if cmd=="oauth-init"=>{
             let p=service.federated_profile().ok_or("Missing configured native origin.")?;
             println!("Initialize an empty native authorization configuration at {}; no users or project rights will be created.",p.issuer);
@@ -248,7 +257,7 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
             println!("Invalidate all native grants, lock all native logins and disable all non-workbench registrations after a restore. Compare the latest trusted audit and verify the current actual user recovery credentials before restoring individual admin/OWNER logins. Legacy access is unchanged. Keep native ingress isolated until this completes.");
             confirm("INVALIDATE ALL NATIVE GRANTS AND LOGINS")?;service.oauth_reset_grants().await.map_err(bad)?;
         }
-        _=>return Err("Native commands: oauth-init DB | oauth-enroll-admin/human DB LOGIN DISPLAY | oauth-recover-owner DB OWNER_UUID LOGIN | oauth-register-public/confidential DB CLIENT REDIRECT HUMAN_UUID EXECUTOR_UUID | oauth-register-service DB CLIENT EXECUTOR_UUID | oauth-register-human-console DB CLIENT REDIRECT HUMAN_UUID | oauth-account-checkpoint DB LOGIN | oauth-change-password DB LOGIN | oauth-recover-login DB LOGIN | oauth-disable-client DB CLIENT | oauth-disable-login DB LOGIN | oauth-invalidate-grants DB".into())
+        _=>return Err("Native commands: oauth-setup-issue DB | oauth-init DB | oauth-enroll-admin/human DB LOGIN DISPLAY | oauth-recover-owner DB OWNER_UUID LOGIN | oauth-register-public/confidential DB CLIENT REDIRECT HUMAN_UUID EXECUTOR_UUID | oauth-register-service DB CLIENT EXECUTOR_UUID | oauth-register-human-console DB CLIENT REDIRECT HUMAN_UUID | oauth-account-checkpoint DB LOGIN | oauth-change-password DB LOGIN | oauth-recover-login DB LOGIN | oauth-disable-client DB CLIENT | oauth-disable-login DB LOGIN | oauth-invalidate-grants DB".into())
     };
     Ok(())
 }

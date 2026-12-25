@@ -1,0 +1,219 @@
+"""Disposable native-only actual browser first run, management CRUD, SDK and reset isolation."""
+import asyncio,base64,hashlib,json,os,re,secrets,socket,sqlite3,ssl,subprocess,tempfile,time,uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import parse_qs,urlsplit
+import httpx,pexpect
+from playwright.sync_api import sync_playwright
+from loopback_tls_bridge import start as tls_start
+
+def port():
+    with socket.socket() as s:s.bind(("127.0.0.1",0));return s.getsockname()[1]
+def main(binary):
+    binary=str(Path(binary).resolve())
+    assets=str(Path(__file__).resolve().parents[1]/"frontend-svelte/build")
+    with tempfile.TemporaryDirectory(prefix="cp-web-admin-real-") as tmp:
+        root=Path(tmp);db=str(root/"native.db");apiport=port();origin=f"https://127.0.0.1:{apiport}";resource=origin+"/mcp"
+        repo=root/"repo";repo.mkdir(mode=0o700)
+        repo_url="https://example.invalid/co-partner-fixture"
+        def git(*args):return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
+        git("init","-b","main");git("remote","add","origin",repo_url);git("-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","base");sha=git("rev-parse","HEAD")
+        env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1","CO_PARTNER_NATIVE_ONLY":"1","CO_PARTNER_NATIVE_OAUTH_ORIGIN":origin,"CO_PARTNER_HTTP_ENABLED":"1","CO_PARTNER_HTTP_BIND":"127.0.0.1:0","CO_PARTNER_WORKBENCH_ASSETS":assets,"CO_PARTNER_TRUSTED_GIT_URL":repo_url,"CO_PARTNER_TRUSTED_GIT_CHECKOUT":str(repo),"TOKIO_WORKER_THREADS":"2"}
+        for k in ("CO_PARTNER_OAUTH_ISSUER","CO_PARTNER_OAUTH_RESOURCE","CO_PARTNER_OAUTH_JWKS_FILE","CO_PARTNER_OAUTH_ADMIN_SUBJECTS","CO_PARTNER_FEDERATED_PROFILE"):env.pop(k,None)
+        def issue(path,ok=True):
+            child=pexpect.spawn(binary,["oauth-setup-issue",path],env=env,encoding="utf8",timeout=45)
+            try:
+                child.expect_exact("Type exactly ISSUE WEB SETUP to confirm the inspected local action.");child.sendline("ISSUE WEB SETUP");child.expect(pexpect.EOF);out=child.before;child.close()
+                assert (child.exitstatus==0)==ok
+                if ok:return re.search(r"authorization \(one-time, ten minutes, do not paste into chat\): (cpset_[A-Za-z0-9_-]{43})",out).group(1)
+            finally:
+                if child.isalive():child.terminate(force=True)
+        assert subprocess.run([binary,"oauth-setup-issue",db],env=env,input=b"ISSUE WEB SETUP\n",capture_output=True).returncode!=0
+        rotated=issue(db);setup=issue(db)
+        cert=root/"ca.pem";pk=root/"key.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1","-keyout",str(pk),"-out",str(cert)],check=True,capture_output=True)
+        spki=subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=subprocess.check_output(["openssl","x509","-in",str(cert),"-pubkey","-noout"]))
+        spki_hash=base64.b64encode(hashlib.sha256(spki).digest()).decode();tls=ssl.create_default_context(cafile=str(cert))
+        def launch(path):
+            p=subprocess.Popen([binary,"serve-http",path],env=env,stderr=subprocess.PIPE,stdout=subprocess.DEVNULL,text=True)
+            line=p.stderr.readline();m=re.search(r"listening at 127\.0\.0\.1:(\d+)",line);assert m,"server did not start"
+            return p,tls_start(int(m.group(1)),apiport,cert,pk)
+        def stop(p,proxy):
+            proxy.shutdown();proxy.server_close();p.terminate();p.wait(timeout=12)
+        def client():return httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=15,limits=httpx.Limits(max_keepalive_connections=0,max_connections=8))
+        server,proxy=launch(db);password="fixture-"+secrets.token_urlsafe(22);invite_password="invite-"+secrets.token_urlsafe(22)
+        admin_token=None;machine_secret=None;machine_id=None
+        try:
+            with client() as h:
+                q=h.get("/ui/setup");assert q.status_code==200 and q.json()["available"] and not q.json()["initialized"];assert "HttpOnly" in q.headers["set-cookie"] and "Secure" in q.headers["set-cookie"] and "SameSite=Strict" in q.headers["set-cookie"]
+                negative={"code":rotated,"csrf":q.json()["csrf"],"login":"wrong","display":"Wrong","password":password}
+                assert h.post("/ui/setup",json=negative,headers={"Origin":"https://outside.invalid"}).status_code==403
+                assert h.post("/ui/setup",json={**negative,"csrf":str(uuid.uuid4())},headers={"Origin":origin}).status_code==403
+                assert h.post("/ui/setup",json=negative,headers={"Origin":origin}).status_code==403
+                assert h.post("/ui/setup",json={**negative,"code":setup},headers={"Origin":origin}).status_code==403 # old CSRF cookie consumed
+            with sync_playwright() as play:
+                browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={spki_hash}"],headless=True)
+                page=browser.new_page()
+                page.goto(origin);page.get_by_role("heading",name="首次初始化").wait_for(timeout=15000)
+                page.get_by_label("一次性初始化授权").fill(setup)
+                page.get_by_label("本人登录名").fill("fixtureadmin");page.get_by_label("显示名称").fill("Fixture Administrator")
+                page.get_by_label("新口令",exact=True).fill(password);page.get_by_label("重复新口令").fill(password)
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/setup" and r.request.method=="POST") as rr:page.get_by_role("button",name="确认初始化并建立本人管理员").click()
+                assert rr.value.status==200
+                admin_id=rr.value.json()["principal_id"];recovery=rr.value.json()["recovery_code"];assert len(recovery)==43
+                page.get_by_test_id("recovery-code").wait_for()
+                page.get_by_role("button",name="我已妥善保存，继续登录").click()
+                page.get_by_role("button",name="管理员登录",exact=True).click();page.wait_for_url("**/oauth/authorize?*")
+                page.get_by_label("登录名").fill("fixtureadmin");page.get_by_label("密码").fill(password)
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/oauth/token" and r.request.method=="POST",timeout=20000) as token_response:page.get_by_role("button",name="本人同意并授权").click()
+                assert token_response.value.status==200;admin_token=token_response.value.json()["access_token"]
+                page.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000);page.get_by_role("button",name="管理",exact=True).click()
+                page.get_by_role("heading",name="管理工作台").wait_for()
+                page.get_by_text("新建项目",exact=True).wait_for()
+                def mutation(path,click):
+                    with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/"+path and r.request.method=="POST",timeout=20000) as result:click()
+                    assert result.value.status==200,(path,result.value.status,result.value.json().get("error"),result.value.json().get("message"))
+                    return result.value.json()
+                page.get_by_label("项目标识").fill("fixture-web");page.get_by_label("项目名称").fill("Fixture Project");page.get_by_label("可信仓库 URL").fill(repo_url)
+                page.get_by_role("button",name="明确指定我本人为新项目 OWNER").click()
+                project=mutation("business",lambda:page.get_by_role("button",name="创建项目",exact=True).click())["project"]["id"]
+                page.get_by_text("Fixture Project",exact=True).last.wait_for()
+                # Project rename uses authoritative revision and realtime reread.
+                page.get_by_label("新名称",exact=True).wait_for(timeout=12000);page.get_by_label("新名称",exact=True).fill("Renamed Fixture")
+                mutation("business",lambda:page.get_by_role("button",name="保存名称",exact=True).click())
+                page.get_by_text("Renamed Fixture",exact=True).last.wait_for()
+                page.get_by_role("button",name="用户与代理",exact=True).click()
+                page.get_by_label("真人登录名").fill("reviewer");page.get_by_label("真人显示名").fill("Independent reviewer")
+                invitation=mutation("identity",lambda:page.get_by_role("button",name="生成本人登记邀请").click())["invitation_code"]
+                page.get_by_role("button",name="我已保存",exact=True).click()
+                # Second genuine browser context. Admin never sees or sets the recipient password.
+                other=browser.new_page();other.goto(origin);other.get_by_role("button",name="接受账号邀请").click()
+                other.get_by_label("本人收到的邀请授权").fill(invitation);other.get_by_label("新口令",exact=True).fill(invite_password);other.get_by_label("重复新口令").fill(invite_password)
+                with other.expect_response(lambda r:urlsplit(r.url).path=="/ui/invitation" and r.request.method=="POST") as enrolled:other.get_by_role("button",name="确认建立本人账户").click()
+                assert enrolled.value.status==200;reviewer=enrolled.value.json()["principal_id"]
+                other.close()
+                page.get_by_role("button",name="Independent reviewer · HUMAN",exact=True).wait_for(timeout=15000)
+                page.get_by_role("button",name="Independent reviewer · HUMAN",exact=True).click()
+                mutation("business",lambda:page.get_by_role("button",name="保存档案",exact=True).click())
+                page.get_by_label("独立代理名称").fill("Fixture Agent")
+                worker=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
+                page.get_by_role("button",name="Fixture Agent · EXECUTOR",exact=True).click()
+                mutation("business",lambda:page.get_by_role("button",name="保存档案",exact=True).click())
+                page.get_by_role("button",name="成员与角色",exact=True).click();page.get_by_label("当前项目").select_option(project)
+                try:page.get_by_label("已登记主体 UUID").wait_for(timeout=7000)
+                except Exception:
+                    print("Member UI diagnostic (synthetic only):",page.locator(".admin-desk").inner_text(),flush=True)
+                    print("Project selection:",page.get_by_label("当前项目").input_value(),flush=True)
+                    raise
+                page.get_by_label("已登记主体 UUID").fill(worker)
+                page.get_by_label("DEVELOPER",exact=True).check()
+                mutation("business",lambda:page.get_by_role("button",name="保存成员角色").click())
+                page.get_by_role("button",name="Fixture Agent · EXECUTOR",exact=True).wait_for(timeout=15000)
+                page.get_by_label("已登记主体 UUID").fill(reviewer)
+                page.get_by_label("DEVELOPER",exact=True).uncheck()
+                page.get_by_label("REVIEWER",exact=True).check()
+                mutation("business",lambda:page.get_by_role("button",name="保存成员角色").click())
+                page.get_by_role("button",name="需求",exact=True).click();page.get_by_label("当前项目").select_option(project)
+                page.get_by_role("button",name="新建需求",exact=True).click()
+                page.get_by_label("标题",exact=True).fill("Fixture requirement A");page.get_by_label("Markdown 正文").fill("# Original")
+                page.get_by_label("验收条件 1",exact=True).fill("Observe actual success")
+                req=mutation("business",lambda:page.get_by_role("button",name="创建草稿").click())["requirement"]["id"]
+                page.get_by_role("button",name="保存新版本").wait_for(timeout=15000)
+                page.get_by_label("标题",exact=True).fill("Fixture requirement B")
+                mutation("business",lambda:page.get_by_role("button",name="保存新版本").click())
+                page.get_by_role("button",name="Fixture requirement B · 草稿").wait_for(timeout=15000)
+                page.once("dialog",lambda d:d.accept());mutation("business",lambda:page.get_by_role("button",name="归档需求",exact=True).click())
+                page.get_by_role("button",name="恢复需求",exact=True).wait_for(timeout=15000)
+                page.once("dialog",lambda d:d.accept());mutation("business",lambda:page.get_by_role("button",name="恢复需求",exact=True).click())
+                page.get_by_role("button",name="Fixture requirement B · 草稿").click()
+                page.get_by_label("已核验的基准提交 SHA").fill(sha)
+                page.once("dialog",lambda d:d.accept());mutation("business",lambda:page.get_by_role("button",name="转可执行").click())
+                page.get_by_role("button",name="OAuth 客户端",exact=True).click()
+                page.get_by_label("独立客户端 ID").fill("fixture-muse");page.get_by_label("代理主体 UUID").fill(worker);page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18902/callback")
+                mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
+                # Token/client old reset evidence: independently create dedicated service
+                page.get_by_role("button",name="用户与代理",exact=True).click();page.get_by_label("独立代理名称").fill("Machine Agent")
+                machine_id=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
+                page.get_by_role("button",name="OAuth 客户端",exact=True).click()
+                page.get_by_label("独立客户端 ID").fill("fixture-machine");page.get_by_label("代理主体 UUID").fill(machine_id);page.get_by_label("客户端类型").select_option("SERVICE")
+                machine_secret=mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())["client_secret"]
+                page.get_by_role("button",name="我已保存",exact=True).click()
+                # Actual API denies privileged mutations from stale or crossed identity/Origin.
+                with client() as h:
+                    auth={"Authorization":"Bearer "+admin_token,"Origin":origin}
+                    ident={"operation_id":str(uuid.uuid4()),"command":{"action":"createExecutor","display":"Idempotent Agent"}}
+                    assert h.post("/ui/manage/identity",json=ident,headers={**auth,"Origin":"https://outside.invalid"}).status_code==403
+                    first=h.post("/ui/manage/identity",json=ident,headers=auth);second=h.post("/ui/manage/identity",json=ident,headers=auth)
+                    assert first.status_code==second.status_code==200 and first.json()==second.json()
+                    deny={"action":"principalDisable","input":{"idempotency_key":str(uuid.uuid4()),"principal_id":admin_id,"reason":"fixture self/last"}}
+                    assert h.post("/ui/manage/business",json=deny,headers=auth).status_code==403
+                    # Old initial ticket cannot be replayed after genuine account appears.
+                    st=h.get("/ui/setup").json();assert st["initialized"] and not st["available"]
+                    assert h.post("/ui/setup",headers={"Origin":origin},json={"code":setup,"csrf":st["csrf"],"login":"attacker","display":"Attacker","password":password}).status_code==403
+                    old_machine=h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret));assert old_machine.status_code==200
+                    old_machine_token=old_machine.json()["access_token"]
+                    # Ordinary user requests admin scope, server must reject rather than silently elevate.
+                    state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(32);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+                    args={"client_id":"co-partner-workbench","redirect_uri":origin+"/oauth/callback","response_type":"code","resource":resource,"scope":"co-partner:mcp co-partner:admin","state":state,"code_challenge":challenge,"code_challenge_method":"S256"}
+                    form=h.get("/oauth/authorize",params=args);csrf=re.search(r'name="csrf" value="([^"]+)"',form.text).group(1)
+                    assert h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":csrf,"login":"reviewer","password":invite_password,"decision":"approve"}).status_code==403
+                browser.close()
+            issue(db,ok=False)
+            # Real official SDK uses preregistered OAuth; no hand-copied bearer.
+            from mcp import ClientSession
+            from mcp.client.auth import OAuthClientProvider
+            from mcp.client.streamable_http import streamable_http_client
+            from mcp.shared.auth import OAuthClientMetadata,OAuthClientInformationFull
+            import sys
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ops/oauth"))
+            from local_owner_console import MemoryStorage
+            async def sdk():
+                md=OAuthClientMetadata(redirect_uris=["http://127.0.0.1:18902/callback"],token_endpoint_auth_method="none",scope="co-partner:mcp")
+                storage=MemoryStorage(OAuthClientInformationFull(client_id="fixture-muse",**md.model_dump()));captured=None
+                async def open_authorization(url):
+                    nonlocal captured
+                    async with httpx.AsyncClient(verify=tls,trust_env=False,timeout=20) as h:
+                        r=await h.get(url);csrf=re.search(r'name="csrf" value="([^"]+)"',r.text).group(1)
+                        consent=await h.post(origin+"/oauth/authorize",headers={"Origin":origin},data={"csrf":csrf,"login":"fixtureadmin","password":password,"decision":"approve"});assert consent.status_code==303
+                        fields=parse_qs(urlsplit(consent.headers["location"]).query);captured=(fields["code"][0],fields["state"][0])
+                async def callback():return captured
+                auth=OAuthClientProvider(resource,md,storage,open_authorization,callback)
+                async with httpx.AsyncClient(auth=auth,verify=tls,trust_env=False,timeout=20,limits=httpx.Limits(max_keepalive_connections=0,max_connections=8)) as transport:
+                    async with streamable_http_client(resource,http_client=transport) as (read,write,_):
+                        async with ClientSession(read,write) as session:
+                            await session.initialize();assert len((await session.list_tools()).tools)==41
+                            assert not (await session.call_tool("co_partner_project_get",{"project_id":project})).isError
+                assert storage.tokens and storage.tokens.refresh_token
+            asyncio.run(sdk())
+            with sqlite3.connect(db) as c:
+                assert c.execute("PRAGMA integrity_check").fetchone()==("ok",) and not c.execute("PRAGMA foreign_key_check").fetchall()
+                assert c.execute("SELECT count(*) FROM requirement_versions WHERE requirement_id=?",(req,)).fetchone()==(2,)
+                assert c.execute("SELECT archived_at_ms FROM requirements WHERE id=?",(req,)).fetchone()==(None,)
+                assert c.execute("SELECT count(*) FROM oauth_web_receipts WHERE result_json LIKE '%invitation_code%' OR result_json LIKE '%client_secret%'").fetchone()==(0,)
+                dump="\n".join(c.iterdump())
+                for raw in [setup,rotated,password,invite_password,recovery,invitation,machine_secret,admin_token,old_machine_token]:assert raw not in dump
+            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools and authorized query",flush=True)
+        finally:stop(server,proxy)
+        # New runtime DB at the SAME canonical issuer; old credentials cannot be authorized.
+        fresh=str(root/"fresh.db");fresh_code=issue(fresh);server,proxy=launch(fresh)
+        try:
+            with client() as h:
+                assert h.post("/mcp",headers={"Authorization":"Bearer "+admin_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+                assert h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret)).status_code==401
+                assert h.get("/ui/setup").json()["available"]
+            def race(i):
+                with client() as h:
+                    status=h.get("/ui/setup").json()
+                    return h.post("/ui/setup",headers={"Origin":origin},json={"code":fresh_code,"csrf":status["csrf"],"login":f"racer{i}","display":"Independent fixture contender","password":"race-"+secrets.token_urlsafe(24)}).status_code
+            with ThreadPoolExecutor(max_workers=2) as workers:statuses=list(workers.map(race,range(2)))
+            assert sorted(statuses)==[200,403],statuses
+            issue(fresh,ok=False)
+            with sqlite3.connect(fresh) as c:
+                assert c.execute("SELECT count(*) FROM oauth_accounts WHERE is_admin=1").fetchone()==(1,)
+                assert c.execute("SELECT count(*) FROM projects").fetchone()==(0,)
+            with sqlite3.connect(db) as c:assert c.execute("SELECT count(*) FROM projects").fetchone()==(1,)
+            print("PASS: fresh empty DB same issuer rejects previous access/client secret, two actual concurrent setup submissions exactly one admin, consumed setup cannot reopen, old fixture DB unaffected",flush=True)
+        finally:stop(server,proxy)
+if __name__=="__main__":
+    import sys
+    main(sys.argv[1])

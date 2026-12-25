@@ -38,6 +38,7 @@ jobs:
         run: |
           python3 scripts/native_oauth_e2e.py target/debug/co-partner
           python3 scripts/native_oauth_e2e.py target/debug/co-partner --credentials
+          python3 scripts/web_admin_e2e.py target/debug/co-partner
       - name: Prior native 0012 account to additive 0013 recovery
         run: |
           old="$RUNNER_TEMP/cp-native-0012"; mkdir "$old"

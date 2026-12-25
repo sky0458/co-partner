@@ -35,7 +35,7 @@ def main():
             account=c.execute("SELECT password_phc,is_admin,enabled FROM oauth_accounts WHERE principal_id=?",(pid,)).fetchone()
         run(new,"oauth-recover-login",["oldadmin"],ok=False)
         with sqlite3.connect(db) as c:
-            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone()==(13,)
+            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone()==(14,)
             assert c.execute("SELECT recovery_digest,credential_checkpoint FROM oauth_accounts WHERE principal_id=?",(pid,)).fetchone()==(None,None)
         receipt=run(new,"oauth-change-password",["oldadmin"],"CHANGE PASSWORD oldadmin",changed,proof=original)
         checkpoint=re.search(r"Credential checkpoint \(non-secret, retain in independently current audit\): ([0-9a-f-]{36})",receipt).group(1)

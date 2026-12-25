@@ -2,6 +2,123 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+## `oauth_web_receipts`
+
+授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `principal_id` | TEXT | 否 | — | 1 | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `operation_id` | TEXT | 否 | — | 2 | 客户端幂等意图ID，不含秘密。 |
+| `request_digest` | TEXT | 否 | — | — | 授权页面绑定随机值摘要。 |
+| `result_json` | TEXT | 否 | — | — | 已提交业务响应的 JSON 对象，用于丢包重放。 |
+| `created_sec` | INTEGER | 否 | — | — | UTC epoch秒创建时间。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE oauth_web_receipts (
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：operation_id — 客户端幂等意图ID，不含秘密。
+    operation_id TEXT NOT NULL,
+    -- 字典：request_digest — 授权页面绑定随机值摘要。
+    request_digest TEXT NOT NULL,
+    -- 字典：result_json — 已提交业务响应的 JSON 对象，用于丢包重放。
+    result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    PRIMARY KEY(principal_id,operation_id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_oauth_web_receipts_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `oauth_web_setup`
+
+一次性Web初始化授权：本机可信操作员签发、消费后永久关闭、持久限速。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 单例常量 1；保证同一数据库所有进程使用相同签名密钥。 |
+| `ticket_digest` | TEXT | 是 | — | — | 高熵一次性授权的SHA256摘要，不存原值。 |
+| `expires_sec` | INTEGER | 否 | 0 | — | UTC epoch秒过期时间。 |
+| `consumed_sec` | INTEGER | 是 | — | — | UTC epoch秒首次消费时间。 |
+| `window_sec` | INTEGER | 否 | 0 | — | 登录限流UTC epoch秒窗口。 |
+| `attempt_count` | INTEGER | 否 | 0 | — | 当前窗口尝试数。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE oauth_web_setup (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：ticket_digest — 高熵一次性授权的SHA256摘要，不存原值。
+    ticket_digest TEXT CHECK(ticket_digest IS NULL OR length(ticket_digest)=64),
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL DEFAULT 0,
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER,
+    -- 字典：window_sec — 登录限流UTC epoch秒窗口。
+    window_sec INTEGER NOT NULL DEFAULT 0,
+    -- 字典：attempt_count — 当前窗口尝试数。
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0)
+) STRICT;
+```
+
+**索引：**
+
+## `oauth_web_invites`
+
+人类独立登记邀请：真实管理员签发，本人设置密码，短时可撤销。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 人类独立登记邀请 UUID；服务端生成规范小写字符串。 |
+| `ticket_digest` | TEXT | 否 | — | — | 高熵一次性授权的SHA256摘要，不存原值。 |
+| `login_name` | TEXT | 否 | — | — | 明确登记的本地登录名。 |
+| `display_name` | TEXT | 否 | — | — | 便于人阅读的主体显示名称，不用作认证凭证。 |
+| `is_admin` | INTEGER | 否 | — | — | 是否由本机明确登记为独立全局管理员，不继承项目角色。 |
+| `invited_by` | TEXT | 否 | — | — | 真实签发邀请的人类管理员主体UUID。 |
+| `created_sec` | INTEGER | 否 | — | — | UTC epoch秒创建时间。 |
+| `expires_sec` | INTEGER | 否 | — | — | UTC epoch秒过期时间。 |
+| `consumed_sec` | INTEGER | 是 | — | — | UTC epoch秒首次消费时间。 |
+| `revoked_sec` | INTEGER | 是 | — | — | UTC epoch秒撤销时间。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE oauth_web_invites (
+    -- 字典：id — 人类独立登记邀请 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：ticket_digest — 高熵一次性授权的SHA256摘要，不存原值。
+    ticket_digest TEXT NOT NULL UNIQUE CHECK(length(ticket_digest)=64),
+    -- 字典：login_name — 明确登记的本地登录名。
+    login_name TEXT NOT NULL,
+    -- 字典：display_name — 便于人阅读的主体显示名称，不用作认证凭证。
+    display_name TEXT NOT NULL,
+    -- 字典：is_admin — 是否由本机明确登记为独立全局管理员，不继承项目角色。
+    is_admin INTEGER NOT NULL CHECK(is_admin IN(0,1)),
+    -- 字典：invited_by — 真实签发邀请的人类管理员主体UUID。
+    invited_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL,
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_oauth_web_invites_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_oauth_web_invites_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `uq_oauth_pending_invite_login`：每个登录名同一时刻只有一条未消费未撤销的邀请。。
+  `CREATE UNIQUE INDEX uq_oauth_pending_invite_login ON oauth_web_invites(login_name) WHERE consumed_sec IS NULL AND revoked_sec IS NULL`
+
 ## `oauth_account_rate`
 
 原生OAuth：账号摘要对应的短期限速窗口。
@@ -597,6 +714,8 @@ CREATE TABLE project_policies (
 | `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+| `archived_at_ms` | INTEGER | 是 | — | — | 逻辑归档时间，空为活跃；永不抹除历史。 |
+| `archived_by` | TEXT | 是 | — | — | 执行归档的真实授权主体UUID。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -617,7 +736,7 @@ CREATE TABLE requirements (
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     created_at_ms INTEGER NOT NULL,
     -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
-    updated_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL, archived_at_ms INTEGER, archived_by TEXT REFERENCES principals(id),
     UNIQUE (project_id,id),
     UNIQUE (project_id,external_ref),
     FOREIGN KEY (project_id,id,head_version) REFERENCES requirement_versions(project_id,requirement_id,version) DEFERRABLE INITIALLY DEFERRED

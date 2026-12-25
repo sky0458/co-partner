@@ -4,6 +4,9 @@
   let oauthProfile = $state<oauthLogin.Profile | null>(null),
     oauthStatus = $state("");
   import HumanReview from "$lib/HumanReview.svelte";
+  import EnrollmentGate from "$lib/EnrollmentGate.svelte";
+  import AdminDesk from "$lib/AdminDesk.svelte";
+  let manageOpen = $state(false);
   import { Button, Badge } from "flowbite-svelte";
   import {
     LiveDesk,
@@ -107,6 +110,7 @@
     return typeof t === "number" && t > 0 ? timeFormat.format(t) : "—";
   }
   function selectNav(n: "tasks" | "projects" | "agents") {
+    manageOpen = false;
     nav = n;
     catalogPage = 0;
     mobileMenu = false;
@@ -173,6 +177,7 @@
     activeAgents = initial();
     returnFocus = null;
     token = "";
+    manageOpen = false;
   }
   function connect() {
     if (!token.trim()) return;
@@ -554,6 +559,13 @@
       >{#if isAuth}{#if oauthProfile && oauthProfile.issuer === oauthProfile.origin}<button
             class="textbtn"
             onclick={() => {
+              manageOpen = !manageOpen;
+              clearDetail();
+              fullRef = null;
+            }}>{manageOpen ? "任务工作台" : "管理"}</button
+          ><button
+            class="textbtn"
+            onclick={() => {
               passwordPanel = !passwordPanel;
               if (!passwordPanel) clearPassword();
             }}>修改密码</button
@@ -616,7 +628,20 @@
           {#if passwordNotice}<span role="alert">{passwordNotice}</span>{/if}
         </form>
       {/if}
-      {#if !isAuth && oauthProfile}
+      {#if !isAuth && oauthProfile && oauthProfile.issuer === oauthProfile.origin}
+        <EnrollmentGate
+          onLogin={(admin) => {
+            if (oauthProfile)
+              void oauthLogin
+                .start(oauthProfile, admin)
+                .catch(
+                  () =>
+                    (oauthStatus =
+                      "OAuth 登录无法启动，请核对 HTTPS 授权入口。"),
+                );
+          }}
+        />
+      {:else if !isAuth && oauthProfile}
         <button
           onclick={() => {
             if (oauthProfile)
@@ -661,7 +686,9 @@
       {#if current.state === "stale"}<p role="status" class="notice">
           连接中断。保留的是上次快照，不代表此刻的状态。
         </p>{/if}
-      {#if nav === "tasks"}
+      {#if manageOpen && isAuth}
+        <AdminDesk {desk} projects={projects.rows} />
+      {:else if nav === "tasks"}
         <div class="metrics">
           {#each [["", "全部需求"], ["READY", "待执行"], ["ACTIVE", "进行中"], ["ATTENTION", "需要处理"], ["DONE", "已完成"]] as metric, i}<button
               class={{ active: status === metric[0] }}

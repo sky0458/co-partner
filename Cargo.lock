@@ -322,6 +322,7 @@ version = "0.1.3"
 dependencies = [
  "co-partner-contracts",
  "co-partner-domain",
+ "serde_json",
 ]
 
 [[package]]
