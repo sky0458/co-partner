@@ -19,6 +19,13 @@ def main(binary):
         def git(*args):return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
         git("init","-b","main");git("remote","add","origin",repo_url);git("-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","base");sha=git("rev-parse","HEAD")
         env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1","CO_PARTNER_NATIVE_ONLY":"1","CO_PARTNER_NATIVE_OAUTH_ORIGIN":origin,"CO_PARTNER_HTTP_ENABLED":"1","CO_PARTNER_HTTP_BIND":"127.0.0.1:0","CO_PARTNER_WORKBENCH_ASSETS":assets,"CO_PARTNER_TRUSTED_GIT_URL":repo_url,"CO_PARTNER_TRUSTED_GIT_CHECKOUT":str(repo),"TOKIO_WORKER_THREADS":"2"}
+        workspace=root/"workspaces";workspace.mkdir(mode=0o700);registry=root/"trusted-git.json"
+        old_project=str(uuid.uuid4())
+        def bind_repo(projects):
+            registry.write_text(json.dumps([{"repository_url":repo_url,"checkout":str(repo),"workspace_root":str(workspace),"projects":projects}]))
+            registry.chmod(0o600)
+        bind_repo([old_project]);env["CO_PARTNER_GIT_REGISTRY"]=str(registry)
+        env.pop("CO_PARTNER_TRUSTED_GIT_URL",None);env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
         for k in ("CO_PARTNER_OAUTH_ISSUER","CO_PARTNER_OAUTH_RESOURCE","CO_PARTNER_OAUTH_JWKS_FILE","CO_PARTNER_OAUTH_ADMIN_SUBJECTS","CO_PARTNER_FEDERATED_PROFILE"):env.pop(k,None)
         def issue(path,ok=True):
             child=pexpect.spawn(binary,["oauth-setup-issue",path],env=env,encoding="utf8",timeout=45)
@@ -26,6 +33,14 @@ def main(binary):
                 child.expect_exact("Type exactly ISSUE WEB SETUP to confirm the inspected local action.");child.sendline("ISSUE WEB SETUP");child.expect(pexpect.EOF);out=child.before;child.close()
                 assert (child.exitstatus==0)==ok
                 if ok:return re.search(r"authorization \(one-time, ten minutes, do not paste into chat\): (cpset_[A-Za-z0-9_-]{43})",out).group(1)
+            finally:
+                if child.isalive():child.terminate(force=True)
+        def disable_login(path,login,ok):
+            child=pexpect.spawn(binary,["oauth-disable-login",path,login],env=env,encoding="utf8",timeout=45)
+            try:
+                child.expect_exact("Type exactly DISABLE LOGIN "+login+" to confirm the inspected local action.")
+                child.sendline("DISABLE LOGIN "+login);child.expect(pexpect.EOF);child.close()
+                assert (child.exitstatus==0)==ok
             finally:
                 if child.isalive():child.terminate(force=True)
         assert subprocess.run([binary,"oauth-setup-issue",db],env=env,input=b"ISSUE WEB SETUP\n",capture_output=True).returncode!=0
@@ -74,10 +89,15 @@ def main(binary):
                     with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/"+path and r.request.method=="POST",timeout=20000) as result:click()
                     assert result.value.status==200,(path,result.value.status,result.value.json().get("error"),result.value.json().get("message"))
                     return result.value.json()
-                page.get_by_label("项目标识").fill("fixture-web");page.get_by_label("项目名称").fill("Fixture Project");page.get_by_label("可信仓库 URL").fill(repo_url)
+                page.get_by_label("项目标识").fill("fixture-web");page.get_by_label("项目名称").fill("Fixture Project");page.get_by_label("可信仓库 URL").select_option(repo_url)
                 page.get_by_role("button",name="明确指定我本人为新项目 OWNER").click()
-                project=mutation("business",lambda:page.get_by_role("button",name="创建项目",exact=True).click())["project"]["id"]
+                registered=mutation("business",lambda:page.get_by_role("button",name="创建项目",exact=True).click());project=registered["project"]["id"]
+                assert project!=old_project
+                with client() as h:
+                    rejected={"action":"projectCreate","input":{"idempotency_key":str(uuid.uuid4()),"slug":"untrusted","name":"Arbitrary URL","repository_url":"https://outside.invalid/other","target_ref":"refs/heads/main","owner_principal_id":admin_id,"policy":registered["policy"]["policy"]}}
+                    assert h.post("/ui/manage/business",headers={"Authorization":"Bearer "+admin_token,"Origin":origin},json=rejected).status_code==403
                 page.get_by_text("Fixture Project",exact=True).last.wait_for()
+                page.get_by_text("待操作员绑定新项目 UUID",exact=False).wait_for(timeout=15000)
                 # Project rename uses authoritative revision and realtime reread.
                 page.get_by_label("新名称",exact=True).wait_for(timeout=12000);page.get_by_label("新名称",exact=True).fill("Renamed Fixture")
                 mutation("business",lambda:page.get_by_role("button",name="保存名称",exact=True).click())
@@ -112,12 +132,27 @@ def main(binary):
                 page.get_by_label("已登记主体 UUID").fill(reviewer)
                 page.get_by_label("DEVELOPER",exact=True).uncheck()
                 page.get_by_label("REVIEWER",exact=True).check()
+                page.get_by_label("EDITOR",exact=True).check()
                 mutation("business",lambda:page.get_by_role("button",name="保存成员角色").click())
                 page.get_by_role("button",name="需求",exact=True).click();page.get_by_label("当前项目").select_option(project)
                 page.get_by_role("button",name="新建需求",exact=True).click()
                 page.get_by_label("标题",exact=True).fill("Fixture requirement A");page.get_by_label("Markdown 正文").fill("# Original")
                 page.get_by_label("验收条件 1",exact=True).fill("Observe actual success")
-                req=mutation("business",lambda:page.get_by_role("button",name="创建草稿").click())["requirement"]["id"]
+                created=mutation("business",lambda:page.get_by_role("button",name="创建草稿").click());req=created["requirement"]["id"]
+                # The registered URL and old project UUID do not authorize a new project.
+                with client() as h:
+                    header={"Authorization":"Bearer "+admin_token,"Origin":origin}
+                    with sqlite3.connect(db) as c:revision=str(c.execute("SELECT revision FROM requirements WHERE id=?",(req,)).fetchone()[0])
+                    op={"action":"requirementActivate","input":{"idempotency_key":str(uuid.uuid4()),"project_id":project,"requirement_id":req,"expected_revision":revision,"version":"1","base_sha":sha,"plan":None,"rerun_from":None}}
+                    assert h.post("/ui/manage/business",headers=header,json=op).status_code==403
+                # The local fixture deployment operator explicitly binds the *new* UUID.
+                # Only operator-maintained private config changes; no arbitrary Web paths.
+                stop(server,proxy);bind_repo([project]);server,proxy=launch(db)
+                page.get_by_label("管理分类").get_by_role("button",name="项目",exact=True).click()
+                page.get_by_text("已绑定可信仓库，可选择独立需求基线。",exact=True).wait_for(timeout=25000)
+                page.get_by_role("button",name="需求",exact=True).click()
+                page.get_by_role("button",name="Fixture requirement A · 草稿").click()
+                page.get_by_label("独立需求仓库").select_option(repo_url)
                 page.get_by_role("button",name="保存新版本").wait_for(timeout=15000)
                 page.get_by_label("标题",exact=True).fill("Fixture requirement B")
                 mutation("business",lambda:page.get_by_role("button",name="保存新版本").click())
@@ -128,6 +163,24 @@ def main(binary):
                 page.get_by_role("button",name="Fixture requirement B · 草稿").click()
                 page.get_by_label("已核验的基准提交 SHA").fill(sha)
                 page.once("dialog",lambda d:d.accept());mutation("business",lambda:page.get_by_role("button",name="转可执行").click())
+                # An independently authenticated EDITOR can select the project-bound
+                # repository and create a draft, but cannot activate as OWNER.
+                editor=browser.new_page();editor.goto(origin);editor.get_by_role("button",name="使用 OAuth 登录工作台").click()
+                editor.wait_for_url("**/oauth/authorize?*");editor.get_by_label("登录名").fill("reviewer");editor.get_by_label("密码").fill(invite_password)
+                editor.get_by_role("button",name="本人同意并授权").click()
+                editor.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000);editor.get_by_role("button",name="管理",exact=True).click()
+                editor.get_by_label("管理分类").get_by_role("button",name="需求",exact=True).click()
+                editor.get_by_label("当前项目").select_option(project)
+                editor.get_by_role("button",name="新建需求",exact=True).click()
+                editor.get_by_label("独立需求仓库").select_option(repo_url)
+                editor.get_by_label("标题",exact=True).fill("Independent EDITOR draft");editor.get_by_label("Markdown 正文").fill("Draft only")
+                editor.get_by_label("验收条件 1").fill("No independent execution yet")
+                with editor.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/business" and r.request.method=="POST") as draft:
+                    editor.get_by_role("button",name="创建草稿").click()
+                assert draft.value.status==200
+                editor.get_by_label("已核验的基准提交 SHA").fill(sha)
+                assert editor.get_by_role("button",name="转可执行").is_disabled()
+                editor.close()
                 page.get_by_role("button",name="OAuth 客户端",exact=True).click()
                 page.get_by_label("独立客户端 ID").fill("fixture-muse");page.get_by_label("代理主体 UUID").fill(worker);page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18902/callback")
                 mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
@@ -178,8 +231,47 @@ def main(binary):
                     assert h.post("/ui/manage/identity",json=ident,headers=ordinary).status_code==401
                     reviewer_admin=wb("reviewer",invite_password,True)
                     assert h.post("/ui/manage/business",headers=reviewer_admin,json=deny).status_code==403 # another admin cannot disable last owner
-                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
+                    # While a second admin exists, the only actual project owner still
+                    # cannot lose native login through the real local TTY.
+                    disable_login(db,"fixtureadmin",False)
+                    old_pending=ident_action({"action":"inviteHuman","login":"demoted-invite","display":"Demoted invitation","admin":False},headers=reviewer_admin)
+                    assert old_pending.status_code==200
+                    race_pending=ident_action({"action":"inviteHuman","login":"race-invite","display":"Race invitation","admin":False},headers=reviewer_admin)
+                    assert race_pending.status_code==200
+                    def redeem_invite(code):
+                        with client() as c:
+                            csrf=c.get("/ui/setup").json()["csrf"]
+                            return c.post("/ui/invitation",headers={"Origin":origin},json={"code":code,"csrf":csrf,"login":"","display":"","password":"test-"+secrets.token_urlsafe(24)}).status_code
+                    # HTTP exchange races a real serialized admin demotion; never revive an
+                    # unused invitation when the inviter is legally promoted again.
+                    with ThreadPoolExecutor(max_workers=2) as workers:
+                        future=workers.submit(redeem_invite,race_pending.json()["invitation_code"])
+                        assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
+                        raced=future.result()
+                    assert raced in (200,403),raced
                     assert h.post("/ui/manage/identity",json=ident,headers=reviewer_admin).status_code==401
+                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":True}).status_code==200
+                    assert redeem_invite(old_pending.json()["invitation_code"])==403
+                    assert redeem_invite(race_pending.json()["invitation_code"])==403
+                    with sqlite3.connect(db) as c:
+                        assert c.execute("SELECT revoked_sec FROM oauth_web_invites WHERE id=?",(old_pending.json()["id"],)).fetchone()[0] is not None
+                        settled=c.execute("SELECT consumed_sec,revoked_sec FROM oauth_web_invites WHERE id=?",(race_pending.json()["id"],)).fetchone()
+                        assert (settled[0] is not None)==(raced==200) and (settled[0] is not None or settled[1] is not None)
+                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
+                    # Another OWNER is real and active when assigned, then allowed to
+                    # lose its native login because the primary actual owner remains.
+                    def member_set(id,enable,roles):
+                        with sqlite3.connect(db) as c:rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0])
+                        cmd={"action":"memberSet","input":{"idempotency_key":str(uuid.uuid4()),"project_id":project,"principal_id":id,"expected_revision":rev,"enabled":enable,"roles":roles,"reason":"fixture lifecycle"}}
+                        return h.post("/ui/manage/business",headers=auth,json=cmd)
+                    assert member_set(reviewer,True,["OWNER","REVIEWER"]).status_code==200
+                    disable_login(db,"reviewer",True)
+                    assert member_set(admin_id,False,[]).status_code==409
+                    assert member_set(reviewer,True,["OWNER"]).status_code==400
+                    bad_owner={"action":"projectCreate","input":{"idempotency_key":str(uuid.uuid4()),"slug":"inactive-owner","name":"Disabled Owner","repository_url":repo_url,"target_ref":"refs/heads/main","owner_principal_id":reviewer,"policy":registered["policy"]["policy"]}}
+                    assert h.post("/ui/manage/business",headers=auth,json=bad_owner).status_code==400
+                    assert member_set(reviewer,False,[]).status_code==200
+                    disable_login(db,"fixtureadmin",False)
                     temp_agent=first.json()["id"]
                     assert ident_action({"action":"rename","id":temp_agent,"display":"Renamed temporary actor"}).status_code==200
                     assert h.post("/ui/manage/business",headers=auth,json={"action":"principalDisable","input":{"principal_id":temp_agent,"idempotency_key":str(uuid.uuid4()),"reason":"fixture retire"}}).status_code==200
@@ -217,6 +309,14 @@ def main(binary):
                         async with ClientSession(read,write) as session:
                             await session.initialize();assert len((await session.list_tools()).tools)==41
                             assert not (await session.call_tool("co_partner_project_get",{"project_id":project})).isError
+                            result=await session.call_tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":str(uuid.uuid4()),"phase":"DEVELOP"})
+                            assert not result.isError
+                            payload=result.structuredContent or json.loads(result.content[0].text)
+                            assignment=payload["result"]["assignment"]
+                            spec=assignment["workspace_spec"]
+                            actual=Path(spec["worktree_path"])
+                            assert spec["base_sha"]==sha and workspace in actual.parents and actual.is_dir()
+                            assert subprocess.check_output(["git","-C",str(actual),"rev-parse","HEAD"],text=True).strip()==sha
                 assert storage.tokens and storage.tokens.refresh_token
                 sdk_tokens["access"]=storage.tokens.access_token;sdk_tokens["refresh"]=storage.tokens.refresh_token
             asyncio.run(sdk())
@@ -236,15 +336,28 @@ def main(binary):
                 assert c.execute("SELECT count(*) FROM oauth_web_receipts WHERE result_json LIKE '%invitation_code%' OR result_json LIKE '%client_secret%'").fetchone()==(0,)
                 dump="\n".join(c.iterdump())
                 for raw in [setup,rotated,password,invite_password,recovery,invitation,machine_secret,admin_token,old_machine_token]:assert raw not in dump
-            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, last OWNER/admin, explicit promotion and later revoke, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools and authorized query",flush=True)
+            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, actual login OWNER/admin protection via TTY, concurrent demotion and invitation redemption, no invite resurrection after regrant, explicit operator repository UUID binding, arbitrary URL rejection, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools, authorized query and manual isolated Git claim",flush=True)
         finally:stop(server,proxy)
         # New runtime DB at the SAME canonical issuer; old credentials cannot be authorized.
-        fresh=str(root/"fresh.db");fresh_code=issue(fresh);server,proxy=launch(fresh)
+        fresh=str(root/"fresh.db");bind_repo([])
+        pre_restore=issue(fresh)
+        child=pexpect.spawn(binary,["oauth-invalidate-grants",fresh],env=env,encoding="utf8",timeout=45)
+        try:
+            child.expect_exact("Type exactly INVALIDATE ALL NATIVE GRANTS AND LOGINS to confirm the inspected local action.")
+            child.sendline("INVALIDATE ALL NATIVE GRANTS AND LOGINS");child.expect(pexpect.EOF);child.close();assert child.exitstatus==0
+        finally:
+            if child.isalive():child.terminate(force=True)
+        server,proxy=launch(fresh)
+        try:
+            with client() as h:assert not h.get("/ui/setup").json()["available"]
+        finally:stop(server,proxy)
+        fresh_code=issue(fresh);server,proxy=launch(fresh)
         try:
             with client() as h:
                 assert h.post("/mcp",headers={"Authorization":"Bearer "+admin_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
                 assert h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret)).status_code==401
-                assert h.get("/ui/setup").json()["available"]
+                st=h.get("/ui/setup").json();assert st["available"]
+                assert h.post("/ui/setup",headers={"Origin":origin},json={"code":pre_restore,"csrf":st["csrf"],"login":"stale","display":"Stale setup","password":"test-"+secrets.token_urlsafe(24)}).status_code==403
             def race(i):
                 with client() as h:
                     status=h.get("/ui/setup").json()
@@ -253,7 +366,10 @@ def main(binary):
             assert sorted(statuses)==[200,403],statuses
             issue(fresh,ok=False)
             with sqlite3.connect(fresh) as c:
-                assert c.execute("SELECT count(*) FROM oauth_accounts WHERE is_admin=1").fetchone()==(1,)
+                winner=c.execute("SELECT login_name FROM oauth_accounts WHERE is_admin=1").fetchone()[0]
+            disable_login(fresh,winner,False)
+            with sqlite3.connect(fresh) as c:
+                assert c.execute("SELECT count(*) FROM oauth_accounts WHERE is_admin=1 AND enabled=1").fetchone()==(1,)
                 assert c.execute("SELECT count(*) FROM projects").fetchone()==(0,)
             with sqlite3.connect(db) as c:assert c.execute("SELECT count(*) FROM projects").fetchone()==(1,)
             print("PASS: fresh empty DB same issuer rejects previous access/client secret, two actual concurrent setup submissions exactly one admin, consumed setup cannot reopen, old fixture DB unaffected",flush=True)

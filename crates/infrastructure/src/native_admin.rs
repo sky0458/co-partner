@@ -354,6 +354,9 @@ impl NativeOAuth {
                     .await
                     .map_err(unavailable)?;
                 sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE actor_id=? AND revoked_sec IS NULL").bind(now).bind(&id).execute(&mut *t).await.map_err(unavailable)?;
+                if !admin {
+                    Self::revoke_invites(&mut t, Some(&id), now).await?;
+                }
                 Self::event(
                     &mut t,
                     Some(&administrator),

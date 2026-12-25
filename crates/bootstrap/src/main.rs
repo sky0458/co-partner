@@ -40,6 +40,11 @@ async fn start() -> Result<(), String> {
                 "Native and external compatibility profiles are mutually exclusive.".into(),
             );
         }
+        let native_only = match std::env::var("CO_PARTNER_NATIVE_ONLY").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("Invalid native-only mode.".into()),
+        };
         domain = domain.with_native_oauth(Arc::new(
             co_partner_infrastructure::NativeOAuth::connect(
                 repository.clone(),
@@ -47,7 +52,8 @@ async fn start() -> Result<(), String> {
                 invocation.native_oauth_bootstrap,
             )
             .await
-            .map_err(|_| "Native OAuth origin/init rejected.")?,
+            .map_err(|_| "Native OAuth origin/init rejected.")?
+            .with_native_only(native_only),
         ));
     }
     #[cfg(unix)]

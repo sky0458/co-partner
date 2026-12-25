@@ -244,7 +244,7 @@ async fn native_command(service: &ControlService, args: &[String]) -> Result<(),
             show_recovery(receipt)?;
         }
         [cmd,login] if cmd=="oauth-disable-login"=>{
-            println!("Disable this native login and revoke its grants. Existing project roles and legacy login remain unchanged. Verify the actual admin/OWNER has an independently stored recovery credential before proceeding. Recovery requires that credential and verified identity, never just operator authority.");
+            println!("Disable this native login and revoke its grants and unused invitations. Existing project roles and legacy login remain unchanged. In native-only or Web-initialized databases the last usable administrator or project OWNER cannot be disabled. Verify the actual admin/OWNER has an independently stored recovery credential before proceeding. Recovery requires that credential and verified identity, never just operator authority.");
             confirm(&format!("DISABLE LOGIN {login}"))?;
             service.oauth_disable_login(login).await.map_err(bad)?;
         }

@@ -74,8 +74,10 @@ impl LocalGitRegistry {
         let mut areas: Vec<PathBuf> = Vec::new();
         for row in rows {
             root(&row.workspace_root)?;
-            if row.projects.is_empty()
-                || row.projects.len() > 512
+            // Empty project grants are legitimate pre-registration: the URL may
+            // be selected by an administrator, but no scoped Git action is allowed
+            // until an actual new project UUID is explicitly configured.
+            if row.projects.len() > 512
                 || row.projects.iter().any(|p| Uuid::parse_str(p).is_err())
                 || row.workspace_root.starts_with(&row.checkout)
                 || row.checkout.starts_with(&row.workspace_root)
@@ -228,6 +230,13 @@ impl Entry {
 }
 #[async_trait]
 impl TrustedGit for LocalGitRegistry {
+    fn trusted_repositories(&self) -> Vec<String> {
+        let mut urls: BTreeSet<_> = self.entries.keys().cloned().collect();
+        if let Some(g) = self.fallback.as_ref() {
+            urls.insert(g.repository.clone());
+        }
+        urls.into_iter().collect()
+    }
     fn manages_project(&self, p: &str) -> bool {
         self.entries.values().any(|e| e.projects.contains(p))
     }

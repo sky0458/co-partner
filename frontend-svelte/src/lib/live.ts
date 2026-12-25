@@ -14,6 +14,9 @@ export type Meta = {
   more?: boolean;
   bodyVersion?: string;
   bodyPageCount?: number;
+  boundRepositories?: string[];
+  defaultRepository?: string;
+  defaultBaseRef?: string;
 };
 export type View = {
   rows: Row[];

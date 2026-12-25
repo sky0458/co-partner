@@ -23,6 +23,10 @@ pub struct CandidateProof {
 }
 #[async_trait]
 pub trait TrustedGit: Send + Sync {
+    /// Public repository identifiers only; never disclose local paths or credentials.
+    fn trusted_repositories(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn manages_project(&self, _project: &str) -> bool {
         false
     }
@@ -335,6 +339,9 @@ impl LocalGitManager {
 }
 #[async_trait]
 impl TrustedGit for LocalGitManager {
+    fn trusted_repositories(&self) -> Vec<String> {
+        vec![self.repository.clone()]
+    }
     async fn verify_base(
         &self,
         repository: &str,

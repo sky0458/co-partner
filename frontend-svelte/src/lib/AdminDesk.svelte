@@ -129,6 +129,9 @@
     pr = $derived(projectData.rows[0]),
     selectedRequirement = $derived(detail.rows[0]);
   let admin = $derived(!!(me.state === "live" && current?.admin));
+  const requirementRepositories = $derived(
+    (list.meta.boundRepositories ?? pr?.boundRepositories ?? []) as string[],
+  );
   const key = () => crypto.randomUUID();
   $effect(() => desk.observe({ topic: "manageMe", limit: 1 }, (v) => (me = v)));
   $effect(() => {
@@ -243,8 +246,11 @@
     title = "";
     body = "";
     priority = 50;
-    reqRepo = "";
-    reqRef = "refs/heads/main";
+    const defaultRepository = list.meta.defaultRepository ?? pr?.repository;
+    reqRepo = requirementRepositories.includes(defaultRepository)
+      ? defaultRepository
+      : "";
+    reqRef = list.meta.defaultBaseRef ?? pr?.baseRef ?? "refs/heads/main";
     criteria = [{ id: key(), text: "" }];
     references = [];
     commit = "";
@@ -530,12 +536,17 @@
           >
           <label>项目名称<input bind:value={projectName} required /></label>
           <label
-            >可信仓库 URL<input
-              bind:value={repo}
-              required
-              placeholder="https://github.com/owner/repo"
-            /></label
+            >可信仓库 URL<select bind:value={repo} required>
+              <option value="">选择已受信的仓库</option>
+              {#each current?.trustedRepositories ?? [] as r}<option value={r}
+                  >{r}</option
+                >{/each}
+            </select></label
           >
+          <small
+            >仅显示服务器操作员预先登记的仓库，不接受任意路径。
+            {#if !current?.trustedRepositories?.length}请操作员先配置可信仓库。{/if}
+          </small>
           <label>默认分支<input bind:value={baseRef} required /></label>
           <label
             >真实项目 OWNER UUID<input
@@ -561,12 +572,24 @@
               placeholder="空白则使用上方默认安全策略"
             ></textarea>
           </details>
-          <Button type="submit" disabled={busy}>创建项目</Button>
+          <Button
+            type="submit"
+            disabled={busy || !current?.trustedRepositories?.includes(repo)}
+            >创建项目</Button
+          >
         </form>
       </details>{/if}
     {#if pr && projectData.state === "live"}
       <h3>{pr.label}</h3>
       <p>{pr.repository} · {pr.baseRef} · {pr.enabled ? "启用" : "停用"}</p>
+      <p>项目 UUID：<code>{pr.id}</code></p>
+      {#if pr.boundRepositories?.length}
+        <p>已绑定可信仓库，可选择独立需求基线。</p>
+      {:else}
+        <p class="notice">
+          待操作员绑定新项目 UUID 到可信仓库并重载配置。草稿可编辑，但无法激活。
+        </p>
+      {/if}
       <div class="admin-actions">
         <label>新名称<input bind:value={projectName} /></label><Button
           disabled={busy || !projectName.trim()}
@@ -724,8 +747,15 @@
           /></label
         >
         <label
-          >独立需求仓库（空白为项目默认）<input bind:value={reqRepo} /></label
+          >独立需求仓库<select bind:value={reqRepo}>
+            <option value="">尚无基线（仅草稿）</option>
+            {#each requirementRepositories as r}<option value={r}>{r}</option
+              >{/each}
+          </select></label
         ><label>Base Branch<input bind:value={reqRef} /></label>
+        {#if !requirementRepositories.length}<small
+            >请先完成项目可信仓库绑定；可保存草稿。</small
+          >{/if}
         <b>验收条件</b>{#each criteria as criterion, i (criterion.id)}<div
             class="admin-actions"
           >
@@ -775,7 +805,11 @@
               placeholder="完整40或64位SHA"
             /></label
           ><Button
-            disabled={busy || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)}
+            disabled={busy ||
+              !pr?.boundRepositories?.includes(
+                selectedRequirement.base?.repository_url,
+              ) ||
+              !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)}
             onclick={() =>
               confirmAction(
                 "确认冻结当前需求版本与基准并进入可执行状态？",

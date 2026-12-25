@@ -96,7 +96,7 @@ impl ControlDomain {
             if q.project.is_some() || q.requirement.is_some() {
                 return Err(invalid("management_query"));
             }
-            return self
+            let mut page = self
                 .native_oauth
                 .as_ref()
                 .ok_or_else(not_found)?
@@ -107,7 +107,20 @@ impl ControlDomain {
                         ErrorCode::Forbidden,
                         "Management observation requires the authorized human scope.",
                     )
-                });
+                })?;
+            if q.topic == Topic::ManageMe {
+                for row in &mut page.rows {
+                    if row["admin"].as_bool() == Some(true) {
+                        row["trustedRepositories"] =
+                            json!(self.git.as_ref().map_or_else(Vec::new, |g| g
+                                .trusted_repositories()
+                                .into_iter()
+                                .filter(|r| validate_repository_ref(r, "refs/heads/main").is_ok())
+                                .collect::<Vec<_>>()));
+                    }
+                }
+            }
+            return Ok(page);
         }
         let mut tx = self.store.begin_read().await?;
         if matches!(
@@ -152,9 +165,36 @@ impl ControlDomain {
             {
                 return Err(error(ErrorCode::Forbidden, "Human management required."));
             }
-            return tx
+            let mut page = tx
                 .observe(&actor.principal_id, q, Utc::now().timestamp_millis())
-                .await;
+                .await?;
+            if matches!(
+                q.topic,
+                Topic::ManageProject | Topic::ManageRequirements | Topic::ManageRequirement
+            ) {
+                let urls = self.git.as_ref().map_or_else(Vec::new, |g| {
+                    g.trusted_repositories()
+                        .into_iter()
+                        .filter(|r| {
+                            g.allows_binding(project, r)
+                                && validate_repository_ref(r, "refs/heads/main").is_ok()
+                        })
+                        .collect::<Vec<_>>()
+                });
+                if q.topic == Topic::ManageProject {
+                    for row in &mut page.rows {
+                        row["boundRepositories"] = json!(urls);
+                    }
+                } else {
+                    // EDITOR may prepare a draft from actual project-bound repos without
+                    // being granted OWNER-only project policy and activation operations.
+                    let p = tx.project(project).await?.ok_or_else(not_found)?;
+                    page.meta["boundRepositories"] = json!(urls);
+                    page.meta["defaultRepository"] = json!(p.repository_url);
+                    page.meta["defaultBaseRef"] = json!(p.target_ref);
+                }
+            }
+            return Ok(page);
         }
         if let Some(project) = &q.project {
             authorize(&mut *tx, actor, project, &[]).await?
@@ -508,6 +548,11 @@ impl ControlDomain {
             .await
     }
 
+    async fn native_owner_required(&self, tx: &mut dyn ControlTransaction) -> ControlResult<bool> {
+        Ok(self.native_oauth.as_ref().is_some_and(|n| n.native_only())
+            || tx.web_native_initialized().await?)
+    }
+
     // A concurrently demoted native administrator cannot use a previously
     // authenticated admin flag to cross a later serialized domain write.
     // Legacy/federated issuers retain their existing independent authority path.
@@ -683,7 +728,13 @@ impl ControlDomain {
         if requested.len() != input.roles.len() || input.enabled && requested.is_empty() {
             return Err(invalid("roles"));
         }
-        if input.enabled && requested.contains("OWNER") && principal.kind != "HUMAN" {
+        let strict = self.native_owner_required(&mut *tx).await?;
+        let can_login =
+            principal.enabled && (!strict || tx.native_login_active(&principal.id).await?);
+        if input.enabled
+            && requested.contains("OWNER")
+            && (principal.kind != "HUMAN" || (strict && !can_login))
+        {
             return Err(invalid("roles"));
         }
         let old: BTreeSet<String> = tx
@@ -696,10 +747,14 @@ impl ControlDomain {
         } else {
             BTreeSet::new()
         };
-        if principal.enabled
+        if can_login
             && old.contains("OWNER")
             && !new.contains("OWNER")
-            && tx.count_enabled_owners(&project.id).await? <= 1
+            && if strict {
+                tx.count_enabled_native_owners(&project.id).await?
+            } else {
+                tx.count_enabled_owners(&project.id).await?
+            } <= 1
         {
             return Err(error(
                 ErrorCode::InvalidTransition,
@@ -953,6 +1008,21 @@ impl ControlDomain {
                     "The project owner must be an enabled preprovisioned human.",
                 )
             })?;
+        if self.native_owner_required(&mut *tx).await? {
+            if !tx.native_login_active(&owner.id).await? {
+                return Err(invalid("owner_principal_id"));
+            }
+            if self
+                .git
+                .as_ref()
+                .is_none_or(|g| !g.trusted_repositories().contains(&input.repository_url))
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Select a repository already registered by the deployment operator.",
+                ));
+            }
+        }
         if !canonical_uuid(&owner.id) {
             return Err(invalid("owner_principal_id"));
         }
@@ -1535,6 +1605,9 @@ impl ControlDomain {
                 &input.project_id,
                 decode_repo(&v.repository_base_json)?,
             )?;
+            if self.native_owner_required(&mut *pre).await? && b.is_none() {
+                return Err(error(ErrorCode::Forbidden,"The deployment operator must bind this new project UUID to a trusted repository, and the requirement must select its base branch before activation."));
+            }
             let p = scoped_project(p, &v.repository_base_json)?;
             pre.commit().await?;
             let verified = git
@@ -1632,6 +1705,12 @@ impl ControlDomain {
             .version(&project.id, &requirement.id, version)
             .await?
             .ok_or_else(internal)?;
+        if self.native_owner_required(&mut *tx).await? && content.repository_base_json.is_none() {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Select an operator-authorized repository and base branch before activation.",
+            ));
+        }
         if content.repository_base_json.is_some() && proof.is_none() {
             return Err(error(
                 ErrorCode::EvidenceUnverified,

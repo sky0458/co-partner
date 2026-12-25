@@ -263,6 +263,9 @@ pub trait ControlTransaction: Send {
         expected: i64,
     ) -> ControlResult<bool>;
     async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64>;
+    async fn web_native_initialized(&mut self) -> ControlResult<bool>;
+    async fn native_login_active(&mut self, principal: &str) -> ControlResult<bool>;
+    async fn count_enabled_native_owners(&mut self, project: &str) -> ControlResult<i64>;
     async fn set_member_roles(
         &mut self,
         project: &str,
@@ -1554,6 +1557,18 @@ impl ControlTransaction for SqliteControlTransaction {
         expected: i64,
     ) -> ControlResult<bool> {
         Ok(sqlx::query("UPDATE executor_profiles SET engine=?,model_label=?,capabilities_json=?,enabled=?,revision=?,updated_at_ms=? WHERE principal_id=? AND revision=?").bind(&r.engine).bind(&r.model_label).bind(&r.capabilities_json).bind(r.enabled).bind(r.revision).bind(r.updated_at_ms).bind(&r.principal_id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn web_native_initialized(&mut self) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT consumed_sec IS NOT NULL FROM oauth_web_setup WHERE singleton=1")
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(storage)
+    }
+    async fn native_login_active(&mut self, principal: &str) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN oauth_accounts a ON a.principal_id=p.id WHERE p.id=? AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn count_enabled_native_owners(&mut self, project: &str) -> ControlResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id JOIN oauth_accounts a ON a.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64> {
         sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN'").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)

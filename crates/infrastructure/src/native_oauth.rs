@@ -137,6 +137,7 @@ pub struct NativeOAuth {
     profile: FederatedProfile,
     dummy: Arc<String>,
     password_slots: Arc<tokio::sync::Semaphore>,
+    native_only: bool,
 }
 #[derive(sqlx::FromRow)]
 struct ClientRow {
@@ -240,7 +241,29 @@ impl NativeOAuth {
             profile,
             dummy: Arc::new(dummy),
             password_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            native_only: false,
         })
+    }
+    pub fn with_native_only(mut self, enabled: bool) -> Self {
+        self.native_only = enabled;
+        self
+    }
+    pub fn native_only(&self) -> bool {
+        self.native_only
+    }
+    async fn strict_native(&self, t: &mut Tx<'_>) -> OAuthResult<bool> {
+        Ok(self.native_only
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT consumed_sec IS NOT NULL FROM oauth_web_setup WHERE singleton=1",
+            )
+            .fetch_one(&mut **t)
+            .await
+            .map_err(unavailable)?)
+    }
+    async fn revoke_invites(t: &mut Tx<'_>, id: Option<&str>, now: i64) -> OAuthResult<()> {
+        sqlx::query("UPDATE oauth_web_invites SET revoked_sec=? WHERE (? IS NULL OR invited_by=?) AND revoked_sec IS NULL AND consumed_sec IS NULL")
+            .bind(now).bind(id).bind(id).execute(&mut **t).await.map_err(unavailable)?;
+        Ok(())
     }
     async fn write(&self) -> OAuthResult<Tx<'_>> {
         self.repository
@@ -545,6 +568,7 @@ impl NativeOAuth {
         // Only the local native account row changes. Existing principals and roles never change.
         sqlx::query("UPDATE oauth_accounts SET password_phc=?,recovery_digest=?,enabled=1,restore_locked=0,credential_revision=credential_revision+1,credential_checkpoint=? WHERE principal_id=?").bind(phc).bind(digest_new).bind(&checkpoint).bind(id).execute(&mut *t).await.map_err(unavailable)?;
         sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE (grantor_id=? OR actor_id=?) AND revoked_sec IS NULL").bind(now).bind(id).bind(id).execute(&mut *t).await.map_err(unavailable)?;
+        Self::revoke_invites(&mut t, Some(id), now).await?;
         Self::credential_event(
             &mut t,
             id,
@@ -720,12 +744,21 @@ impl NativeOAuth {
         .await
         .map_err(unavailable)?
         .ok_or(E::AccessDenied)?;
+        if self.strict_native(&mut t).await? {
+            // A native-only account is not a usable owner simply because its
+            // historical principal remains enabled. Protect the last actual login.
+            let allowed:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM oauth_accounts a WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND NOT EXISTS(SELECT 1 FROM oauth_accounts n JOIN principals p ON p.id=n.principal_id WHERE n.is_admin=1 AND n.enabled=1 AND n.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND n.principal_id<>?)) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM project_members n JOIN principals p ON p.id=n.principal_id JOIN oauth_accounts a ON a.principal_id=p.id AND a.enabled=1 AND a.restore_locked=0 WHERE n.project_id=m.project_id AND n.role='OWNER' AND n.revoked_at_ms IS NULL AND p.kind='HUMAN' AND p.enabled=1 AND p.id<>?))").bind(&id).bind(&id).bind(&id).bind(&id).fetch_one(&mut *t).await.map_err(unavailable)?;
+            if !allowed {
+                return Err(E::AccessDenied);
+            }
+        }
         sqlx::query("UPDATE oauth_accounts SET enabled=0 WHERE principal_id=?")
             .bind(&id)
             .execute(&mut *t)
             .await
             .map_err(unavailable)?;
         sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE (grantor_id=? OR actor_id=?) AND revoked_sec IS NULL").bind(now).bind(&id).bind(&id).execute(&mut *t).await.map_err(unavailable)?;
+        Self::revoke_invites(&mut t, Some(&id), now).await?;
         Self::event(&mut t, Some(&id), None, "DISABLE_LOGIN", now).await?;
         t.commit().await.map_err(unavailable)
     }
@@ -756,6 +789,11 @@ impl NativeOAuth {
             .execute(&mut *t)
             .await
             .map_err(unavailable)?;
+        Self::revoke_invites(&mut t, None, now).await?;
+        // A restored pre-enrollment image must not resurrect a previously
+        // distributed initialization authorization either.
+        sqlx::query("UPDATE oauth_web_setup SET ticket_digest=NULL,expires_sec=0 WHERE singleton=1 AND consumed_sec IS NULL")
+            .execute(&mut *t).await.map_err(unavailable)?;
         Self::event(&mut t, None, None, "RESTORE_INVALIDATE_ALL", now).await?;
         t.commit().await.map_err(unavailable)
     }
