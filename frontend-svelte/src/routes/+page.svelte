@@ -3,6 +3,71 @@
   import * as oauthLogin from "$lib/oauth";
   let oauthProfile = $state<oauthLogin.Profile | null>(null),
     oauthStatus = $state("");
+  import { getWebStatus, type WebSession } from "$lib/webSession";
+  let authMode = $state<"loading" | "web" | "legacy" | "external" | "error">(
+      "loading",
+    ),
+    loginCsrf = $state(""),
+    webSession = $state<WebSession | null>(null);
+  let authSequence = 0,
+    channel: BroadcastChannel | undefined,
+    mounted = false;
+  function newWebSession(s: WebSession, broadcast = false) {
+    if (!mounted) return;
+    const changed =
+      webSession?.session_id !== s.session_id ||
+      webSession?.csrf !== s.csrf ||
+      !logged;
+    if (changed) {
+      clearPassword();
+      resetIdentityScope();
+      desk.loginWeb(s.csrf);
+    }
+    webSession = s;
+    logged = true;
+    loginCsrf = "";
+    authMode = "web";
+    oauthStatus = "";
+    if (broadcast) {
+      ++authSequence;
+      channel?.postMessage("changed");
+    }
+  }
+  function dropWebSession() {
+    clearPassword();
+    resetIdentityScope();
+    desk.logout();
+    webSession = null;
+    logged = false;
+  }
+  async function verifySession() {
+    const sequence = ++authSequence;
+    try {
+      const x = await getWebStatus();
+      if (!mounted || sequence !== authSequence) return;
+      if (x === null) {
+        if (authMode === "web") throw Error();
+        const p = await oauthLogin.getProfile();
+        if (!mounted || sequence !== authSequence) return;
+        if (p?.issuer === p?.origin && p) throw Error();
+        oauthProfile = p;
+        authMode = p ? "external" : "legacy";
+        return;
+      }
+      authMode = "web";
+      if (x.authenticated) newWebSession(x.session);
+      else {
+        if (webSession || logged) dropWebSession();
+        loginCsrf = x.csrf;
+      }
+    } catch {
+      if (mounted && sequence === authSequence) {
+        dropWebSession();
+        authMode = "error";
+        oauthStatus = "无法确认登录状态，请重新检查。";
+      }
+    }
+  }
   import HumanReview from "$lib/HumanReview.svelte";
   import EnrollmentGate from "$lib/EnrollmentGate.svelte";
   import AdminDesk from "$lib/AdminDesk.svelte";
@@ -218,7 +283,11 @@
     try {
       await desk.changePassword(current, next);
       clearPassword();
-      signout();
+      if (authMode === "web") {
+        dropWebSession();
+        channel?.postMessage("changed");
+        await verifySession();
+      } else await signout();
       oauthStatus =
         "密码已变更，旧授权已撤销，请重新登录。本地保存的恢复凭据未改变。";
     } catch (e) {
@@ -228,56 +297,80 @@
       passwordBusy = false;
     }
   }
-  function signout() {
+  async function signout() {
+    if (authMode === "web") {
+      ++authSequence;
+      try {
+        await desk.web("logout", {});
+        dropWebSession();
+        channel?.postMessage("changed");
+        await verifySession();
+      } catch {
+        await verifySession();
+        oauthStatus = "请检查当前登录状态；退出请求未获确认。";
+      }
+      return;
+    }
     clearPassword();
     void oauthLogin.end().catch(() => {
-      oauthStatus = "本页已退出；授权服务器未确认撤销，请在账户授权页核对。";
+      oauthStatus = "本页已退出；授权服务器未确认撤销。";
     });
-
     resetIdentityScope();
     desk.logout();
     logged = false;
   }
   onMount(() => {
     ready = true;
+    mounted = true;
     const cb =
       location.pathname === "/oauth/callback" ? new URL(location.href) : null;
     if (cb) history.replaceState(null, "", "/");
-    let alive = true;
-    void oauthLogin
-      .getProfile()
-      .then(async (p) => {
-        if (!alive) return;
-        oauthProfile = p;
-        if (cb && p)
+    const checkWeb = () => {
+      if (authMode === "web" || authMode === "error") void verifySession();
+    };
+    const visible = () => {
+      if (!document.hidden) checkWeb();
+    };
+    if (typeof BroadcastChannel !== "undefined") {
+      channel = new BroadcastChannel("cp-web-session-v1");
+      channel.onmessage = () => checkWeb();
+    }
+    window.addEventListener("focus", checkWeb);
+    document.addEventListener("visibilitychange", visible);
+    void verifySession().then(async () => {
+      const p = oauthProfile;
+      if (mounted && cb && p && authMode === "external")
+        try {
           await oauthLogin.complete(
             p,
             cb,
             (t) => {
-              if (alive) {
+              if (mounted) {
                 desk.login(t);
                 logged = true;
               }
             },
             () => {
-              if (alive) {
+              if (mounted) {
                 desk.logout();
                 logged = false;
-                oauthStatus = "授权过期或已撤销，请重新登录";
               }
             },
           );
-      })
-      .catch(() => {
-        if (alive) oauthStatus = "无法完成 OAuth 登录，请重新发起";
-      });
-
+        } catch {
+          if (mounted) oauthStatus = "无法完成 OAuth 登录，请重新发起。";
+        }
+    });
     const path = location.pathname.slice(1);
     if (path === "projects" || path === "agents") nav = path;
     const saved = localStorage.getItem("cp:theme");
     if (saved && Object.hasOwn(modes, saved)) theme = saved;
     return () => {
-      alive = false;
+      mounted = false;
+      ++authSequence;
+      channel?.close();
+      window.removeEventListener("focus", checkWeb);
+      document.removeEventListener("visibilitychange", visible);
       desk.logout();
     };
   });
@@ -505,519 +598,548 @@
     }
   }}
 />
-<div class={["app", { condensed: collapsed }]}>
-  <aside class={["rail", { open: mobileMenu }]} aria-label="侧边导航">
-    <div class="brand">
-      <div class="mark">C</div>
-      <div class="railtext">
-        <strong>Co-Partner</strong><small>SDLC Loop</small>
-      </div>
-    </div>
-    <div class="railtext railcaption">工作台</div>
-    {#each ["tasks", "projects", "agents"] as const as item, i}
-      <button
-        class={["navbtn", { chosen: nav === item }]}
-        onclick={() => selectNav(item)}
-        aria-label={names[item]}
-        aria-current={nav === item ? "page" : undefined}
-        ><i>{["▦", "▱", "◉"][i]}</i><span class="railtext">{names[item]}</span
-        ></button
-      >
-    {/each}
-    <div class="railtext railcaption">项目</div>
-    {#each projects.rows.slice(0, 7) as p (p.id)}<button
-        class="railproject railtext"
-        onclick={() => filter("project", p.id)}
-        title={p.label}
-        ><span class="projectdot"></span><span class="railproject-label"
-          >{p.label}</span
-        ></button
-      >{/each}
-    <div class="railfoot railtext">
-      <b>手动执行模式</b><small>不会自动领取或执行任务</small>
-    </div>
-  </aside>
-  <main>
-    <header class="top">
-      <button
-        aria-label="收展导航"
-        class="icon"
-        onclick={() => {
-          if (matchMedia("(max-width:720px)").matches) mobileMenu = !mobileMenu;
-          else collapsed = !collapsed;
-        }}>☰</button
-      ><span class="crumb">工作台 / <b>{names[nav]}</b></span><span
-        class="spacer"
-      ></span><span class="conn" data-state={current.state}
-        >{titleOf(current)}</span
-      >{#if isAuth && hasObservationError}<button
-          class="textbtn"
-          onclick={() => desk.retryErrors()}>重试读取</button
-        >{/if}<select class="appearance" aria-label="外观" bind:value={theme}
-        >{#each appearance as m}<option value={m}>{modes[m]}</option
-          >{/each}</select
-      >{#if isAuth}{#if oauthProfile && oauthProfile.issuer === oauthProfile.origin}<button
-            class="textbtn"
-            onclick={() => {
-              manageOpen = !manageOpen;
-              clearDetail();
-              fullRef = null;
-            }}>{manageOpen ? "任务工作台" : "管理"}</button
-          ><button
-            class="textbtn"
-            onclick={() => {
-              passwordPanel = !passwordPanel;
-              if (!passwordPanel) clearPassword();
-            }}>修改密码</button
-          >{/if}<button class="textbtn" onclick={signout}>退出</button>{/if}
-    </header>
-    <div class="body">
-      <p class="eyebrow">研发控制台 <span> / </span> OBSERVER</p>
-      <h1>{nav === "tasks" ? "任务工作台" : names[nav] + "目录"}</h1>
-      <p class="subtitle">
-        {nav === "tasks"
-          ? "查看需求、执行阶段与交付证据。"
-          : "查看你有权访问的" + names[nav] + "，选择一项筛选任务。"}
-      </p>
-
-      {#if isAuth && passwordPanel}
-        <form
-          class="login"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void changePassword();
-          }}
-        >
-          <div>
-            <b>本人修改密码</b>
-            <p>
-              验证当前口令后撤销所有旧会话；恢复凭据在本机管理，不在网页展示。
-            </p>
-          </div>
-          <label
-            >当前口令<input
-              type="password"
-              autocomplete="current-password"
-              maxlength="256"
-              bind:value={oldPassword}
-              required
-            /></label
-          >
-          <label
-            >新口令<input
-              type="password"
-              autocomplete="new-password"
-              minlength="14"
-              maxlength="256"
-              bind:value={nextPassword}
-              required
-            /></label
-          >
-          <label
-            >重复新口令<input
-              type="password"
-              autocomplete="new-password"
-              minlength="14"
-              maxlength="256"
-              bind:value={repeatPassword}
-              required
-            /></label
-          >
-          <button type="submit" disabled={passwordBusy}>确认修改并退出</button
-          ><button type="button" onclick={clearPassword}>取消</button>
-          {#if passwordNotice}<span role="alert">{passwordNotice}</span>{/if}
-        </form>
-      {/if}
-      {#if !isAuth && oauthProfile && oauthProfile.issuer === oauthProfile.origin}
-        <EnrollmentGate
-          onLogin={(admin) => {
-            if (oauthProfile)
-              void oauthLogin
-                .start(oauthProfile, admin)
-                .catch(
-                  () =>
-                    (oauthStatus =
-                      "OAuth 登录无法启动，请核对 HTTPS 授权入口。"),
-                );
-          }}
-        />
-      {:else if !isAuth && oauthProfile}
-        <button
-          onclick={() => {
-            if (oauthProfile)
-              void oauthLogin.start(oauthProfile).catch((err: unknown) => {
-                const code =
-                  typeof err === "object" &&
-                  err !== null &&
-                  "code" in err &&
-                  typeof err.code === "string" &&
-                  /^[A-Z_]{2,60}$/.test(err.code)
-                    ? err.code
-                    : "DISCOVERY_OR_NETWORK";
-                oauthStatus =
-                  "授权服务器不可用或配置不符合要求（" + code + "）";
-              });
-          }}>使用 OAuth 登录工作台</button
-        >
-      {:else if !isAuth}<form
-          class="login"
-          onsubmit={(e) => {
-            e.preventDefault();
-            connect();
-          }}
-        >
-          <div>
-            <b>连接工作台</b>
-            <p>
-              使用当前服务签发的访问令牌。令牌只在本页内存中使用，关闭页面即清除。
-            </p>
-          </div>
-          <label
-            >访问令牌<input
-              type="password"
-              bind:value={token}
-              autocomplete="off"
-              placeholder="粘贴访问令牌"
-              required
-            /></label
-          ><Button type="submit" size="sm">连接</Button>
-        </form>{/if}
-      {#if oauthStatus}<p role="status" class="notice">{oauthStatus}</p>{/if}
-      {#if current.state === "stale"}<p role="status" class="notice">
-          连接中断。保留的是上次快照，不代表此刻的状态。
-        </p>{/if}
-      {#if manageOpen && isAuth}
-        <AdminDesk {desk} projects={projects.rows} />
-      {:else if nav === "tasks"}
-        <div class="metrics">
-          {#each [["", "全部需求"], ["READY", "待执行"], ["ACTIVE", "进行中"], ["ATTENTION", "需要处理"], ["DONE", "已完成"]] as metric, i}<button
-              class={{ active: status === metric[0] }}
-              data-metric={i}
-              onclick={() => filter("status", metric[0])}
-              ><small>{metric[1]}</small><strong
-                >{tasks.state === "live" || tasks.state === "stale"
-                  ? metric[0]
-                    ? metric[0] === "ATTENTION"
-                      ? (tasks.meta.attention ?? 0)
-                      : count(metric[0])
-                    : Object.values(tasks.meta.counts ?? {}).reduce(
-                        (a, b) => a + b,
-                        0,
-                      )
-                  : "—"}</strong
-              ></button
-            >{/each}
-        </div>
-        <section class="panel">
-          <div class="panelhead">
-            <h2>任务列表</h2>
-            <div class="seg">
-              <button
-                aria-pressed={layout === "list"}
-                onclick={() => (layout = "list")}>列表</button
-              ><button
-                aria-pressed={layout === "board"}
-                onclick={() => (layout = "board")}>看板</button
-              >
-            </div>
-          </div>
-          <div class="filters">
-            <label class="search"
-              >搜索需求<input
-                aria-label="搜索需求"
-                placeholder="标题或外部引用"
-                bind:value={keyword}
-              /></label
-            >
-            <label
-              >项目<select
-                aria-label="项目"
-                bind:value={project}
-                onchange={(e) => filter("project", e.currentTarget.value)}
-                ><option value="">全部项目</option
-                >{#if project && !projects.rows.some((p) => p.id === project)}<option
-                    value={project}>已选项目（目录）</option
-                  >{/if}
-                {#each projects.rows as p (p.id)}<option value={p.id}
-                    >{p.label}</option
-                  >{/each}</select
-              ></label
-            >
-            <label
-              >状态<select
-                aria-label="状态"
-                bind:value={status}
-                onchange={(e) => filter("status", e.currentTarget.value)}
-                ><option value="">全部状态</option><option value="ATTENTION"
-                  >需要处理</option
-                >{#each Object.entries(statuses) as [key, v]}<option value={key}
-                    >{v}</option
-                  >{/each}</select
-              ></label
-            >
-            <label
-              >代理<select
-                aria-label="代理"
-                bind:value={agent}
-                onchange={(e) => filter("agent", e.currentTarget.value)}
-                ><option value="">全部代理</option
-                >{#if agent && !agents.rows.some((a) => a.id === agent)}<option
-                    value={agent}>已选代理（目录）</option
-                  >{/if}
-                {#each agents.rows as a (a.id)}<option value={a.id}
-                    >{a.label}</option
-                  >{/each}</select
-              ></label
-            >
-            <label
-              >优先级<input
-                type="number"
-                min="0"
-                max="100"
-                placeholder="0–100"
-                value={priority}
-                oninput={(e) => {
-                  priority = e.currentTarget.value;
-                  page = 0;
-                  clearDetail();
-                }}
-              /></label
-            >
-            <label
-              >排序<select bind:value={sort} onchange={() => (page = 0)}
-                ><option value="recent">最近更新</option><option
-                  value="priority">优先级</option
-                ><option value="title">标题</option></select
-              ></label
-            ><button class="textbtn" onclick={clearFilters}>重置</button>
-            {#if (projects.meta.total ?? 0) > projects.rows.length}<button
-                class="textbtn"
-                onclick={() => selectNav("projects")}>全部项目目录</button
-              >{/if}
-            {#if (agents.meta.total ?? 0) > agents.rows.length}<button
-                class="textbtn"
-                onclick={() => selectNav("agents")}>全部代理目录</button
-              >{/if}
-          </div>
-          {#if tasks.rows.length}{#if layout === "list"}<div class="tablewrap">
-                <table>
-                  <thead
-                    ><tr
-                      ><th>需求</th><th>项目</th><th>需求状态</th><th>优先级</th
-                      ><th>更新</th></tr
-                    ></thead
-                  ><tbody
-                    >{#each tasks.rows as t (t.id)}<tr
-                        class={{ selected: picked?.id === t.id }}
-                        ><td
-                          ><button
-                            class="tasktitle"
-                            onclick={(e) => choose(t, e)}>{t.title}</button
-                          ><small
-                            >v{t.version} · {t.id.slice(0, 8)}
-                            {t.attention ? "· 需要处理" : ""}
-                            {t.phases ? "· " + t.phases : ""}
-                            {t.agents ? "· " + t.agents : ""}{t.agentCount > 1
-                              ? " 等 " + t.agentCount + " 个活跃代理"
-                              : ""}</small
-                          ></td
-                        ><td>{t.project}</td><td
-                          ><span class="pill" data-s={t.status}
-                            >{statuses[t.status] ?? t.status}</span
-                          ></td
-                        ><td>{t.priority}</td><td>{when(t.updated)}</td></tr
-                      >{/each}</tbody
-                  >
-                </table>
-              </div>
-            {:else}<div class="board">
-                {#each Object.entries(statuses).filter( ([s]) => tasks.rows.some((r) => r.status === s) ) as [key, label]}<section
-                  >
-                    <h3>{label}</h3>
-                    {#each tasks.rows.filter((r) => r.status === key) as t (t.id)}<button
-                        class={{ selected: picked?.id === t.id }}
-                        onclick={(e) => choose(t, e)}
-                        >{t.title}<small>{t.project} · P{t.priority}</small
-                        ></button
-                      >{/each}
-                  </section>{/each}
-              </div>{/if}
-          {:else}<div class="empty">
-              <strong
-                >{tasks.state === "live"
-                  ? "没有匹配的需求"
-                  : titleOf(tasks)}</strong
-              >
-              <p>
-                {tasks.state === "live"
-                  ? "调整条件即可查看其他需求。"
-                  : "此处只展示服务已确认的数据。"}
-              </p>
-            </div>{/if}
-          <footer>
-            <span>共 {tasks.meta.total ?? "—"} 条 · 每页 {limit} 条</span>
-            <div>
-              <button disabled={!page} onclick={() => page--}>上一页</button>
-              {page + 1}
-              <button
-                disabled={(page + 1) * limit >= (tasks.meta.total ?? 0)}
-                onclick={() => page++}>下一页</button
-              >
-            </div>
-          </footer>
-        </section>
-      {:else}<section class="panel">
-          <div class="panelhead">
-            <h2>{names[nav]}目录</h2>
-            <Badge color="gray">{catalog.meta.total ?? "—"}</Badge>
-          </div>
-          <div class="directory">
-            {#each catalog.rows as r (r.id)}<article class="directory-card">
-                <button
-                  onclick={() =>
-                    selectDirectory(nav === "agents" ? "agent" : "project", r)}
-                  ><strong>{r.label}</strong><span
-                    >{r.refPaged
-                      ? "长Git引用，按需查看"
-                      : (r.ref ?? "未提供")}</span
-                  ><small
-                    >{r.enabled ? "启用" : "停用"} · 活跃执行 {r.inflight}{typeof r.requirements ===
-                    "number"
-                      ? " · 需求 " + r.requirements
-                      : ""}{r.model ? " · " + r.model : ""}</small
-                  ></button
-                >{#if nav === "projects" && r.refPaged}<button
-                    class="ref-button"
-                    onclick={() => showRef(r)}>查看完整Git引用</button
-                  >{/if}
-              </article>{:else}<p>
-                {catalog.state === "live" ? "没有可见记录" : titleOf(catalog)}
-              </p>{/each}
-          </div>
-          <footer>
-            <span>第 {catalogPage + 1} 页</span>
-            <div>
-              <button disabled={!catalogPage} onclick={() => catalogPage--}
-                >上一页</button
-              ><button
-                disabled={(catalogPage + 1) * 24 >= (catalog.meta.total ?? 0)}
-                onclick={() => catalogPage++}>下一页</button
-              >
-            </div>
-          </footer>
-        </section>{/if}
-    </div>
+{#if authMode === "web" && !isAuth}
+  <main class="web-login-shell">
+    <EnrollmentGate
+      csrf={loginCsrf}
+      onSession={(s) => newWebSession(s, true)}
+      onRefresh={verifySession}
+    />
+    {#if oauthStatus}<p role="status">{oauthStatus}</p>{/if}
   </main>
-  {#if picked}<aside
-      tabindex="-1"
-      class="detail"
-      aria-label="需求详情"
-      bind:this={detailNode}
-    >
-      <div class="panelhead">
-        <h2>需求详情</h2>
-        <button aria-label="关闭详情" onclick={clearDetail}>×</button>
+{:else if authMode === "loading" || authMode === "error"}
+  <main class="web-login-shell">
+    <section class="admin-card">
+      <h1>Co-Partner</h1>
+      <p role="status">
+        {authMode === "loading" ? "正在确认登录状态…" : oauthStatus}
+      </p>
+      {#if authMode === "error"}<button onclick={verifySession}>重新检查</button
+        >{/if}
+    </section>
+  </main>
+{:else}
+  <div class={["app", { condensed: collapsed }]}>
+    <aside class={["rail", { open: mobileMenu }]} aria-label="侧边导航">
+      <div class="brand">
+        <div class="mark">C</div>
+        <div class="railtext">
+          <strong>Co-Partner</strong><small>SDLC Loop</small>
+        </div>
       </div>
-      <p class="detailid">{picked.id}</p>
-      {#if detail.meta.bodyVersion}
-        <article aria-label="需求正文">
-          <small>正文 · 版本 {detail.meta.bodyVersion}</small>
-          {#if body.state === "live" && body.meta.bodyVersion === detail.meta.bodyVersion && body.rows.length}
-            <pre class="requirement-body">{body.rows[0].text}</pre>
+      <div class="railtext railcaption">工作台</div>
+      {#each ["tasks", "projects", "agents"] as const as item, i}
+        <button
+          class={["navbtn", { chosen: nav === item }]}
+          onclick={() => selectNav(item)}
+          aria-label={names[item]}
+          aria-current={nav === item ? "page" : undefined}
+          ><i>{["▦", "▱", "◉"][i]}</i><span class="railtext">{names[item]}</span
+          ></button
+        >
+      {/each}
+      <div class="railtext railcaption">项目</div>
+      {#each projects.rows.slice(0, 7) as p (p.id)}<button
+          class="railproject railtext"
+          onclick={() => filter("project", p.id)}
+          title={p.label}
+          ><span class="projectdot"></span><span class="railproject-label"
+            >{p.label}</span
+          ></button
+        >{/each}
+      <div class="railfoot railtext">
+        <b>手动执行模式</b><small>不会自动领取或执行任务</small>
+      </div>
+    </aside>
+    <main>
+      <header class="top">
+        <button
+          aria-label="收展导航"
+          class="icon"
+          onclick={() => {
+            if (matchMedia("(max-width:720px)").matches)
+              mobileMenu = !mobileMenu;
+            else collapsed = !collapsed;
+          }}>☰</button
+        ><span class="crumb">工作台 / <b>{names[nav]}</b></span><span
+          class="spacer"
+        ></span><span class="conn" data-state={current.state}
+          >{titleOf(current)}</span
+        >{#if isAuth && hasObservationError}<button
+            class="textbtn"
+            onclick={() => desk.retryErrors()}>重试读取</button
+          >{/if}<select class="appearance" aria-label="外观" bind:value={theme}
+          >{#each appearance as m}<option value={m}>{modes[m]}</option
+            >{/each}</select
+        >{#if isAuth}{#if authMode === "web"}<span class="login-name"
+              >{webSession?.display_name}</span
+            ><button
+              class="textbtn"
+              onclick={() => {
+                manageOpen = !manageOpen;
+                clearDetail();
+                fullRef = null;
+              }}>{manageOpen ? "任务工作台" : "管理"}</button
+            ><button
+              class="textbtn"
+              onclick={() => {
+                passwordPanel = !passwordPanel;
+                if (!passwordPanel) clearPassword();
+              }}>修改密码</button
+            >{/if}<button class="textbtn" onclick={signout}>退出</button>{/if}
+      </header>
+      <div class="body">
+        <p class="eyebrow">研发控制台 <span> / </span> OBSERVER</p>
+        <h1>{nav === "tasks" ? "任务工作台" : names[nav] + "目录"}</h1>
+        <p class="subtitle">
+          {nav === "tasks"
+            ? "查看需求、执行阶段与交付证据。"
+            : "查看你有权访问的" + names[nav] + "，选择一项筛选任务。"}
+        </p>
+
+        {#if isAuth && passwordPanel}
+          <form
+            class="login"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void changePassword();
+            }}
+          >
+            <div>
+              <b>本人修改密码</b>
+              <p>
+                验证当前口令后撤销所有旧会话；恢复凭据在本机管理，不在网页展示。
+              </p>
+            </div>
+            <label
+              >当前口令<input
+                type="password"
+                autocomplete="current-password"
+                maxlength="256"
+                bind:value={oldPassword}
+                required
+              /></label
+            >
+            <label
+              >新口令<input
+                type="password"
+                autocomplete="new-password"
+                minlength="14"
+                maxlength="256"
+                bind:value={nextPassword}
+                required
+              /></label
+            >
+            <label
+              >重复新口令<input
+                type="password"
+                autocomplete="new-password"
+                minlength="14"
+                maxlength="256"
+                bind:value={repeatPassword}
+                required
+              /></label
+            >
+            <button type="submit" disabled={passwordBusy}>确认修改并退出</button
+            ><button type="button" onclick={clearPassword}>取消</button>
+            {#if passwordNotice}<span role="alert">{passwordNotice}</span>{/if}
+          </form>
+        {/if}
+        {#if !isAuth && authMode === "external" && oauthProfile}
+          <button
+            onclick={() => {
+              if (oauthProfile)
+                void oauthLogin.start(oauthProfile).catch((err: unknown) => {
+                  const code =
+                    typeof err === "object" &&
+                    err !== null &&
+                    "code" in err &&
+                    typeof err.code === "string" &&
+                    /^[A-Z_]{2,60}$/.test(err.code)
+                      ? err.code
+                      : "DISCOVERY_OR_NETWORK";
+                  oauthStatus =
+                    "授权服务器不可用或配置不符合要求（" + code + "）";
+                });
+            }}>使用 OAuth 登录工作台</button
+          >
+        {:else if !isAuth && authMode === "legacy"}<form
+            class="login"
+            onsubmit={(e) => {
+              e.preventDefault();
+              connect();
+            }}
+          >
+            <div>
+              <b>连接工作台</b>
+              <p>
+                使用当前服务签发的访问令牌。令牌只在本页内存中使用，关闭页面即清除。
+              </p>
+            </div>
+            <label
+              >访问令牌<input
+                type="password"
+                bind:value={token}
+                autocomplete="off"
+                placeholder="粘贴访问令牌"
+                required
+              /></label
+            ><Button type="submit" size="sm">连接</Button>
+          </form>{/if}
+        {#if oauthStatus}<p role="status" class="notice">{oauthStatus}</p>{/if}
+        {#if current.state === "stale"}<p role="status" class="notice">
+            连接中断。保留的是上次快照，不代表此刻的状态。
+          </p>{/if}
+        {#if manageOpen && isAuth}
+          <AdminDesk
+            {desk}
+            projects={projects.rows}
+            sessionChanged={async () => {
+              channel?.postMessage("changed");
+              await verifySession();
+            }}
+          />
+        {:else if nav === "tasks"}
+          <div class="metrics">
+            {#each [["", "全部需求"], ["READY", "待执行"], ["ACTIVE", "进行中"], ["ATTENTION", "需要处理"], ["DONE", "已完成"]] as metric, i}<button
+                class={{ active: status === metric[0] }}
+                data-metric={i}
+                onclick={() => filter("status", metric[0])}
+                ><small>{metric[1]}</small><strong
+                  >{tasks.state === "live" || tasks.state === "stale"
+                    ? metric[0]
+                      ? metric[0] === "ATTENTION"
+                        ? (tasks.meta.attention ?? 0)
+                        : count(metric[0])
+                      : Object.values(tasks.meta.counts ?? {}).reduce(
+                          (a, b) => a + b,
+                          0,
+                        )
+                    : "—"}</strong
+                ></button
+              >{/each}
+          </div>
+          <section class="panel">
+            <div class="panelhead">
+              <h2>任务列表</h2>
+              <div class="seg">
+                <button
+                  aria-pressed={layout === "list"}
+                  onclick={() => (layout = "list")}>列表</button
+                ><button
+                  aria-pressed={layout === "board"}
+                  onclick={() => (layout = "board")}>看板</button
+                >
+              </div>
+            </div>
+            <div class="filters">
+              <label class="search"
+                >搜索需求<input
+                  aria-label="搜索需求"
+                  placeholder="标题或外部引用"
+                  bind:value={keyword}
+                /></label
+              >
+              <label
+                >项目<select
+                  aria-label="项目"
+                  bind:value={project}
+                  onchange={(e) => filter("project", e.currentTarget.value)}
+                  ><option value="">全部项目</option
+                  >{#if project && !projects.rows.some((p) => p.id === project)}<option
+                      value={project}>已选项目（目录）</option
+                    >{/if}
+                  {#each projects.rows as p (p.id)}<option value={p.id}
+                      >{p.label}</option
+                    >{/each}</select
+                ></label
+              >
+              <label
+                >状态<select
+                  aria-label="状态"
+                  bind:value={status}
+                  onchange={(e) => filter("status", e.currentTarget.value)}
+                  ><option value="">全部状态</option><option value="ATTENTION"
+                    >需要处理</option
+                  >{#each Object.entries(statuses) as [key, v]}<option
+                      value={key}>{v}</option
+                    >{/each}</select
+                ></label
+              >
+              <label
+                >代理<select
+                  aria-label="代理"
+                  bind:value={agent}
+                  onchange={(e) => filter("agent", e.currentTarget.value)}
+                  ><option value="">全部代理</option
+                  >{#if agent && !agents.rows.some((a) => a.id === agent)}<option
+                      value={agent}>已选代理（目录）</option
+                    >{/if}
+                  {#each agents.rows as a (a.id)}<option value={a.id}
+                      >{a.label}</option
+                    >{/each}</select
+                ></label
+              >
+              <label
+                >优先级<input
+                  type="number"
+                  min="0"
+                  max="100"
+                  placeholder="0–100"
+                  value={priority}
+                  oninput={(e) => {
+                    priority = e.currentTarget.value;
+                    page = 0;
+                    clearDetail();
+                  }}
+                /></label
+              >
+              <label
+                >排序<select bind:value={sort} onchange={() => (page = 0)}
+                  ><option value="recent">最近更新</option><option
+                    value="priority">优先级</option
+                  ><option value="title">标题</option></select
+                ></label
+              ><button class="textbtn" onclick={clearFilters}>重置</button>
+              {#if (projects.meta.total ?? 0) > projects.rows.length}<button
+                  class="textbtn"
+                  onclick={() => selectNav("projects")}>全部项目目录</button
+                >{/if}
+              {#if (agents.meta.total ?? 0) > agents.rows.length}<button
+                  class="textbtn"
+                  onclick={() => selectNav("agents")}>全部代理目录</button
+                >{/if}
+            </div>
+            {#if tasks.rows.length}{#if layout === "list"}<div
+                  class="tablewrap"
+                >
+                  <table>
+                    <thead
+                      ><tr
+                        ><th>需求</th><th>项目</th><th>需求状态</th><th
+                          >优先级</th
+                        ><th>更新</th></tr
+                      ></thead
+                    ><tbody
+                      >{#each tasks.rows as t (t.id)}<tr
+                          class={{ selected: picked?.id === t.id }}
+                          ><td
+                            ><button
+                              class="tasktitle"
+                              onclick={(e) => choose(t, e)}>{t.title}</button
+                            ><small
+                              >v{t.version} · {t.id.slice(0, 8)}
+                              {t.attention ? "· 需要处理" : ""}
+                              {t.phases ? "· " + t.phases : ""}
+                              {t.agents ? "· " + t.agents : ""}{t.agentCount > 1
+                                ? " 等 " + t.agentCount + " 个活跃代理"
+                                : ""}</small
+                            ></td
+                          ><td>{t.project}</td><td
+                            ><span class="pill" data-s={t.status}
+                              >{statuses[t.status] ?? t.status}</span
+                            ></td
+                          ><td>{t.priority}</td><td>{when(t.updated)}</td></tr
+                        >{/each}</tbody
+                    >
+                  </table>
+                </div>
+              {:else}<div class="board">
+                  {#each Object.entries(statuses).filter( ([s]) => tasks.rows.some((r) => r.status === s) ) as [key, label]}<section
+                    >
+                      <h3>{label}</h3>
+                      {#each tasks.rows.filter((r) => r.status === key) as t (t.id)}<button
+                          class={{ selected: picked?.id === t.id }}
+                          onclick={(e) => choose(t, e)}
+                          >{t.title}<small>{t.project} · P{t.priority}</small
+                          ></button
+                        >{/each}
+                    </section>{/each}
+                </div>{/if}
+            {:else}<div class="empty">
+                <strong
+                  >{tasks.state === "live"
+                    ? "没有匹配的需求"
+                    : titleOf(tasks)}</strong
+                >
+                <p>
+                  {tasks.state === "live"
+                    ? "调整条件即可查看其他需求。"
+                    : "此处只展示服务已确认的数据。"}
+                </p>
+              </div>{/if}
+            <footer>
+              <span>共 {tasks.meta.total ?? "—"} 条 · 每页 {limit} 条</span>
+              <div>
+                <button disabled={!page} onclick={() => page--}>上一页</button>
+                {page + 1}
+                <button
+                  disabled={(page + 1) * limit >= (tasks.meta.total ?? 0)}
+                  onclick={() => page++}>下一页</button
+                >
+              </div>
+            </footer>
+          </section>
+        {:else}<section class="panel">
+            <div class="panelhead">
+              <h2>{names[nav]}目录</h2>
+              <Badge color="gray">{catalog.meta.total ?? "—"}</Badge>
+            </div>
+            <div class="directory">
+              {#each catalog.rows as r (r.id)}<article class="directory-card">
+                  <button
+                    onclick={() =>
+                      selectDirectory(
+                        nav === "agents" ? "agent" : "project",
+                        r,
+                      )}
+                    ><strong>{r.label}</strong><span
+                      >{r.refPaged
+                        ? "长Git引用，按需查看"
+                        : (r.ref ?? "未提供")}</span
+                    ><small
+                      >{r.enabled ? "启用" : "停用"} · 活跃执行 {r.inflight}{typeof r.requirements ===
+                      "number"
+                        ? " · 需求 " + r.requirements
+                        : ""}{r.model ? " · " + r.model : ""}</small
+                    ></button
+                  >{#if nav === "projects" && r.refPaged}<button
+                      class="ref-button"
+                      onclick={() => showRef(r)}>查看完整Git引用</button
+                    >{/if}
+                </article>{:else}<p>
+                  {catalog.state === "live" ? "没有可见记录" : titleOf(catalog)}
+                </p>{/each}
+            </div>
+            <footer>
+              <span>第 {catalogPage + 1} 页</span>
+              <div>
+                <button disabled={!catalogPage} onclick={() => catalogPage--}
+                  >上一页</button
+                ><button
+                  disabled={(catalogPage + 1) * 24 >= (catalog.meta.total ?? 0)}
+                  onclick={() => catalogPage++}>下一页</button
+                >
+              </div>
+            </footer>
+          </section>{/if}
+      </div>
+    </main>
+    {#if picked}<aside
+        tabindex="-1"
+        class="detail"
+        aria-label="需求详情"
+        bind:this={detailNode}
+      >
+        <div class="panelhead">
+          <h2>需求详情</h2>
+          <button aria-label="关闭详情" onclick={clearDetail}>×</button>
+        </div>
+        <p class="detailid">{picked.id}</p>
+        {#if detail.meta.bodyVersion}
+          <article aria-label="需求正文">
+            <small>正文 · 版本 {detail.meta.bodyVersion}</small>
+            {#if body.state === "live" && body.meta.bodyVersion === detail.meta.bodyVersion && body.rows.length}
+              <pre class="requirement-body">{body.rows[0].text}</pre>
+              <footer>
+                <button
+                  disabled={bodyPage === 0}
+                  onclick={() => changeBodyPage(bodyPage - 1)}
+                  >正文上一页</button
+                >
+                <span>{bodyPage + 1} / {body.meta.bodyPageCount}</span>
+                <button
+                  disabled={bodyPage + 1 >= (body.meta.bodyPageCount ?? 0)}
+                  onclick={() => changeBodyPage(bodyPage + 1)}
+                  >正文下一页</button
+                >
+              </footer>
+            {:else}<p>{titleOf(body)}</p>{/if}
+          </article>
+        {/if}
+        {#if activeAgents.state === "live" && activeAgents.meta.bodyVersion === detail.meta.bodyVersion && activeAgents.rows.length}
+          <article aria-label="当前活跃代理">
+            <small>当前活跃代理 · {activeAgents.meta.total}</small>
+            {#each activeAgents.rows as a (a.id)}<p>
+                {a.label} · {a.inflight} 执行
+              </p>{/each}
             <footer>
               <button
-                disabled={bodyPage === 0}
-                onclick={() => changeBodyPage(bodyPage - 1)}>正文上一页</button
+                disabled={!activeAgentPage}
+                onclick={() => activeAgentPage--}>代理上一页</button
               >
-              <span>{bodyPage + 1} / {body.meta.bodyPageCount}</span>
               <button
-                disabled={bodyPage + 1 >= (body.meta.bodyPageCount ?? 0)}
-                onclick={() => changeBodyPage(bodyPage + 1)}>正文下一页</button
+                disabled={(activeAgentPage + 1) * 24 >=
+                  (activeAgents.meta.total ?? 0)}
+                onclick={() => activeAgentPage++}>代理下一页</button
               >
             </footer>
-          {:else}<p>{titleOf(body)}</p>{/if}
-        </article>
-      {/if}
-      {#if activeAgents.state === "live" && activeAgents.meta.bodyVersion === detail.meta.bodyVersion && activeAgents.rows.length}
-        <article aria-label="当前活跃代理">
-          <small>当前活跃代理 · {activeAgents.meta.total}</small>
-          {#each activeAgents.rows as a (a.id)}<p>
-              {a.label} · {a.inflight} 执行
-            </p>{/each}
-          <footer>
-            <button
-              disabled={!activeAgentPage}
-              onclick={() => activeAgentPage--}>代理上一页</button
-            >
-            <button
-              disabled={(activeAgentPage + 1) * 24 >=
-                (activeAgents.meta.total ?? 0)}
-              onclick={() => activeAgentPage++}>代理下一页</button
-            >
-          </footer>
-        </article>
-      {/if}
-      {#if detail.meta.claimability}<p class="muted">
-          当前身份：{detail.meta.claimability === "ELIGIBLE"
-            ? "存在可领取工作项"
-            : detail.meta.claimability === "UNKNOWN"
-              ? "待确认"
-              : "无可领取工作项"}。
-        </p>{/if}{#each detail.rows as fact (fact.id)}<article
-          data-fact-kind={fact.kind}
-        >
-          <small
-            >{fields[fact.kind] ?? fact.kind}
-            {fact.at ? when(fact.at) : ""}</small
-          >{#each Object.entries(fact.data ?? {}) as [k, v]}{#if v !== null}<p>
-                <b>{fieldNames[k] ?? k}</b>
-                {String(v)}
-              </p>{/if}{/each}
-          {#if fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
-            {#key fact.id + fact.data["候选提交"]}<HumanReview
-                {desk}
-                project={picked.project}
-                item={fact.id.slice("item:".length)}
-                sha={fact.data["候选提交"]}
-              />{/key}
-          {/if}
-        </article>{:else}<p>
-          {detail.state === "live" ? "无记录" : titleOf(detail)}
-        </p>{/each}
-      <p class="muted">未列出的事项没有当前可展示的记录；不代表验收通过。</p>
-      <footer>
-        <button disabled={!detailPage} onclick={() => detailPage--}
-          >上一页</button
-        ><button disabled={!detail.meta.more} onclick={() => detailPage++}
-          >更多记录</button
-        >
-      </footer>
-    </aside>{/if}
-  {#if fullRef}<aside class="detail" aria-label="完整Git引用">
-      <div class="panelhead">
-        <h2>完整Git引用</h2>
-        <button aria-label="关闭Git引用" onclick={() => (fullRef = null)}
-          >×</button
-        >
-      </div>
-      <p>{fullRef.label}</p>
-      {#if refContent.state === "live" && refContent.rows.length}<pre
-          class="requirement-body">{refContent.rows[0].text}</pre>
+          </article>
+        {/if}
+        {#if detail.meta.claimability}<p class="muted">
+            当前身份：{detail.meta.claimability === "ELIGIBLE"
+              ? "存在可领取工作项"
+              : detail.meta.claimability === "UNKNOWN"
+                ? "待确认"
+                : "无可领取工作项"}。
+          </p>{/if}{#each detail.rows as fact (fact.id)}<article
+            data-fact-kind={fact.kind}
+          >
+            <small
+              >{fields[fact.kind] ?? fact.kind}
+              {fact.at ? when(fact.at) : ""}</small
+            >{#each Object.entries(fact.data ?? {}) as [k, v]}{#if v !== null}<p
+                >
+                  <b>{fieldNames[k] ?? k}</b>
+                  {String(v)}
+                </p>{/if}{/each}
+            {#if fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
+              {#key fact.id + fact.data["候选提交"]}<HumanReview
+                  {desk}
+                  project={picked.project}
+                  item={fact.id.slice("item:".length)}
+                  sha={fact.data["候选提交"]}
+                />{/key}
+            {/if}
+          </article>{:else}<p>
+            {detail.state === "live" ? "无记录" : titleOf(detail)}
+          </p>{/each}
+        <p class="muted">未列出的事项没有当前可展示的记录；不代表验收通过。</p>
         <footer>
-          <button disabled={!refPage} onclick={() => changeRefPage(refPage - 1)}
-            >引用上一页</button
-          ><span>{refPage + 1}/{refContent.meta.bodyPageCount}</span>
-          <button
-            disabled={refPage + 1 >= (refContent.meta.bodyPageCount ?? 0)}
-            onclick={() => changeRefPage(refPage + 1)}>引用下一页</button
+          <button disabled={!detailPage} onclick={() => detailPage--}
+            >上一页</button
+          ><button disabled={!detail.meta.more} onclick={() => detailPage++}
+            >更多记录</button
           >
         </footer>
-      {:else}<p>{titleOf(refContent)}</p>{/if}
-    </aside>{/if}
-  <nav class="bottom" aria-label="移动端导航">
-    {#each ["tasks", "projects", "agents"] as const as n}<button
-        class={{ chosen: nav === n }}
-        onclick={() => selectNav(n)}>{names[n]}</button
-      >{/each}
-  </nav>
-</div>
+      </aside>{/if}
+    {#if fullRef}<aside class="detail" aria-label="完整Git引用">
+        <div class="panelhead">
+          <h2>完整Git引用</h2>
+          <button aria-label="关闭Git引用" onclick={() => (fullRef = null)}
+            >×</button
+          >
+        </div>
+        <p>{fullRef.label}</p>
+        {#if refContent.state === "live" && refContent.rows.length}<pre
+            class="requirement-body">{refContent.rows[0].text}</pre>
+          <footer>
+            <button
+              disabled={!refPage}
+              onclick={() => changeRefPage(refPage - 1)}>引用上一页</button
+            ><span>{refPage + 1}/{refContent.meta.bodyPageCount}</span>
+            <button
+              disabled={refPage + 1 >= (refContent.meta.bodyPageCount ?? 0)}
+              onclick={() => changeRefPage(refPage + 1)}>引用下一页</button
+            >
+          </footer>
+        {:else}<p>{titleOf(refContent)}</p>{/if}
+      </aside>{/if}
+    <nav class="bottom" aria-label="移动端导航">
+      {#each ["tasks", "projects", "agents"] as const as n}<button
+          class={{ chosen: nav === n }}
+          onclick={() => selectNav(n)}>{names[n]}</button
+        >{/each}
+    </nav>
+  </div>
+{/if}

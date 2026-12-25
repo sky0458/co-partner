@@ -7,6 +7,7 @@ export class ReviewFailure extends Error {
 }
 export type Row = { id: string; [key: string]: any };
 export type Meta = {
+  admin?: boolean;
   total?: number;
   attention?: number;
   claimability?: string;
@@ -45,7 +46,11 @@ export type Query = {
     | "manageRequirements"
     | "manageRequirement"
     | "manageReconcile"
-    | "manageDecisions";
+    | "manageDecisions"
+    | "webSessions"
+    | "historyProjects"
+    | "historyTasks"
+    | "historyDetail";
   version?: string;
   project?: string;
   requirement?: string;
@@ -235,21 +240,54 @@ type Slot = {
 };
 export class LiveDesk {
   private token = "";
+  private webCsrf = "";
+  private get authenticated() {
+    return !!(this.webCsrf || this.token);
+  }
+  private authHeaders(): Record<string, string> {
+    if (this.webCsrf) return { "X-CP-CSRF": this.webCsrf };
+    if (this.token) return { Authorization: "Bearer " + this.token };
+    throw new Error("请先登录");
+  }
+  async web(action: "logout" | "revoke" | "rotate", body: object) {
+    if (!this.webCsrf) throw Error("请先登录");
+    const epoch = this.epoch;
+    const r = await fetch("/ui/web/" + action, {
+      method: "POST",
+      mode: "same-origin",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (epoch !== this.epoch) throw Error("登录身份已更换");
+    if (!r.ok)
+      throw Error(
+        r.status === 401
+          ? "会话已失效，请重新登录。"
+          : "请求未确认，请重新检查。",
+      );
+    if (r.status === 204) return {};
+    const out = await r.json();
+    if (epoch !== this.epoch) throw Error("登录身份已更换");
+    return out;
+  }
   /** Explicit human action only; keep the credential private and never follow redirects with it. */
   async review(
     operation: "claim" | "submit" | "evidence" | "renew",
     body: object,
   ) {
-    if (!this.token) throw new Error("请先登录");
+    if (!this.authenticated) throw new Error("请先登录");
     const epoch = this.epoch;
     const r = await fetch("/ui/review/" + operation, {
       method: "POST",
       redirect: "error",
       cache: "no-store",
-      credentials: "omit",
+      credentials: this.webCsrf ? "same-origin" : "omit",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + this.token,
+        ...this.authHeaders(),
       },
       body: JSON.stringify(body),
     });
@@ -274,17 +312,25 @@ export class LiveDesk {
     return out;
   }
 
-  async manage(type: "identity" | "business", body: object) {
-    if (!this.token) throw new Error("请先登录");
+  async manage(
+    type:
+      | "identity"
+      | "business"
+      | "history-preview"
+      | "history-commit"
+      | "history-archive",
+    body: object,
+  ) {
+    if (!this.authenticated) throw new Error("请先登录");
     const epoch = this.epoch;
     const r = await fetch("/ui/manage/" + type, {
       method: "POST",
       redirect: "error",
       cache: "no-store",
-      credentials: "omit",
+      credentials: this.webCsrf ? "same-origin" : "omit",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + this.token,
+        ...this.authHeaders(),
       },
       body: JSON.stringify(body),
     });
@@ -295,15 +341,15 @@ export class LiveDesk {
     return out;
   }
   async changePassword(current: string, next: string) {
-    if (!this.token) throw new Error("请先登录");
+    if (!this.authenticated) throw new Error("请先登录");
     const r = await fetch("/ui/account/password", {
       method: "POST",
       redirect: "error",
       cache: "no-store",
-      credentials: "omit",
+      credentials: this.webCsrf ? "same-origin" : "omit",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + this.token,
+        ...this.authHeaders(),
       },
       body: JSON.stringify({ current_password: current, new_password: next }),
     });
@@ -348,7 +394,10 @@ export class LiveDesk {
         id: "s" + ++this.n,
         request: "",
         watch: new Set(),
-        view: { ...initial(), state: this.token ? "loading" : "signedOut" },
+        view: {
+          ...initial(),
+          state: this.authenticated ? "loading" : "signedOut",
+        },
       };
       this.slots.set(key, s);
       this.tell(s);
@@ -381,6 +430,13 @@ export class LiveDesk {
       void this.connect(this.epoch);
     }
   }
+  loginWeb(csrf: string) {
+    this.logout();
+    if (!csrf) return;
+    this.webCsrf = csrf;
+    for (const s of this.slots.values()) this.out(s, initial());
+    void this.connect(this.epoch);
+  }
   logout() {
     // Stop/retire the current exchange before clearing identity. Delivery may already be
     // in progress; the attempt nonce and epoch keep even an uncancellable reply isolated.
@@ -388,12 +444,13 @@ export class LiveDesk {
     if (pending) {
       pending.controller.abort();
       this.connecting = undefined;
-      if (this.token) {
+      if (this.authenticated) {
         void fetch("/ui/session", {
           method: "DELETE",
+          redirect: "error",
           credentials: "same-origin",
           headers: {
-            Authorization: "Bearer " + this.token,
+            ...this.authHeaders(),
             "X-Co-Partner-Attempt": pending.attempt,
           },
           cache: "no-store",
@@ -401,6 +458,7 @@ export class LiveDesk {
         }).catch(() => {});
       }
     }
+    this.webCsrf = "";
     this.token = "";
     this.epoch++;
     this.backoff = 0;
@@ -413,7 +471,7 @@ export class LiveDesk {
       this.out(s, { ...initial(), state: "signedOut" });
   }
   private retry(e: number) {
-    if (e !== this.epoch || !this.token) return;
+    if (e !== this.epoch || !this.authenticated) return;
     clearInterval(this.ping);
     for (const s of this.slots.values())
       this.out(s, { ...s.view, state: "stale" });
@@ -425,7 +483,8 @@ export class LiveDesk {
     );
   }
   private async connect(e: number) {
-    if (e !== this.epoch || !this.token || this.connecting || this.sock) return;
+    if (e !== this.epoch || !this.authenticated || this.connecting || this.sock)
+      return;
     const pending = {
       attempt: crypto.randomUUID(),
       controller: new AbortController(),
@@ -435,9 +494,10 @@ export class LiveDesk {
     try {
       const r = await fetch("/ui/session", {
         method: "POST",
+        redirect: "error",
         credentials: "same-origin",
         headers: {
-          Authorization: "Bearer " + this.token,
+          ...this.authHeaders(),
           "X-Co-Partner-Attempt": pending.attempt,
         },
         signal: pending.controller.signal,

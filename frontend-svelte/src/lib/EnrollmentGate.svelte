@@ -1,7 +1,31 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { Button } from "flowbite-svelte";
-  let { onLogin }: { onLogin: (admin: boolean) => void } = $props();
+  import { signInWeb, type WebSession } from "$lib/webSession";
+  let {
+    csrf,
+    onSession,
+    onRefresh,
+  }: {
+    csrf: string;
+    onSession: (s: WebSession) => void;
+    onRefresh: () => Promise<void>;
+  } = $props();
+  async function enter() {
+    if (busy || !csrf) return;
+    notice = "";
+    busy = true;
+    try {
+      const s = await signInWeb(login.trim(), password, csrf);
+      onSession(s);
+    } catch (e) {
+      notice = e instanceof Error ? e.message : "登录失败";
+      await onRefresh();
+    } finally {
+      password = "";
+      busy = false;
+    }
+  }
   let status = $state<{
       initialized: boolean;
       available: boolean;
@@ -68,7 +92,10 @@
         credentials: "same-origin",
         cache: "no-store",
         redirect: "error",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-CP-CSRF": status.csrf,
+        },
         body: JSON.stringify(input),
       });
       if (!r.ok)
@@ -187,13 +214,46 @@
         </form>
       {/if}
     {:else}
-      <h2>登录 Co-Partner</h2>
-      <p>使用本人账户。管理员权限必须在独立 OAuth 授权中明确选择。</p>
-      <div class="admin-actions">
-        <Button onclick={() => onLogin(false)}>使用 OAuth 登录工作台</Button
-        ><button onclick={() => onLogin(true)}>管理员登录</button><button
+      <p class="auth-kicker">CO-PARTNER / WORKSPACE</p>
+      <h2>登录工作台</h2>
+      <p class="auth-copy">使用你的 Co-Partner 账号，继续查看项目和任务。</p>
+      <form
+        class="web-login"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void enter();
+        }}
+      >
+        <label
+          >登录名<input
+            bind:value={login}
+            required
+            maxlength="128"
+            autocomplete="username"
+            autocapitalize="none"
+            spellcheck="false"
+          /></label
+        >
+        <label
+          >密码<input
+            type="password"
+            bind:value={password}
+            required
+            maxlength="256"
+            autocomplete="current-password"
+          /></label
+        >
+        <button class="auth-primary" type="submit" disabled={busy || !csrf}
+          >{busy ? "正在登录…" : "登录"}</button
+        >
+      </form>
+      <div class="auth-foot">
+        <small>会话有效期最长 7 天</small><button
+          class="textbtn"
           onclick={() => {
             invitation = true;
+            password = "";
+            notice = "";
             void refresh();
           }}>接受账号邀请</button
         >
