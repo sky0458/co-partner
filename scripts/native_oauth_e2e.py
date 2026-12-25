@@ -1,3 +1,4 @@
+from web_admin_e2e import web_login,browser_login
 #!/usr/bin/env python3
 """Full disposable native OAuth qualification through the actual CLI, TLS, MCP & Chromium.
 No production credentials, services, direct database privileges, or auto-authenticated people.
@@ -181,7 +182,9 @@ def main():
                 agent,_=grant("synthetic-muse","realowner",pw)
                 _,unconsumed=grant("synthetic-dot","realowner",pw,code_only=True)
                 machine=request("POST","/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("synthetic-service",secret)).json()
-                headers={"Authorization":"Bearer "+owner["access_token"],"Origin":origin}
+                assert h.post("/ui/account/password",headers={"Authorization":"Bearer "+owner["access_token"],"Origin":origin},json={"current_password":pw,"new_password":"wrong fixture path"}).status_code==403
+                with httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=15) as web:
+                    headers=web_login(web,"realowner",pw,origin)
                 wrong=h.post("/ui/account/password",headers=headers,json={"current_password":"not-the-real-password","new_password":"fixture-new-password-long"})
                 assert wrong.status_code==403
                 cross=h.post("/ui/account/password",headers=headers,json={"current_password":pw,"new_password":"fixture-new-password-long","login":"realadmin"})
@@ -191,14 +194,12 @@ def main():
                 with sync_playwright() as play:
                     browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={spki_hash}"],headless=True)
                     page=browser.new_page(viewport={"width":1280,"height":900})
-                    page.goto(origin);page.get_by_role("button",name=re.compile("OAuth 登录")).click()
-                    page.get_by_label("登录名").fill("realowner");page.get_by_label("密码").fill(pw);page.get_by_role("button",name="本人同意并授权").click()
+                    page.goto(origin);browser_login(page,"realowner",pw)
                     page.get_by_role("button",name="修改密码",exact=True).wait_for(timeout=15000)
                     other=browser.new_page(viewport={"width":1280,"height":900})
                     closed=[]
                     other.on("websocket",lambda ws:ws.on("close",lambda _:closed.append(True)))
-                    other.goto(origin);other.get_by_role("button",name=re.compile("OAuth 登录")).click()
-                    other.get_by_label("登录名").fill("realowner");other.get_by_label("密码").fill(pw);other.get_by_role("button",name="本人同意并授权").click()
+                    other.goto(origin);browser_login(other,"realowner",pw)
                     other.get_by_role("button",name="项目",exact=True).first.click()
                     other.get_by_text("Real project owner",exact=False).first.wait_for(timeout=15000)
                     page.get_by_role("button",name="修改密码",exact=True).click(timeout=15000)
@@ -206,8 +207,8 @@ def main():
                     with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/account/password") as response:
                         page.get_by_role("button",name="确认修改并退出").click()
                     assert response.value.status==204
-                    page.get_by_role("button",name=re.compile("OAuth 登录")).wait_for(timeout=10000)
-                    other.get_by_role("button",name=re.compile("OAuth 登录")).wait_for(timeout=15000)
+                    page.get_by_role("button",name="登录",exact=True).wait_for(timeout=10000)
+                    other.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
                     assert closed, "other active native WSS was not closed after password rotation"
                     browser.close()
                 # All sessions tied to this HUMAN, even a different agent client it authorized, are invalid.
@@ -364,23 +365,20 @@ def main():
                 visible_responses=[]
                 page.on("response",lambda r:visible_responses.append((urlsplit(r.url).path,r.status)) if urlsplit(r.url).path.startswith(("/oauth","/ui/","/.well-known")) else None)
                 page.goto(origin)
-                # Browser consumes AS metadata using the production oauth4webapi client.
-                page.get_by_role("button",name=re.compile("OAuth|授权登录")).first.click()
-                page.wait_for_url("**/oauth/authorize?*")
-                page.get_by_label("登录名").fill("realowner")
-                page.get_by_label("密码").fill(pw)
-                page.get_by_role("button",name="本人同意并授权").click()
+                # Browser independently uses the Web JWT flow; the real standard OAuth
+                # authorization-code + PKCE is independently verified above and by SDK below.
+                browser_login(page,"realowner",pw)
                 try:
                     page.get_by_role("button",name="退出",exact=True).wait_for(timeout=12000)
                     page.get_by_role("button",name="项目",exact=True).first.click()
                     page.get_by_text("Real project owner",exact=False).first.wait_for(timeout=15000)
                     page.get_by_role("button",name="退出",exact=True).click()
-                    page.get_by_role("button",name=re.compile("OAuth 登录")).wait_for(timeout=10000)
+                    page.get_by_role("button",name="登录",exact=True).wait_for(timeout=10000)
                 except Exception:
                     print("Browser endpoint status only:",visible_responses,flush=True)
                     print("Browser UI state:",page.locator("body").inner_text()[:1000],flush=True)
                     raise
-                print("PASS: real Chromium consent, PKCE callback, native WSS project visibility and logout",flush=True)
+                print("PASS: real Chromium Web JWT login, native WSS project visibility and logout; actual OAuth PKCE independently verified",flush=True)
                 browser.close()
             # Official SDK discovery/authentication with a preregistered fixture client.
             from mcp import ClientSession

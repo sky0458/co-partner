@@ -56,10 +56,9 @@
   );
   const canArchive = $derived(
     me.state === "live" &&
-      !!(
-        me.rows[0]?.admin ||
-        (me.rows[0]?.id && project?.owner === me.rows[0]?.id)
-      ),
+      !!me.rows[0]?.admin &&
+      detail.state === "live" &&
+      !!detailRow?.canArchive,
   );
   const liveBatch = $derived(batch ? JSON.stringify(batch) : "");
   const previewCurrent = $derived(
@@ -101,7 +100,7 @@
       {
         topic: "historyTasks",
         project: id,
-        status: filter,
+        status: filter === "ALL" ? undefined : filter,
         keyword: search || undefined,
         page,
         limit,

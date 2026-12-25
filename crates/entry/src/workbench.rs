@@ -186,8 +186,13 @@ fn auth_response(status: StatusCode) -> Response {
     management_response(status.into_response())
 }
 async fn web_status(State(d): State<Desk>, h: HeaderMap) -> Response {
-    if !native_site(&d, &h) || h.contains_key(header::AUTHORIZATION) {
+    if h.contains_key(header::AUTHORIZATION) || super::external_lane(&h, &d.http).is_err() {
         return auth_response(StatusCode::FORBIDDEN);
+    }
+    // A verified explicitly configured non-native host retains the old transport
+    // indication. Never return this fallback for a malformed or foreign Host/Origin.
+    if !native_site(&d, &h) {
+        return auth_response(StatusCode::NOT_FOUND);
     }
     if let Some(token) = unique_cookie(&h, WEB_COOKIE) {
         if let Ok(v) = d.http.service.web_validate(&token).await {
@@ -238,7 +243,11 @@ async fn authenticate_workbench(
     next: axum::middleware::Next,
 ) -> Response {
     let lane = super::external_lane(request.headers(), &state);
-    if lane == Ok(false) && state.config.legacy_enabled {
+    if (lane == Ok(false) && state.config.legacy_enabled)
+        || (lane == Ok(true)
+            && !state.service.native_oauth_enabled()
+            && state.service.federated_profile().is_some())
+    {
         return authenticate_http(State(state), request, next).await;
     }
     if lane != Ok(true)
