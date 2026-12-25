@@ -180,10 +180,35 @@ def main(old,new):
                 other_token,other_csrf=browser_login(other,"fixtureadmin",pw)
                 other.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000)
                 other_sid=jwt.decode(other_token,options={"verify_signature":False})["sid"]
+                page.get_by_role("button",name="管理",exact=True).click()
+                page.get_by_role("tab",name="Web 会话",exact=True).click()
+                page.get_by_label("查找会话 ID 或姓名").fill(other_sid)
+                target=page.locator(".admin-list article").filter(has_text=other_sid)
+                target.get_by_role("button",name="撤销此会话").wait_for(timeout=15000)
+                page.once("dialog",lambda d:d.accept())
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/web/revoke") as revoked:
+                    target.get_by_role("button",name="撤销此会话").click()
+                assert revoked.value.status==200 and not revoked.value.json()["self_revoked"]
                 with client() as h:
-                    r=h.post("/ui/web/revoke",headers=headers,json={"session_id":other_sid});assert r.status_code==200 and not r.json()["self_revoked"]
                     assert h.post("/ui/manage/history-preview",headers=web_headers(other_token,other_csrf,origin),json=original).status_code==401
                 other.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000);assert closed
+                # Current OWNER permission is not the historical owner field nor global admin.
+                # Grant a second independent actual owner, then revoke the original's access
+                # while its browser is live. The old session and exact receipt must fail.
+                def owner_role(h,hh,principal,enabled):
+                    with sqlite3.connect(db) as c:revision=str(c.execute("SELECT revision FROM projects WHERE id=?",(existing,)).fetchone()[0])
+                    return h.post("/ui/manage/business",headers=hh,json={"action":"memberSet","input":{"project_id":existing,"principal_id":principal,"expected_revision":revision,"idempotency_key":uid(),"enabled":enabled,"roles":["OWNER"] if enabled else [],"reason":"synthetic exact history permission test"}})
+                with client() as h:
+                    assert owner_role(h,headers,owner2,True).status_code==200
+                    with client() as second_client:second_headers=web_login(second_client,"secondadmin",p2,origin)
+                    assert owner_role(h,second_headers,owner,False).status_code==200
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code==401
+                page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
+                token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
+                with client() as h:
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code in (403,404)
+                    assert owner_role(h,second_headers,owner,True).status_code==200
+                    assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code==200
                 # Actual cross-tab logout clears auth; exact old JWT remains blacklisted.
                 page.get_by_role("button",name="退出",exact=True).click()
                 page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
@@ -197,6 +222,7 @@ def main(old,new):
                 assert c.execute("SELECT revoked_sec FROM web_jwt_sessions WHERE id=?",(old_sid,)).fetchone()[0] is not None
                 assert c.execute("SELECT count(*) FROM projects").fetchone()==(2,)
                 assert counts()==old_counts
+                assert git("worktree","list","--porcelain").count("worktree ")==1
                 assert token not in "\n".join(c.iterdump()) and secret not in "\n".join(c.iterdump())
             print("PASS old 520 exact nonempty rows preserved, existing OAuth service/access/refresh, native 7-day HttpOnly browser JWT, current session revocation/restart, real historical upload/preview/confirmation/navigation/archive/restore, trusted and metadata link, immutable receipt/concurrent replay, no fake execution records",flush=True)
         finally:stop(server,proxy)

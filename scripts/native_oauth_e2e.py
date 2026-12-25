@@ -233,6 +233,10 @@ def main():
                 tty("oauth-recover-login",["realowner"],f"RECOVER LOGIN realowner FOR {OWNER}",rec_pw,expect_success=False,proof=("Current one-time recovery credential: ",code2))
                 final_owner,_=grant("owner-console","realowner",rec_pw,redirect="http://127.0.0.1:17172/callback")
                 assert tool(final_owner["access_token"],"co_partner_project_get",{"project_id":project})["ok"]
+                # Web login and OAuth now share the actual per-account rate budget.
+                # Let the genuine persisted 60-second window elapse; never reset the DB
+                # counters or weaken production limits to manufacture a passing test.
+                time.sleep(61)
                 grant("owner-console","realowner",pw,redirect="http://127.0.0.1:17172/callback",deny=True)
                 assert rpc(admin["access_token"]).status_code==200
                 tty("oauth-disable-login",["realadmin"],"DISABLE LOGIN realadmin")

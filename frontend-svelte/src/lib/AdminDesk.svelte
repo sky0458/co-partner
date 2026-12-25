@@ -30,6 +30,7 @@
     | "history";
   let tab = $state<Tab>("projects"),
     page = $state(0),
+    sessionSearch = $state(""),
     projectId = $state(""),
     me = $state<View>(initial()),
     projectData = $state<View>(initial()),
@@ -186,6 +187,9 @@
         topic,
         page: qpage,
         limit: 24,
+        ...(t === "sessions" && sessionSearch.trim()
+          ? { keyword: sessionSearch.trim() }
+          : {}),
         ...(["members", "requirements", "reconcile", "decisions"].includes(t)
           ? { project: p }
           : {}),
@@ -1181,7 +1185,17 @@
         />
       {:else if tab === "sessions"}
         <h3>Web 登录会话</h3>
-        <p>撤销单个会话后，该会话的 JWT 即使未到期也不再可用。</p>
+        <p>
+          撤销单个会话后，该会话的 JWT 即使未到期也不再可用。请使用会话 ID
+          定位，不要粘贴 JWT 原文。
+        </p>
+        <label class="session-search"
+          >查找会话 ID 或姓名<input
+            maxlength="200"
+            bind:value={sessionSearch}
+            oninput={() => (page = 0)}
+          /></label
+        >
         <div class="admin-list">
           {#each list.rows as row (row.id)}<article>
               <b>{row.label} {row.current ? "· 当前浏览器" : ""}</b><small
@@ -1189,6 +1203,7 @@
                   row.expires * 1000,
                 ).toLocaleString()}</small
               >
+              <small>会话 ID：<code>{row.id}</code></small>
               {#if row.revoked}<span>已撤销 {row.reason || ""}</span
                 >{:else if row.enabled}<button
                   disabled={busy}
