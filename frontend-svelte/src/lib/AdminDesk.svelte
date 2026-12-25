@@ -1,4 +1,5 @@
 <script lang="ts">
+  import HistoryDesk from "./HistoryDesk.svelte";
   import PrincipalPicker from "./PrincipalPicker.svelte";
   import { tick } from "svelte";
   import { Button } from "flowbite-svelte";
@@ -25,7 +26,8 @@
     | "grants"
     | "reconcile"
     | "decisions"
-    | "sessions";
+    | "sessions"
+    | "history";
   let tab = $state<Tab>("projects"),
     page = $state(0),
     projectId = $state(""),
@@ -125,6 +127,7 @@
     clientType = $state("PUBLIC"),
     redirect = $state("");
   const labels: Record<Tab, string> = {
+    history: "历史补录",
     sessions: "Web 会话",
     projects: "项目",
     members: "成员与角色",
@@ -491,7 +494,13 @@
     "reconcile",
     "decisions",
   ];
-  const globalTabs: Tab[] = ["users", "invites", "clients", "grants"];
+  const globalTabs: Tab[] = [
+    "users",
+    "invites",
+    "clients",
+    "grants",
+    "history",
+  ];
   let tabs = $derived([
     ...projectTabs,
     ...(admin ? globalTabs : []),
@@ -566,655 +575,680 @@
         >{current.label} · {admin ? "全局管理员" : "普通授权人"}</span
       >{/if}
   </div>
-  <div role="tablist" class="management-tabs" aria-label="管理分类">
-    {#each tabs as t}<button
-        type="button"
-        id={"management-tab-" + t}
-        role="tab"
-        aria-selected={t === tab}
-        aria-controls="management-content"
-        tabindex={t === tab ? 0 : -1}
-        onclick={() => switchTab(t)}
-        onkeydown={(e) => tabKey(e, t)}>{labels[t]}</button
-      >{/each}
-  </div>
-  <div
-    role="tabpanel"
-    id="management-content"
-    aria-labelledby={"management-tab-" + tab}
-  >
-    {#if projectTabs.includes(tab)}
-      <label
-        >当前项目<select
-          value={projectId}
-          onchange={(e) => chooseProject(e.currentTarget.value)}
-          ><option value="">选择有权限的项目</option
-          >{#each projects as p}<option value={p.id}>{p.label}</option
-            >{/each}{#if projectId && !projects.some((p) => p.id === projectId)}<option
-              value={projectId}>{projectId}</option
-            >{/if}</select
-        ></label
-      >
-    {/if}
-    {#if notice}<p role="status" class="notice">{notice}</p>{/if}
-    {#if secret}<div class="admin-secret">
-        <b>{secret.label}</b>
-        <p>只显示一次，请私下安全保存或交付给目标本人，禁止公开。</p>
-        <output class="secret-output">{secret.value}</output><button
-          onclick={() => (secret = null)}>我已保存</button
+  {#if me.state === "live"}
+    <div role="tablist" class="management-tabs" aria-label="管理分类">
+      {#each tabs as t (t)}<button
+          type="button"
+          id={"management-tab-" + t}
+          role="tab"
+          aria-selected={t === tab}
+          aria-controls="management-content"
+          tabindex={t === tab ? 0 : -1}
+          onclick={() => switchTab(t)}
+          onkeydown={(e) => tabKey(e, t)}>{labels[t]}</button
+        >{/each}
+    </div>
+    <div
+      role="tabpanel"
+      id="management-content"
+      aria-labelledby={"management-tab-" + tab}
+    >
+      {#if projectTabs.includes(tab)}
+        <label
+          >当前项目<select
+            value={projectId}
+            onchange={(e) => chooseProject(e.currentTarget.value)}
+            ><option value="">选择有权限的项目</option
+            >{#each projects as p}<option value={p.id}>{p.label}</option
+              >{/each}{#if projectId && !projects.some((p) => p.id === projectId)}<option
+                value={projectId}>{projectId}</option
+              >{/if}</select
+          ></label
         >
-      </div>{/if}
-    {#if tab === "projects"}
-      {#if admin}<details open={!projects.length}>
-          <summary>新建项目</summary>
+      {/if}
+      {#if notice}<p role="status" class="notice">{notice}</p>{/if}
+      {#if secret}<div class="admin-secret">
+          <b>{secret.label}</b>
+          <p>只显示一次，请私下安全保存或交付给目标本人，禁止公开。</p>
+          <output class="secret-output">{secret.value}</output><button
+            onclick={() => (secret = null)}>我已保存</button
+          >
+        </div>{/if}
+      {#if tab === "projects"}
+        {#if admin}<details open={!projects.length}>
+            <summary>新建项目</summary>
+            <form
+              class="admin-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                createProject();
+              }}
+            >
+              <label
+                >项目标识<input
+                  bind:value={slug}
+                  required
+                  pattern="[a-z0-9-]+"
+                  placeholder="my-project"
+                /></label
+              >
+              <label>项目名称<input bind:value={projectName} required /></label>
+              <label
+                >可信仓库 URL<select bind:value={repo} required>
+                  <option value="">选择已受信的仓库</option>
+                  {#each current?.trustedRepositories ?? [] as r}<option
+                      value={r}>{r}</option
+                    >{/each}
+                </select></label
+              >
+              <small
+                >仅显示服务器操作员预先登记的仓库，不接受任意路径。
+                {#if !current?.trustedRepositories?.length}请操作员先配置可信仓库。{/if}
+              </small>
+              <label>默认分支<input bind:value={baseRef} required /></label>
+              <label
+                >真实项目 OWNER UUID<input
+                  bind:value={ownerId}
+                  required
+                  placeholder="已登记真人UUID"
+                /></label
+              >
+              {#if current}<button
+                  type="button"
+                  onclick={() => (ownerId = current.id)}
+                  >明确指定我本人为新项目 OWNER</button
+                >{/if}
+              <details>
+                <summary>高级项目策略</summary><button
+                  type="button"
+                  onclick={() =>
+                    (policyText = JSON.stringify(defaultPolicy, null, 2))}
+                  >载入默认策略</button
+                ><textarea
+                  rows="12"
+                  bind:value={policyText}
+                  placeholder="空白则使用上方默认安全策略"
+                ></textarea>
+              </details>
+              <Button
+                type="submit"
+                disabled={busy || !current?.trustedRepositories?.includes(repo)}
+                >创建项目</Button
+              >
+            </form>
+          </details>{/if}
+        {#if pr && projectData.state === "live"}
+          <h3>{pr.label}</h3>
+          <p>{pr.repository} · {pr.baseRef} · {pr.enabled ? "启用" : "停用"}</p>
+          <p>项目 UUID：<code>{pr.id}</code></p>
+          {#if pr.boundRepositories?.length}
+            <p>已绑定可信仓库，可选择独立需求基线。</p>
+          {:else}
+            <p class="notice">
+              待操作员绑定新项目 UUID
+              到可信仓库并重载配置。草稿可编辑，但无法激活。
+            </p>
+          {/if}
+          <div class="admin-actions">
+            <label>新名称<input bind:value={projectName} /></label><Button
+              disabled={busy || !projectName.trim()}
+              onclick={() =>
+                business("projectRename", {
+                  ...revisionInput(pr),
+                  name: projectName,
+                })}>保存名称</Button
+            >
+            <button
+              disabled={busy}
+              onclick={() =>
+                confirmAction(
+                  pr.enabled
+                    ? "停用项目的新执行资格？既有历史保留。"
+                    : "重新启用此项目？",
+                  () =>
+                    business("projectEnabled", {
+                      ...revisionInput(pr),
+                      enabled: !pr.enabled,
+                      reason: "Web项目状态管理",
+                    }),
+                )}>{pr.enabled ? "停用项目" : "启用项目"}</button
+            >
+          </div>
+          <details>
+            <summary>策略与权限</summary><button
+              onclick={() => (policyText = JSON.stringify(pr.policy, null, 2))}
+              >加载当前策略</button
+            ><textarea rows="12" bind:value={policyText}></textarea><Button
+              disabled={busy || !policyText}
+              onclick={() => {
+                let p = policy();
+                if (p)
+                  business("projectPolicy", {
+                    ...revisionInput(pr),
+                    policy: p,
+                    reason: "Web策略调整",
+                  });
+              }}>发布新策略版本</Button
+            >
+          </details>
+        {:else if projectId && projectData.state === "forbidden"}<p>
+            只有该项目 OWNER 可修改项目配置。
+          </p>{/if}
+      {:else if tab === "members"}
+        <h3>项目授权</h3>
+        {#if pr}<form
+            class="admin-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              business("memberSet", {
+                ...revisionInput(pr),
+                principal_id: memberId,
+                roles,
+                enabled: true,
+                reason: "Web成员授权",
+              });
+            }}
+          >
+            <label
+              >已登记主体 UUID<input bind:value={memberId} required /></label
+            >
+            <div class="admin-roles">
+              {#each allRoles as role}<label
+                  ><input
+                    type="checkbox"
+                    checked={roles.includes(role)}
+                    onchange={() => toggleRole(role)}
+                  />{role}</label
+                >{/each}
+            </div>
+            <Button type="submit" disabled={busy || !roles.length}
+              >保存成员角色</Button
+            >
+          </form>{/if}
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <button onclick={() => selectMember(row)}
+                >{row.label} · {row.kind}</button
+              ><small
+                >{row.id} · {(row.roles ?? []).join(", ") || "无角色"}</small
+              >{#if pr && row.roles?.length}<button
+                  disabled={busy}
+                  onclick={() =>
+                    confirmAction("撤销这个主体的全部项目角色？", () =>
+                      business("memberSet", {
+                        ...revisionInput(pr),
+                        principal_id: row.id,
+                        enabled: false,
+                        roles: [],
+                        reason: "Web撤销成员",
+                      }),
+                    )}>撤销成员</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "requirements"}
+        <div class="admin-actions">
+          <Button onclick={newRequirement}>新建需求</Button>
+        </div>
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <button onclick={() => selectRequirement(row)}
+                >{row.label} · {row.archived
+                  ? "已归档"
+                  : (row.runState ?? "草稿")}</button
+              ><small>版本 {row.version} · 修订 {row.revision}</small>
+              <div class="admin-actions">
+                {#if row.runState === "ACTIVE"}<button
+                    onclick={() => runControl(row, "runPause")}>暂停</button
+                  >{:else if row.runState === "PAUSED"}<button
+                    onclick={() => runControl(row, "runResume")}>恢复</button
+                  >{/if}
+                {#if ["ACTIVE", "PAUSED"].includes(row.runState)}<button
+                    onclick={() =>
+                      confirmAction(
+                        "取消运行轮次？未停止执行仍需独立对账。",
+                        () => runControl(row, "runCancel"),
+                      )}>取消轮次</button
+                  >{:else if row.runState !== "CANCELLING"}<button
+                    onclick={() =>
+                      confirmAction(
+                        row.archived
+                          ? "恢复归档需求？"
+                          : "归档需求？全部历史继续保留。",
+                        () =>
+                          business("requirementArchive", {
+                            project_id: projectId,
+                            requirement_id: row.id,
+                            expected_revision: row.revision,
+                            archived: !row.archived,
+                            reason: "Web需求归档管理",
+                          }),
+                      )}>{row.archived ? "恢复需求" : "归档需求"}</button
+                  >{/if}
+              </div>
+            </article>{/each}
+        </div>
+        {#if projectId && (!editing || selectedRequirement)}
           <form
             class="admin-form"
             onsubmit={(e) => {
               e.preventDefault();
-              createProject();
+              saveRequirement();
             }}
           >
+            <h3>{editing ? "编辑需求" : "新建需求"}</h3>
             <label
-              >项目标识<input
-                bind:value={slug}
-                required
-                pattern="[a-z0-9-]+"
-                placeholder="my-project"
+              >标题<input bind:value={title} required maxlength="4096" /></label
+            ><label
+              >Markdown 正文<textarea rows="8" bind:value={body}
+              ></textarea></label
+            >
+            <label
+              >优先级<input
+                type="number"
+                min="0"
+                max="100"
+                bind:value={priority}
               /></label
             >
-            <label>项目名称<input bind:value={projectName} required /></label>
             <label
-              >可信仓库 URL<select bind:value={repo} required>
-                <option value="">选择已受信的仓库</option>
-                {#each current?.trustedRepositories ?? [] as r}<option value={r}
+              >独立需求仓库<select bind:value={reqRepo}>
+                <option value="">尚无基线（仅草稿）</option>
+                {#each requirementRepositories as r}<option value={r}
                     >{r}</option
                   >{/each}
               </select></label
-            >
-            <small
-              >仅显示服务器操作员预先登记的仓库，不接受任意路径。
-              {#if !current?.trustedRepositories?.length}请操作员先配置可信仓库。{/if}
-            </small>
-            <label>默认分支<input bind:value={baseRef} required /></label>
-            <label
-              >真实项目 OWNER UUID<input
-                bind:value={ownerId}
-                required
-                placeholder="已登记真人UUID"
-              /></label
-            >
-            {#if current}<button
-                type="button"
-                onclick={() => (ownerId = current.id)}
-                >明确指定我本人为新项目 OWNER</button
+            ><label>Base Branch<input bind:value={reqRef} /></label>
+            {#if !requirementRepositories.length}<small
+                >请先完成项目可信仓库绑定；可保存草稿。</small
               >{/if}
+            <b>验收条件</b>{#each criteria as criterion, i (criterion.id)}<div
+                class="admin-actions"
+              >
+                <input
+                  aria-label={"验收条件 " + (i + 1)}
+                  bind:value={criterion.text}
+                  required
+                /><button
+                  type="button"
+                  onclick={() =>
+                    (criteria = criteria.filter((x) => x.id !== criterion.id))}
+                  >移除</button
+                >
+              </div>{/each}
+            <button
+              type="button"
+              onclick={() =>
+                (criteria = [...criteria, { id: key(), text: "" }])}
+              >新增验收条件</button
+            >
             <details>
-              <summary>高级项目策略</summary><button
+              <summary>引用材料</summary>{#each references as ref, i}<label
+                  >标签<input bind:value={ref.label} /></label
+                ><label>URI<input bind:value={ref.uri} /></label><button
+                  type="button"
+                  onclick={() =>
+                    (references = references.filter((_, j) => j !== i))}
+                  >移除引用</button
+                >{/each}<button
                 type="button"
                 onclick={() =>
-                  (policyText = JSON.stringify(defaultPolicy, null, 2))}
-                >载入默认策略</button
-              ><textarea
-                rows="12"
-                bind:value={policyText}
-                placeholder="空白则使用上方默认安全策略"
-              ></textarea>
+                  (references = [
+                    ...references,
+                    { label: "", uri: "", sha256: null },
+                  ])}>新增引用</button
+              >
             </details>
             <Button
               type="submit"
-              disabled={busy || !current?.trustedRepositories?.includes(repo)}
-              >创建项目</Button
+              disabled={busy || !!selectedRequirement?.archived}
+              >{editing ? "保存新版本" : "创建草稿"}</Button
             >
           </form>
-        </details>{/if}
-      {#if pr && projectData.state === "live"}
-        <h3>{pr.label}</h3>
-        <p>{pr.repository} · {pr.baseRef} · {pr.enabled ? "启用" : "停用"}</p>
-        <p>项目 UUID：<code>{pr.id}</code></p>
-        {#if pr.boundRepositories?.length}
-          <p>已绑定可信仓库，可选择独立需求基线。</p>
-        {:else}
-          <p class="notice">
-            待操作员绑定新项目 UUID
-            到可信仓库并重载配置。草稿可编辑，但无法激活。
-          </p>
-        {/if}
-        <div class="admin-actions">
-          <label>新名称<input bind:value={projectName} /></label><Button
-            disabled={busy || !projectName.trim()}
-            onclick={() =>
-              business("projectRename", {
-                ...revisionInput(pr),
-                name: projectName,
-              })}>保存名称</Button
-          >
-          <button
-            disabled={busy}
-            onclick={() =>
-              confirmAction(
-                pr.enabled
-                  ? "停用项目的新执行资格？既有历史保留。"
-                  : "重新启用此项目？",
-                () =>
-                  business("projectEnabled", {
-                    ...revisionInput(pr),
-                    enabled: !pr.enabled,
-                    reason: "Web项目状态管理",
-                  }),
-              )}>{pr.enabled ? "停用项目" : "启用项目"}</button
-          >
-        </div>
-        <details>
-          <summary>策略与权限</summary><button
-            onclick={() => (policyText = JSON.stringify(pr.policy, null, 2))}
-            >加载当前策略</button
-          ><textarea rows="12" bind:value={policyText}></textarea><Button
-            disabled={busy || !policyText}
-            onclick={() => {
-              let p = policy();
-              if (p)
-                business("projectPolicy", {
-                  ...revisionInput(pr),
-                  policy: p,
-                  reason: "Web策略调整",
-                });
-            }}>发布新策略版本</Button
-          >
-        </details>
-      {:else if projectId && projectData.state === "forbidden"}<p>
-          只有该项目 OWNER 可修改项目配置。
-        </p>{/if}
-    {:else if tab === "members"}
-      <h3>项目授权</h3>
-      {#if pr}<form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            business("memberSet", {
-              ...revisionInput(pr),
-              principal_id: memberId,
-              roles,
-              enabled: true,
-              reason: "Web成员授权",
-            });
-          }}
-        >
-          <label>已登记主体 UUID<input bind:value={memberId} required /></label>
-          <div class="admin-roles">
-            {#each allRoles as role}<label
-                ><input
-                  type="checkbox"
-                  checked={roles.includes(role)}
-                  onchange={() => toggleRole(role)}
-                />{role}</label
-              >{/each}
-          </div>
-          <Button type="submit" disabled={busy || !roles.length}
-            >保存成员角色</Button
-          >
-        </form>{/if}
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <button onclick={() => selectMember(row)}
-              >{row.label} · {row.kind}</button
-            ><small>{row.id} · {(row.roles ?? []).join(", ") || "无角色"}</small
-            >{#if pr && row.roles?.length}<button
-                disabled={busy}
-                onclick={() =>
-                  confirmAction("撤销这个主体的全部项目角色？", () =>
-                    business("memberSet", {
-                      ...revisionInput(pr),
-                      principal_id: row.id,
-                      enabled: false,
-                      roles: [],
-                      reason: "Web撤销成员",
-                    }),
-                  )}>撤销成员</button
-              >{/if}
-          </article>{/each}
-      </div>
-    {:else if tab === "requirements"}
-      <div class="admin-actions">
-        <Button onclick={newRequirement}>新建需求</Button>
-      </div>
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <button onclick={() => selectRequirement(row)}
-              >{row.label} · {row.archived
-                ? "已归档"
-                : (row.runState ?? "草稿")}</button
-            ><small>版本 {row.version} · 修订 {row.revision}</small>
-            <div class="admin-actions">
-              {#if row.runState === "ACTIVE"}<button
-                  onclick={() => runControl(row, "runPause")}>暂停</button
-                >{:else if row.runState === "PAUSED"}<button
-                  onclick={() => runControl(row, "runResume")}>恢复</button
-                >{/if}
-              {#if ["ACTIVE", "PAUSED"].includes(row.runState)}<button
-                  onclick={() =>
-                    confirmAction(
-                      "取消运行轮次？未停止执行仍需独立对账。",
-                      () => runControl(row, "runCancel"),
-                    )}>取消轮次</button
-                >{:else if row.runState !== "CANCELLING"}<button
-                  onclick={() =>
-                    confirmAction(
-                      row.archived
-                        ? "恢复归档需求？"
-                        : "归档需求？全部历史继续保留。",
-                      () =>
-                        business("requirementArchive", {
-                          project_id: projectId,
-                          requirement_id: row.id,
-                          expected_revision: row.revision,
-                          archived: !row.archived,
-                          reason: "Web需求归档管理",
-                        }),
-                    )}>{row.archived ? "恢复需求" : "归档需求"}</button
-                >{/if}
-            </div>
-          </article>{/each}
-      </div>
-      {#if projectId && (!editing || selectedRequirement)}
-        <form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            saveRequirement();
-          }}
-        >
-          <h3>{editing ? "编辑需求" : "新建需求"}</h3>
-          <label
-            >标题<input bind:value={title} required maxlength="4096" /></label
-          ><label
-            >Markdown 正文<textarea rows="8" bind:value={body}
-            ></textarea></label
-          >
-          <label
-            >优先级<input
-              type="number"
-              min="0"
-              max="100"
-              bind:value={priority}
-            /></label
-          >
-          <label
-            >独立需求仓库<select bind:value={reqRepo}>
-              <option value="">尚无基线（仅草稿）</option>
-              {#each requirementRepositories as r}<option value={r}>{r}</option
-                >{/each}
-            </select></label
-          ><label>Base Branch<input bind:value={reqRef} /></label>
-          {#if !requirementRepositories.length}<small
-              >请先完成项目可信仓库绑定；可保存草稿。</small
-            >{/if}
-          <b>验收条件</b>{#each criteria as criterion, i (criterion.id)}<div
+          {#if editing && selectedRequirement && !selectedRequirement.archived}<div
               class="admin-actions"
             >
-              <input
-                aria-label={"验收条件 " + (i + 1)}
-                bind:value={criterion.text}
-                required
-              /><button
-                type="button"
-                onclick={() =>
-                  (criteria = criteria.filter((x) => x.id !== criterion.id))}
-                >移除</button
-              >
-            </div>{/each}
-          <button
-            type="button"
-            onclick={() => (criteria = [...criteria, { id: key(), text: "" }])}
-            >新增验收条件</button
-          >
-          <details>
-            <summary>引用材料</summary>{#each references as ref, i}<label
-                >标签<input bind:value={ref.label} /></label
-              ><label>URI<input bind:value={ref.uri} /></label><button
-                type="button"
-                onclick={() =>
-                  (references = references.filter((_, j) => j !== i))}
-                >移除引用</button
-              >{/each}<button
-              type="button"
-              onclick={() =>
-                (references = [
-                  ...references,
-                  { label: "", uri: "", sha256: null },
-                ])}>新增引用</button
-            >
-          </details>
-          <Button
-            type="submit"
-            disabled={busy || !!selectedRequirement?.archived}
-            >{editing ? "保存新版本" : "创建草稿"}</Button
-          >
-        </form>
-        {#if editing && selectedRequirement && !selectedRequirement.archived}<div
-            class="admin-actions"
-          >
-            <label
-              >已核验的基准提交 SHA<input
-                bind:value={commit}
-                placeholder="完整40或64位SHA"
-              /></label
-            ><Button
-              disabled={busy ||
-                !pr?.boundRepositories?.includes(
-                  selectedRequirement.base?.repository_url,
-                ) ||
-                !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)}
-              onclick={() =>
-                confirmAction(
-                  "确认冻结当前需求版本与基准并进入可执行状态？",
-                  () =>
-                    business("requirementActivate", {
-                      project_id: projectId,
-                      requirement_id: editing,
-                      expected_revision: selectedRequirement.revision,
-                      version: selectedRequirement.version,
-                      base_sha: commit,
-                      plan: null,
-                      rerun_from: null,
-                    }),
-                )}>转可执行</Button
-            >
-          </div>{/if}
-      {/if}
-    {:else if tab === "reconcile"}
-      <h3>独立停止对账</h3>
-      <p>
-        租约失效并不代表真实进程已停止。只有实际独立 OWNER
-        核实停止、且无待确认外部事实，才可提交。服务不会代替你确认。
-      </p>
-      <label
-        >真实事实与核验理由<textarea bind:value={reconciliationReason} rows="3"
-        ></textarea></label
-      >
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label} · {row.state}</b><small
-              >{row.id} · 执行主体 {row.principal}</small
-            ><button
-              disabled={busy ||
-                row.external ||
-                row.principal === current?.id ||
-                !reconciliationReason.trim()}
-              onclick={() => stopped(row)}>本人已核实停止，独立对账</button
-            >
-          </article>{/each}
-      </div>
-    {:else if tab === "decisions"}
-      <h3>真实待决策事项</h3>
-      <label>本人决策理由<input bind:value={decisionReason} /></label><label
-        >自由文本（仅允许时）<input bind:value={decisionText} /></label
-      >
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label}</b>{#each row.options ?? [] as option}<button
-                disabled={!decisionReason.trim()}
-                onclick={() => decide(row, option.id)}>{option.label}</button
-              >{/each}{#if row.freeText}<button
-                disabled={!decisionReason.trim() || !decisionText.trim()}
-                onclick={() => decide(row, null)}>提交本人文本</button
-              >{/if}
-          </article>{/each}
-      </div>
-    {:else if tab === "users" && admin}
-      <details open>
-        <summary>登记新真人或代理</summary>
-        <form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            identity("inviteHuman", {
-              login: humanLogin,
-              display: personDisplay,
-              admin: inviteAdmin,
-            });
-          }}
-        >
-          <label
-            >真人登录名<input
-              bind:value={humanLogin}
-              required
-              pattern="[a-z0-9._-]+"
-            /></label
-          ><label>真人显示名<input bind:value={personDisplay} required /></label
-          ><label
-            ><input
-              type="checkbox"
-              bind:checked={inviteAdmin}
-            />明确授予全局管理员身份（不继承项目角色）</label
-          ><Button type="submit" disabled={busy}>生成本人登记邀请</Button>
-        </form>
-        <form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            identity("createExecutor", { display: personDisplay });
-          }}
-        >
-          <label
-            >独立代理名称<input bind:value={personDisplay} required /></label
-          ><Button type="submit" disabled={busy}>新增代理主体</Button>
-        </form>
-      </details>
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <button onclick={() => pickUser(row)}
-              >{row.label} · {row.kind}</button
-            ><small
-              >{row.id} · {row.login ?? ""} · {row.enabled
-                ? "启用"
-                : "停用"}{row.admin ? " · 管理员" : ""}</small
-            >{#if row.enabled && row.id !== current?.id}<button
-                disabled={busy}
+              <label
+                >已核验的基准提交 SHA<input
+                  bind:value={commit}
+                  placeholder="完整40或64位SHA"
+                /></label
+              ><Button
+                disabled={busy ||
+                  !pr?.boundRepositories?.includes(
+                    selectedRequirement.base?.repository_url,
+                  ) ||
+                  !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)}
                 onclick={() =>
                   confirmAction(
-                    "永久停用该主体，撤销相关 OAuth 授权和有效执行资格，历史保留？",
+                    "确认冻结当前需求版本与基准并进入可执行状态？",
                     () =>
-                      business("principalDisable", {
-                        principal_id: row.id,
-                        reason: "Web主体停用",
+                      business("requirementActivate", {
+                        project_id: projectId,
+                        requirement_id: editing,
+                        expected_revision: selectedRequirement.revision,
+                        version: selectedRequirement.version,
+                        base_sha: commit,
+                        plan: null,
+                        rerun_from: null,
                       }),
-                  )}>停用主体</button
-              >{#if row.kind === "HUMAN"}<button
-                  disabled={busy}
-                  onclick={() =>
-                    confirmAction(
-                      row.admin
-                        ? "撤销该真人的全局管理员资格？其旧个人OAuth授权将撤销。"
-                        : "授予该真人全局管理员资格？本人须重新明确授权管理员scope。",
-                      () =>
-                        identity("setAdministrator", {
-                          id: row.id,
-                          admin: !row.admin,
-                        }),
-                    )}>{row.admin ? "撤销管理员" : "授予管理员"}</button
-                >{/if}{/if}
-          </article>{/each}
-      </div>
-      {#if chosenUser}<form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            identity("rename", { id: chosenUser, display: personDisplay });
-          }}
-        >
-          <label>选中主体<input value={chosenUser} readonly /></label><label
-            >显示名<input bind:value={personDisplay} required /></label
-          ><Button type="submit" disabled={busy}>保存显示名</Button>
-        </form>
-        <form
-          class="admin-form"
-          onsubmit={(e) => {
-            e.preventDefault();
-            business("executorRegister", {
-              principal_id: chosenUser,
-              engine,
-              model_label: model || null,
-              capabilities: caps
-                .split(",")
-                .map((x) => x.trim())
-                .filter(Boolean),
-              enabled: profileEnabled,
-              expected_revision: profileRevision,
-              reason: "Web登记能力",
-            });
-          }}
-        >
-          <h3>执行器／独立真人审阅员能力</h3>
-          <label>引擎<input bind:value={engine} required /></label><label
-            >模型标签（真人必须留空）<input bind:value={model} /></label
-          ><label>能力（逗号分隔）<input bind:value={caps} required /></label
-          ><label
-            ><input
-              type="checkbox"
-              bind:checked={profileEnabled}
-            />启用能力档案</label
-          ><Button type="submit" disabled={busy}>保存档案</Button>
-        </form>{/if}
-    {:else if tab === "invites" && admin}
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label} · {row.login}</b><small
-              >{row.consumed
-                ? "已登记"
-                : row.revoked
-                  ? "已撤销"
-                  : "等待本人登记"}{row.admin ? " · 管理员邀请" : ""}</small
-            >{#if !row.revoked && !row.consumed}<button
-                onclick={() =>
-                  confirmAction("撤销邀请？", () =>
-                    identity("revokeInvite", { id: row.id }),
-                  )}>撤销邀请</button
-              >{/if}
-          </article>{/each}
-      </div>
-    {:else if tab === "clients" && admin}
-      <form
-        class="admin-form"
-        onsubmit={(e) => {
-          e.preventDefault();
-          if (!clientActor) return;
-          identity("registerClient", {
-            client_id: clientId,
-            grantor_id: clientType === "SERVICE" ? null : grantor || null,
-            actor_id: clientActor,
-            client_type: clientType,
-            redirect_uri: clientType === "SERVICE" ? null : redirect,
-          });
-        }}
-      >
-        <label>独立客户端 ID<input bind:value={clientId} required /></label>
-        <PrincipalPicker
-          {desk}
-          kind="EXECUTOR"
-          label="代理主体"
-          bind:value={clientActor}
-        />
-        <label
-          >客户端类型<select bind:value={clientType}
-            ><option>PUBLIC</option><option>CONFIDENTIAL</option><option
-              >SERVICE</option
-            ></select
-          ></label
-        >{#if clientType !== "SERVICE"}<PrincipalPicker
-            {desk}
-            kind="HUMAN"
-            label="授权真人（可选）"
-            bind:value={grantor}
-          /><label
-            >实际客户端登记的精确回调 URI<input
-              bind:value={redirect}
-              required
-            /></label
-          >{/if}
+                  )}>转可执行</Button
+              >
+            </div>{/if}
+        {/if}
+      {:else if tab === "reconcile"}
+        <h3>独立停止对账</h3>
         <p>
-          PUBLIC/CONFIDENTIAL 登录时由实际本人同意；SERVICE
-          仅已注册独立执行器身份。不会继承管理员或 OWNER 权限。
+          租约失效并不代表真实进程已停止。只有实际独立 OWNER
+          核实停止、且无待确认外部事实，才可提交。服务不会代替你确认。
         </p>
-        <Button type="submit" disabled={busy || !clientActor}>登记客户端</Button
+        <label
+          >真实事实与核验理由<textarea
+            bind:value={reconciliationReason}
+            rows="3"
+          ></textarea></label
         >
-      </form>
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label} · {row.type}</b><small
-              >{row.redirect ?? "机器凭据"} · {row.enabled
-                ? "启用"
-                : "撤销"}</small
-            >{#if row.enabled && row.type !== "WORKBENCH"}<button
-                onclick={() =>
-                  confirmAction(
-                    "撤销这个客户端及其全部授权？更新回调需登记新的客户端 ID。",
-                    () => identity("disableClient", { id: row.id }),
-                  )}>撤销客户端</button
-              >{/if}
-          </article>{/each}
-      </div>
-    {:else if tab === "sessions"}
-      <h3>Web 登录会话</h3>
-      <p>撤销单个会话后，该会话的 JWT 即使未到期也不再可用。</p>
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label} {row.current ? "· 当前浏览器" : ""}</b><small
-              >登录：{new Date(row.created * 1000).toLocaleString()} · 到期：{new Date(
-                row.expires * 1000,
-              ).toLocaleString()}</small
-            >
-            {#if row.revoked}<span>已撤销 {row.reason || ""}</span
-              >{:else if row.enabled}<button
-                disabled={busy}
-                onclick={() => revokeSession(row)}>撤销此会话</button
-              >{:else}<span>已失效</span>{/if}
-          </article>{/each}
-      </div>
-      {#if admin}<details>
-          <summary>紧急撤销全部 Web 会话</summary>
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label} · {row.state}</b><small
+                >{row.id} · 执行主体 {row.principal}</small
+              ><button
+                disabled={busy ||
+                  row.external ||
+                  row.principal === current?.id ||
+                  !reconciliationReason.trim()}
+                onclick={() => stopped(row)}>本人已核实停止，独立对账</button
+              >
+            </article>{/each}
+        </div>
+      {:else if tab === "decisions"}
+        <h3>真实待决策事项</h3>
+        <label>本人决策理由<input bind:value={decisionReason} /></label><label
+          >自由文本（仅允许时）<input bind:value={decisionText} /></label
+        >
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label}</b>{#each row.options ?? [] as option}<button
+                  disabled={!decisionReason.trim()}
+                  onclick={() => decide(row, option.id)}>{option.label}</button
+                >{/each}{#if row.freeText}<button
+                  disabled={!decisionReason.trim() || !decisionText.trim()}
+                  onclick={() => decide(row, null)}>提交本人文本</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "users" && admin}
+        <details open>
+          <summary>登记新真人或代理</summary>
           <form
             class="admin-form"
             onsubmit={(e) => {
               e.preventDefault();
-              void rotate();
+              identity("inviteHuman", {
+                login: humanLogin,
+                display: personDisplay,
+                admin: inviteAdmin,
+              });
             }}
           >
             <label
-              >管理员当前密码<input
-                type="password"
-                autocomplete="current-password"
-                bind:value={rotatePassword}
+              >真人登录名<input
+                bind:value={humanLogin}
                 required
-                maxlength="256"
+                pattern="[a-z0-9._-]+"
               /></label
-            ><button type="submit" disabled={busy}>轮换 Web 签名密钥</button>
+            ><label
+              >真人显示名<input bind:value={personDisplay} required /></label
+            ><label
+              ><input
+                type="checkbox"
+                bind:checked={inviteAdmin}
+              />明确授予全局管理员身份（不继承项目角色）</label
+            ><Button type="submit" disabled={busy}>生成本人登记邀请</Button>
           </form>
-        </details>{/if}
-    {:else if tab === "grants" && admin}
-      <div class="admin-list">
-        {#each list.rows as row (row.id)}<article>
-            <b>{row.label}</b><small
-              >{row.actor} · {row.scope} · {row.revoked
-                ? "已撤销"
-                : "授权记录"}</small
-            >{#if !row.revoked}<button
-                onclick={() =>
-                  confirmAction(
-                    "撤销该独立授权家族？该会话的访问及续期立即失效。",
-                    () => identity("revokeGrant", { id: row.id }),
-                  )}>撤销授权</button
-              >{/if}
-          </article>{/each}
-      </div>
-    {/if}
-    {#if tab !== "projects"}<footer class="admin-actions">
-        <span
-          >{list.state === "live" ? "实时回读" : "状态：" + list.state} · {list
-            .meta.total ?? 0}项</span
-        ><button disabled={!page} onclick={() => page--}>上一页</button><button
-          disabled={(page + 1) * 24 >= (list.meta.total ?? 0)}
-          onclick={() => page++}>下一页</button
+          <form
+            class="admin-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              identity("createExecutor", { display: personDisplay });
+            }}
+          >
+            <label
+              >独立代理名称<input bind:value={personDisplay} required /></label
+            ><Button type="submit" disabled={busy}>新增代理主体</Button>
+          </form>
+        </details>
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <button onclick={() => pickUser(row)}
+                >{row.label} · {row.kind}</button
+              ><small
+                >{row.id} · {row.login ?? ""} · {row.enabled
+                  ? "启用"
+                  : "停用"}{row.admin ? " · 管理员" : ""}</small
+              >{#if row.enabled && row.id !== current?.id}<button
+                  disabled={busy}
+                  onclick={() =>
+                    confirmAction(
+                      "永久停用该主体，撤销相关 OAuth 授权和有效执行资格，历史保留？",
+                      () =>
+                        business("principalDisable", {
+                          principal_id: row.id,
+                          reason: "Web主体停用",
+                        }),
+                    )}>停用主体</button
+                >{#if row.kind === "HUMAN"}<button
+                    disabled={busy}
+                    onclick={() =>
+                      confirmAction(
+                        row.admin
+                          ? "撤销该真人的全局管理员资格？其旧个人OAuth授权将撤销。"
+                          : "授予该真人全局管理员资格？本人须重新明确授权管理员scope。",
+                        () =>
+                          identity("setAdministrator", {
+                            id: row.id,
+                            admin: !row.admin,
+                          }),
+                      )}>{row.admin ? "撤销管理员" : "授予管理员"}</button
+                  >{/if}{/if}
+            </article>{/each}
+        </div>
+        {#if chosenUser}<form
+            class="admin-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              identity("rename", { id: chosenUser, display: personDisplay });
+            }}
+          >
+            <label>选中主体<input value={chosenUser} readonly /></label><label
+              >显示名<input bind:value={personDisplay} required /></label
+            ><Button type="submit" disabled={busy}>保存显示名</Button>
+          </form>
+          <form
+            class="admin-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              business("executorRegister", {
+                principal_id: chosenUser,
+                engine,
+                model_label: model || null,
+                capabilities: caps
+                  .split(",")
+                  .map((x) => x.trim())
+                  .filter(Boolean),
+                enabled: profileEnabled,
+                expected_revision: profileRevision,
+                reason: "Web登记能力",
+              });
+            }}
+          >
+            <h3>执行器／独立真人审阅员能力</h3>
+            <label>引擎<input bind:value={engine} required /></label><label
+              >模型标签（真人必须留空）<input bind:value={model} /></label
+            ><label>能力（逗号分隔）<input bind:value={caps} required /></label
+            ><label
+              ><input
+                type="checkbox"
+                bind:checked={profileEnabled}
+              />启用能力档案</label
+            ><Button type="submit" disabled={busy}>保存档案</Button>
+          </form>{/if}
+      {:else if tab === "invites" && admin}
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label} · {row.login}</b><small
+                >{row.consumed
+                  ? "已登记"
+                  : row.revoked
+                    ? "已撤销"
+                    : "等待本人登记"}{row.admin ? " · 管理员邀请" : ""}</small
+              >{#if !row.revoked && !row.consumed}<button
+                  onclick={() =>
+                    confirmAction("撤销邀请？", () =>
+                      identity("revokeInvite", { id: row.id }),
+                    )}>撤销邀请</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "clients" && admin}
+        <form
+          class="admin-form"
+          onsubmit={(e) => {
+            e.preventDefault();
+            if (!clientActor) return;
+            identity("registerClient", {
+              client_id: clientId,
+              grantor_id: clientType === "SERVICE" ? null : grantor || null,
+              actor_id: clientActor,
+              client_type: clientType,
+              redirect_uri: clientType === "SERVICE" ? null : redirect,
+            });
+          }}
         >
-      </footer>{/if}
-  </div>
+          <label>独立客户端 ID<input bind:value={clientId} required /></label>
+          <PrincipalPicker
+            {desk}
+            kind="EXECUTOR"
+            label="代理主体"
+            bind:value={clientActor}
+          />
+          <label
+            >客户端类型<select bind:value={clientType}
+              ><option>PUBLIC</option><option>CONFIDENTIAL</option><option
+                >SERVICE</option
+              ></select
+            ></label
+          >{#if clientType !== "SERVICE"}<PrincipalPicker
+              {desk}
+              kind="HUMAN"
+              label="授权真人（可选）"
+              bind:value={grantor}
+            /><label
+              >实际客户端登记的精确回调 URI<input
+                bind:value={redirect}
+                required
+              /></label
+            >{/if}
+          <p>
+            PUBLIC/CONFIDENTIAL 登录时由实际本人同意；SERVICE
+            仅已注册独立执行器身份。不会继承管理员或 OWNER 权限。
+          </p>
+          <Button type="submit" disabled={busy || !clientActor}
+            >登记客户端</Button
+          >
+        </form>
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label} · {row.type}</b><small
+                >{row.redirect ?? "机器凭据"} · {row.enabled
+                  ? "启用"
+                  : "撤销"}</small
+              >{#if row.enabled && row.type !== "WORKBENCH"}<button
+                  onclick={() =>
+                    confirmAction(
+                      "撤销这个客户端及其全部授权？更新回调需登记新的客户端 ID。",
+                      () => identity("disableClient", { id: row.id }),
+                    )}>撤销客户端</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "history" && admin}<HistoryDesk
+          {desk}
+          project={null}
+          onSelect={() => {}}
+          executableProjects={projects}
+          mode="import"
+        />
+      {:else if tab === "sessions"}
+        <h3>Web 登录会话</h3>
+        <p>撤销单个会话后，该会话的 JWT 即使未到期也不再可用。</p>
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label} {row.current ? "· 当前浏览器" : ""}</b><small
+                >登录：{new Date(row.created * 1000).toLocaleString()} · 到期：{new Date(
+                  row.expires * 1000,
+                ).toLocaleString()}</small
+              >
+              {#if row.revoked}<span>已撤销 {row.reason || ""}</span
+                >{:else if row.enabled}<button
+                  disabled={busy}
+                  onclick={() => revokeSession(row)}>撤销此会话</button
+                >{:else}<span>已失效</span>{/if}
+            </article>{/each}
+        </div>
+        {#if admin}<details>
+            <summary>紧急撤销全部 Web 会话</summary>
+            <form
+              class="admin-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void rotate();
+              }}
+            >
+              <label
+                >管理员当前密码<input
+                  type="password"
+                  autocomplete="current-password"
+                  bind:value={rotatePassword}
+                  required
+                  maxlength="256"
+                /></label
+              ><button type="submit" disabled={busy}>轮换 Web 签名密钥</button>
+            </form>
+          </details>{/if}
+      {:else if tab === "grants" && admin}
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label}</b><small
+                >{row.actor} · {row.scope} · {row.revoked
+                  ? "已撤销"
+                  : "授权记录"}</small
+              >{#if !row.revoked}<button
+                  onclick={() =>
+                    confirmAction(
+                      "撤销该独立授权家族？该会话的访问及续期立即失效。",
+                      () => identity("revokeGrant", { id: row.id }),
+                    )}>撤销授权</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {/if}
+      {#if tab !== "projects" && tab !== "history"}<footer
+          class="admin-actions"
+        >
+          <span
+            >{list.state === "live" ? "实时回读" : "状态：" + list.state} · {list
+              .meta.total ?? 0}项</span
+          ><button disabled={!page} onclick={() => page--}>上一页</button
+          ><button
+            disabled={(page + 1) * 24 >= (list.meta.total ?? 0)}
+            onclick={() => page++}>下一页</button
+          >
+        </footer>{/if}
+    </div>
+  {:else}<p role="status">
+      {me.state === "loading"
+        ? "正在读取管理权限…"
+        : "当前无法确认管理权限，请检查连接。"}
+    </p>{/if}
 </section>

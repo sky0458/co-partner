@@ -35,18 +35,25 @@
       p = page;
     result = initial();
     active = -1;
-    return desk.observe(
-      {
-        topic: "manageUsers",
-        status: "ENABLED_" + k,
-        keyword: keyword.trim() || undefined,
-        page: p,
-        limit: size,
-      },
-      (v) => {
-        result = v;
-      },
-    );
+    let stop: (() => void) | undefined;
+    const subscribe = () => {
+      stop = desk.observe(
+        {
+          topic: "manageUsers",
+          status: "ENABLED_" + k,
+          keyword: keyword.trim() || undefined,
+          page: p,
+          limit: size,
+        },
+        (v) => (result = v),
+      );
+    };
+    const timer = keyword ? setTimeout(subscribe, 110) : undefined;
+    if (!timer) subscribe();
+    return () => {
+      clearTimeout(timer);
+      stop?.();
+    };
   });
   $effect(() => {
     if (!value && selected) {
@@ -100,8 +107,12 @@
       show();
       if (opts.length)
         active =
-          (active + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
-          opts.length;
+          active === -1
+            ? e.key === "ArrowDown"
+              ? 0
+              : opts.length - 1
+            : (active + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
+              opts.length;
       void tick().then(() =>
         root
           ?.querySelector("[aria-selected=true]")
@@ -138,6 +149,7 @@
       ? uid + "-option-" + active
       : undefined}
     autocomplete="off"
+    maxlength="100"
     placeholder={kind === "HUMAN" ? "搜索真人姓名或登录名" : "搜索代理名称"}
     value={text}
     onfocus={show}

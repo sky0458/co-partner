@@ -9,6 +9,7 @@
     ),
     loginCsrf = $state(""),
     webSession = $state<WebSession | null>(null);
+  let nativeSeen = false;
   let authSequence = 0,
     channel: BroadcastChannel | undefined,
     mounted = false;
@@ -46,7 +47,7 @@
       const x = await getWebStatus();
       if (!mounted || sequence !== authSequence) return;
       if (x === null) {
-        if (authMode === "web") throw Error();
+        if (nativeSeen) throw Error();
         const p = await oauthLogin.getProfile();
         if (!mounted || sequence !== authSequence) return;
         if (p?.issuer === p?.origin && p) throw Error();
@@ -54,6 +55,7 @@
         authMode = p ? "external" : "legacy";
         return;
       }
+      nativeSeen = true;
       authMode = "web";
       if (x.authenticated) newWebSession(x.session);
       else {
@@ -68,6 +70,7 @@
       }
     }
   }
+  import HistoryDesk from "$lib/HistoryDesk.svelte";
   import HumanReview from "$lib/HumanReview.svelte";
   import EnrollmentGate from "$lib/EnrollmentGate.svelte";
   import AdminDesk from "$lib/AdminDesk.svelte";
@@ -174,8 +177,25 @@
   function when(t: unknown) {
     return typeof t === "number" && t > 0 ? timeFormat.format(t) : "—";
   }
+  let historyProject = $state<Row | null>(null),
+    historicRail = $state<View>(initial());
+  function showHistory(row: Row | null) {
+    selectNav("projects");
+    historyProject = row;
+  }
+  $effect(() => {
+    if (!ready || !logged || authMode !== "web") {
+      historicRail = initial();
+      return;
+    }
+    return desk.observe(
+      { topic: "historyProjects", limit: 7 },
+      (v) => (historicRail = v),
+    );
+  });
   function selectNav(n: "tasks" | "projects" | "agents") {
     manageOpen = false;
+    historyProject = null;
     nav = n;
     catalogPage = 0;
     mobileMenu = false;
@@ -185,6 +205,8 @@
   }
   function filter(k: "status" | "project" | "agent", v: string) {
     nav = "tasks";
+    historyProject = null;
+    manageOpen = false;
     page = 0;
     clearDetail();
     if (k === "status") status = v;
@@ -232,6 +254,7 @@
     });
   }
   function resetIdentityScope() {
+    historyProject = null;
     clearFilters();
     fullRef = null;
     refContent = initial();
@@ -322,6 +345,34 @@
   onMount(() => {
     ready = true;
     mounted = true;
+    desk.onWebSessionLost = () => {
+      ++authSequence;
+      // WS closure alone does not prove the cookie has expired or grant a new ticket.
+      // Check once; do not loop reconnect when an extant session lacks WS rights.
+      void (async () => {
+        const seq = authSequence;
+        try {
+          const st = await getWebStatus();
+          if (!mounted || seq !== authSequence) return;
+          if (st && !st.authenticated) {
+            dropWebSession();
+            authMode = "web";
+            loginCsrf = st.csrf;
+            oauthStatus = "会话已失效，请重新登录。";
+          } else {
+            dropWebSession();
+            authMode = "error";
+            oauthStatus = "当前会话无法读取工作台，请重新检查登录状态。";
+          }
+        } catch {
+          if (mounted && seq === authSequence) {
+            dropWebSession();
+            authMode = "error";
+            oauthStatus = "无法确认当前会话。";
+          }
+        }
+      })();
+    };
     const cb =
       location.pathname === "/oauth/callback" ? new URL(location.href) : null;
     if (cb) history.replaceState(null, "", "/");
@@ -366,6 +417,7 @@
     const saved = localStorage.getItem("cp:theme");
     if (saved && Object.hasOwn(modes, saved)) theme = saved;
     return () => {
+      desk.onWebSessionLost = undefined;
       mounted = false;
       ++authSequence;
       channel?.close();
@@ -647,6 +699,15 @@
             >{p.label}</span
           ></button
         >{/each}
+      {#each historicRail.rows as p (p.id)}<button
+          class="railproject railtext"
+          onclick={() => showHistory(p)}
+          title={p.label + " · 历史记录"}
+        >
+          <span class="projectdot"></span><span class="railproject-label"
+            >{p.label}</span
+          ><small>{p.bound ? "历史" : "历史·未绑定"}</small></button
+        >{/each}
       <div class="railfoot railtext">
         <b>手动执行模式</b><small>不会自动领取或执行任务</small>
       </div>
@@ -798,6 +859,13 @@
               channel?.postMessage("changed");
               await verifySession();
             }}
+          />
+        {:else if nav === "projects" && historyProject && isAuth && authMode === "web"}
+          <HistoryDesk
+            {desk}
+            project={historyProject}
+            onSelect={showHistory}
+            executableProjects={projects.rows}
           />
         {:else if nav === "tasks"}
           <div class="metrics">
@@ -1022,7 +1090,14 @@
                 >
               </div>
             </footer>
-          </section>{/if}
+          </section>
+          {#if nav === "projects" && isAuth && authMode === "web"}<HistoryDesk
+              {desk}
+              project={null}
+              onSelect={showHistory}
+              executableProjects={projects.rows}
+            />{/if}
+        {/if}
       </div>
     </main>
     {#if picked}<aside
@@ -1093,7 +1168,7 @@
                   <b>{fieldNames[k] ?? k}</b>
                   {String(v)}
                 </p>{/if}{/each}
-            {#if fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
+            {#if authMode !== "legacy" && fact.kind === "item" && fact.data?.["阶段"] === "REVIEW" && fact.data?.["候选提交"] && picked}
               {#key fact.id + fact.data["候选提交"]}<HumanReview
                   {desk}
                   project={picked.project}

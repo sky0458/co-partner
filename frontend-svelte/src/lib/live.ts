@@ -239,6 +239,13 @@ type Slot = {
   view: View;
 };
 export class LiveDesk {
+  /** No automatic trust fallback: the UI must verify the server's cookie state. */
+  onWebSessionLost?: () => void;
+  private loseIdentity() {
+    const wasWeb = !!this.webCsrf;
+    this.logout();
+    if (wasWeb) this.onWebSessionLost?.();
+  }
   private token = "";
   private webCsrf = "";
   private get authenticated() {
@@ -505,7 +512,7 @@ export class LiveDesk {
       });
       if (!current()) return;
       if (r.status === 401 || r.status === 403) {
-        this.logout();
+        this.loseIdentity();
         return;
       }
       if (r.status !== 201) throw Error();
@@ -563,7 +570,7 @@ export class LiveDesk {
         }
         this.heartbeat = Date.now();
         if (f.type === "expired" || (f.type === "error" && !f.id)) {
-          this.logout();
+          this.loseIdentity();
           return;
         }
         if (f.type === "pong") return;
