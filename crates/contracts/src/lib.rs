@@ -47,3 +47,5 @@ pub mod observer;
 pub mod native_oauth;
 
 pub mod web_admin;
+
+pub mod history;

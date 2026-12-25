@@ -83,6 +83,27 @@ impl ControlService {
     ) -> OAuthResult<serde_json::Value> {
         self.domain.identity_mutate(token, cmd).await
     }
+    pub async fn history_preview(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryBatch,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_preview(actor, input).await
+    }
+    pub async fn history_commit(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryCommit,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_commit(actor, input).await
+    }
+    pub async fn history_archive(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryArchive,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_archive(actor, input).await
+    }
     pub async fn web_business(
         &self,
         actor: &AuthContext,

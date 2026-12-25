@@ -352,14 +352,14 @@ def main():
                     c.execute("PRAGMA foreign_keys=ON")
                     now = int(time.time() * 1000) - 30000
                     sample = c.execute(
-                        "SELECT * FROM requirement_versions WHERE project_id=? AND requirement_id=? AND version=1",
+                        "SELECT project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms,repository_base_json FROM requirement_versions WHERE project_id=? AND requirement_id=? AND version=1",
                         (first, row["requirement"]["id"]),
                     ).fetchone()
                     assert sample
                     for n in range(10000):
                         rid = str(uuid.uuid4())
                         c.execute(
-                            "INSERT INTO requirements VALUES(?,?,?,?,?,?,?,?)",
+                            "INSERT INTO requirements(id,project_id,external_ref,head_version,revision,created_by,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?)",
                             (rid, first, None, 1, 1, OWNER, now, now),
                         )
                         row = list(sample)
@@ -367,7 +367,7 @@ def main():
                         row[3] = f"Load item {n:05}"
                         row[7] = n % 100
                         c.execute(
-                            "INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES("
+                            "INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms,repository_base_json) VALUES("
                             + ",".join("?" * len(row))
                             + ")",
                             row,

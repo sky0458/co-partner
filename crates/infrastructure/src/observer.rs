@@ -103,6 +103,9 @@ impl SqliteControlTransaction {
                     meta: json!({"total":total}),
                 }
             }
+            Topic::HistoryProjects | Topic::HistoryTasks | Topic::HistoryDetail => {
+                return Err(invalid_row())
+            }
             Topic::ManageMe
             | Topic::ManageUsers
             | Topic::ManageClients

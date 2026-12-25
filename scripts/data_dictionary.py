@@ -13,6 +13,12 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "historical_import_previews":"外部历史补录预览：真实管理员、批次、内容和计划短时绑定。",
+    "historical_import_batches":"真实历史补录批次：不可变请求及响应摘要。",
+    "historical_projects":"独立历史项目元数据：无关联则不具运行权限。",
+    "historical_tasks":"外部历史事实：永不创建虚假执行状态。",
+    "historical_archive_events":"外部历史归档恢复追加审计。",
+
     "oauth_web_receipts":"授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。",
     "oauth_web_setup":"一次性Web初始化授权：本机可信操作员签发、消费后永久关闭、持久限速。",
     "oauth_web_invites":"人类独立登记邀请：真实管理员签发，本人设置密码，短时可撤销。",
@@ -55,6 +61,21 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "batch_id":"真实补录批次UUID，不是运行轮次。",
+    "plan_digest":"实际预览计划和匹配状态SHA256。",
+    "consumed_at_ms":"预览实际确认UTC毫秒时间。",
+    "expires_at_ms":"实际到期UTC毫秒时间。",
+    "external_key":"外部事实稳定键，不可重复覆盖。",
+    "owner_principal_id":"实际明确选择且可登录的真人UUID。",
+    "linked_project_id":"明确关联真实项目UUID；空为独立不可执行。",
+    "linked_batch_id":"实际明确建立关联的真实补录批次UUID。",
+    "imported_at_ms":"真实补录时间，不表示外部完成。",
+    "imported_by":"实际确认补录的管理员UUID。",
+    "history_project_id":"独立历史项目UUID。",
+    "external_status":"明确外部证据状态，绝非本系统执行DONE。",
+    "task_id":"独立历史任务UUID，不可领取。",
+    "archived":"历史归档状态，不抹除事实。",
+
     "credential_revision":"每次真实凭据换入的正整数代次。",
     "credential_checkpoint":"非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。",
     "restore_locked":"备份恢复先锁定原生登录；禁止用旧备份秘密自动复活。",
@@ -236,6 +257,11 @@ TIME = {
     "purge_after_ms":"幂等回执允许清理", "occurred_at_ms":"审计事实发生",
 }
 ENUM = {
+    "COMPLETED":"外部已完成，非本系统DONE",
+    "CANDIDATE_DELIVERED":"候选已交付，非正式上线",
+    "DEVICE_UNVERIFIED":"设备尚未实际验收",
+    "PARTIAL":"外部部分完成",
+
     "HUMAN_CONSOLE":"本人预登记的本地控制台客户端，不供代理共享。",
 "WORKBENCH":"内置真人工作台","PUBLIC":"公开客户端","CONFIDENTIAL":"机密授权码客户端","SERVICE":"机密服务客户端","CODE":"一次性授权码","ACCESS":"短期访问令牌","REFRESH":"旋转刷新令牌",
     "RETIRED":"工作区已安全回收（保留 Git 引用）","RETAINED":"有未保存文件或归属不能核实，已保留待人工复核",
@@ -268,6 +294,9 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "ix_historical_preview_actor":"真实管理员的有界预览与到期。",
+    "ix_historical_tasks_project_status":"历史项目、外部状态及归档分页。",
+
     "uq_oauth_pending_invite_login":"每个登录名同一时刻只有一条未消费未撤销的邀请。",
     "uq_oauth_live_client_actor":"每个主体仅有一个有效独立客户端；撤销后仅允许新ID重新登记。",
     "ix_oauth_pending_expiry":"查找过期授权交互。",
@@ -317,6 +346,11 @@ INDEX = {
     "ix_audit_aggregate":"按聚合读取其审计历史",
 }
 def meaning(name, field):
+    if name.startswith("historical_"):
+        if field=="request_digest": return "规范外部历史请求SHA256，绑定预览、确认与幂等。"
+        if name=="historical_tasks" and field=="payload_json": return "不可变外部证据JSON，保留来源、提交、CI与有据时间。"
+        if name=="historical_projects" and field=="repository_url": return "历史仓库URL元数据，绝不构成可访问Git目录的信任。"
+
     specific={"operation_id":"客户端幂等意图ID，不含秘密。","ticket_digest":"高熵一次性授权的SHA256摘要，不存原值。","invited_by":"真实签发邀请的人类管理员主体UUID。","archived_at_ms":"逻辑归档时间，空为活跃；永不抹除历史。","archived_by":"执行归档的真实授权主体UUID。"}
     if field in specific: return specific[field]
     if field in TIME:

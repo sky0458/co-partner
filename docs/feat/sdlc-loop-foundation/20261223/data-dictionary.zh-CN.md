@@ -2,6 +2,223 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+## `historical_import_previews`
+
+外部历史补录预览：真实管理员、批次、内容和计划短时绑定。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 外部历史补录预览 UUID；服务端生成规范小写字符串。 |
+| `actor_id` | TEXT | 否 | — | — | 真实触发操作的认证主体 UUID。 |
+| `batch_id` | TEXT | 否 | — | — | 真实补录批次UUID，不是运行轮次。 |
+| `request_digest` | TEXT | 否 | — | — | 规范外部历史请求SHA256，绑定预览、确认与幂等。 |
+| `plan_digest` | TEXT | 否 | — | — | 实际预览计划和匹配状态SHA256。 |
+| `expires_at_ms` | INTEGER | 否 | — | — | 实际到期UTC毫秒时间。 |
+| `consumed_at_ms` | INTEGER | 是 | — | — | 预览实际确认UTC毫秒时间。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE historical_import_previews (
+    -- 字典：id — 外部历史补录预览 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL,
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：plan_digest — 实际预览计划和匹配状态SHA256。
+    plan_digest TEXT NOT NULL CHECK(length(plan_digest)=64),
+    -- 字典：expires_at_ms — 实际到期UTC毫秒时间。
+    expires_at_ms INTEGER NOT NULL,
+    -- 字典：consumed_at_ms — 预览实际确认UTC毫秒时间。
+    consumed_at_ms INTEGER
+) STRICT;
+```
+
+**索引：**
+- `ix_historical_preview_actor`：真实管理员的有界预览与到期。。
+  `CREATE INDEX ix_historical_preview_actor ON historical_import_previews(actor_id,expires_at_ms)`
+- `sqlite_autoindex_historical_import_previews_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `historical_import_batches`
+
+真实历史补录批次：不可变请求及响应摘要。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 真实历史补录批次 UUID；服务端生成规范小写字符串。 |
+| `actor_id` | TEXT | 否 | — | — | 真实触发操作的认证主体 UUID。 |
+| `request_digest` | TEXT | 否 | — | — | 规范外部历史请求SHA256，绑定预览、确认与幂等。 |
+| `result_json` | TEXT | 否 | — | — | 已提交业务响应的 JSON 对象，用于丢包重放。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE historical_import_batches (
+    -- 字典：id — 真实历史补录批次 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：result_json — 已提交业务响应的 JSON 对象，用于丢包重放。
+    result_json TEXT NOT NULL CHECK(json_valid(result_json) AND json_type(result_json)='object'),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_historical_import_batches_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `historical_projects`
+
+独立历史项目元数据：无关联则不具运行权限。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 独立历史项目元数据 UUID；服务端生成规范小写字符串。 |
+| `external_key` | TEXT | 否 | — | — | 外部事实稳定键，不可重复覆盖。 |
+| `name` | TEXT | 否 | — | — | 项目显示名称。 |
+| `repository_url` | TEXT | 是 | — | — | 历史仓库URL元数据，绝不构成可访问Git目录的信任。 |
+| `owner_principal_id` | TEXT | 否 | — | — | 实际明确选择且可登录的真人UUID。 |
+| `linked_project_id` | TEXT | 是 | — | — | 明确关联真实项目UUID；空为独立不可执行。 |
+| `linked_batch_id` | TEXT | 是 | — | — | 实际明确建立关联的真实补录批次UUID。 |
+| `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
+| `batch_id` | TEXT | 否 | — | — | 真实补录批次UUID，不是运行轮次。 |
+| `imported_at_ms` | INTEGER | 否 | — | — | 真实补录时间，不表示外部完成。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE historical_projects (
+    -- 字典：id — 独立历史项目元数据 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：external_key — 外部事实稳定键，不可重复覆盖。
+    external_key TEXT NOT NULL UNIQUE,
+    -- 字典：name — 项目显示名称。
+    name TEXT NOT NULL,
+    -- 字典：repository_url — 历史仓库URL元数据，绝不构成可访问Git目录的信任。
+    repository_url TEXT,
+    -- 字典：owner_principal_id — 实际明确选择且可登录的真人UUID。
+    owner_principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：linked_project_id — 明确关联真实项目UUID；空为独立不可执行。
+    linked_project_id TEXT UNIQUE REFERENCES projects(id),
+    -- 字典：linked_batch_id — 实际明确建立关联的真实补录批次UUID。
+    linked_batch_id TEXT REFERENCES historical_import_batches(id),
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL REFERENCES historical_import_batches(id),
+    -- 字典：imported_at_ms — 真实补录时间，不表示外部完成。
+    imported_at_ms INTEGER NOT NULL,
+    CHECK((linked_project_id IS NULL)=(linked_batch_id IS NULL))
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_historical_projects_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_historical_projects_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_historical_projects_3`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `historical_tasks`
+
+外部历史事实：永不创建虚假执行状态。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 外部历史事实 UUID；服务端生成规范小写字符串。 |
+| `history_project_id` | TEXT | 否 | — | — | 独立历史项目UUID。 |
+| `external_key` | TEXT | 否 | — | — | 外部事实稳定键，不可重复覆盖。 |
+| `external_status` | TEXT | 否 | — | — | 明确外部证据状态，绝非本系统执行DONE。 取值：`COMPLETED`=外部已完成，非本系统DONE；`CANDIDATE_DELIVERED`=候选已交付，非正式上线；`DEVICE_UNVERIFIED`=设备尚未实际验收；`PARTIAL`=外部部分完成；`UNKNOWN`=结果未知，不能视为成功。 |
+| `payload_json` | TEXT | 否 | — | — | 不可变外部证据JSON，保留来源、提交、CI与有据时间。 |
+| `batch_id` | TEXT | 否 | — | — | 真实补录批次UUID，不是运行轮次。 |
+| `imported_by` | TEXT | 否 | — | — | 实际确认补录的管理员UUID。 |
+| `imported_at_ms` | INTEGER | 否 | — | — | 真实补录时间，不表示外部完成。 |
+| `revision` | INTEGER | 否 | 1 | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `archived_at_ms` | INTEGER | 是 | — | — | 逻辑归档时间，空为活跃；永不抹除历史。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE historical_tasks (
+    -- 字典：id — 外部历史事实 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：history_project_id — 独立历史项目UUID。
+    history_project_id TEXT NOT NULL REFERENCES historical_projects(id),
+    -- 字典：external_key — 外部事实稳定键，不可重复覆盖。
+    external_key TEXT NOT NULL,
+    -- 字典：external_status — 明确外部证据状态，绝非本系统执行DONE。
+    external_status TEXT NOT NULL CHECK(external_status IN('COMPLETED','CANDIDATE_DELIVERED','DEVICE_UNVERIFIED','PARTIAL','UNKNOWN')),
+    -- 字典：payload_json — 不可变外部证据JSON，保留来源、提交、CI与有据时间。
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL REFERENCES historical_import_batches(id),
+    -- 字典：imported_by — 实际确认补录的管理员UUID。
+    imported_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：imported_at_ms — 真实补录时间，不表示外部完成。
+    imported_at_ms INTEGER NOT NULL,
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),
+    -- 字典：archived_at_ms — 逻辑归档时间，空为活跃；永不抹除历史。
+    archived_at_ms INTEGER,
+    UNIQUE(history_project_id,external_key),
+    CHECK(coalesce(json_extract(payload_json,'$.external_status')=external_status AND json_extract(payload_json,'$.key')=external_key,0))
+) STRICT;
+```
+
+**索引：**
+- `ix_historical_tasks_project_status`：历史项目、外部状态及归档分页。。
+  `CREATE INDEX ix_historical_tasks_project_status ON historical_tasks(history_project_id,external_status,archived_at_ms,imported_at_ms,id)`
+- `sqlite_autoindex_historical_tasks_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_historical_tasks_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `historical_archive_events`
+
+外部历史归档恢复追加审计。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `operation_id` | TEXT | 否 | — | 1 | 客户端幂等意图ID，不含秘密。 |
+| `task_id` | TEXT | 否 | — | — | 独立历史任务UUID，不可领取。 |
+| `actor_id` | TEXT | 否 | — | — | 真实触发操作的认证主体 UUID。 |
+| `request_digest` | TEXT | 否 | — | — | 规范外部历史请求SHA256，绑定预览、确认与幂等。 |
+| `reason` | TEXT | 否 | — | — | 授权、失败或其他操作原因，结构化记录事实。 |
+| `archived` | INTEGER | 否 | — | — | 历史归档状态，不抹除事实。 |
+| `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE historical_archive_events (
+    -- 字典：operation_id — 客户端幂等意图ID，不含秘密。
+    operation_id TEXT PRIMARY KEY,
+    -- 字典：task_id — 独立历史任务UUID，不可领取。
+    task_id TEXT NOT NULL REFERENCES historical_tasks(id),
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：reason — 授权、失败或其他操作原因，结构化记录事实。
+    reason TEXT NOT NULL,
+    -- 字典：archived — 历史归档状态，不抹除事实。
+    archived INTEGER NOT NULL CHECK(archived IN(0,1)),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK(revision>=2),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(task_id,revision)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_historical_archive_events_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_historical_archive_events_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
 ## `oauth_web_receipts`
 
 授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。

@@ -69,6 +69,18 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         .route("/ui/session", post(ticket).delete(cancel_ticket))
         .route("/ui/manage/identity", post(identity_mutation))
         .route("/ui/manage/business", post(business_mutation))
+        .route(
+            "/ui/manage/history-preview",
+            post(history_preview).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/ui/manage/history-commit",
+            post(history_commit).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/ui/manage/history-archive",
+            post(history_archive).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/ui/account/password", post(change_password))
         .route("/ui/review/claim", post(human_review_claim))
         .route("/ui/review/renew", post(human_review_renew))
@@ -222,6 +234,62 @@ async fn identity_mutation(
     match d.http.service.identity_mutate(token, cmd).await {
         Ok(v) => management_response(Json(v).into_response()),
         Err(e) => management_error(e),
+    }
+}
+async fn history_access(d: &Desk, auth: &HttpAuthorization, h: &HeaderMap) -> bool {
+    if !native_site(d, h)
+        || !from_site(d, h)
+        || !auth.actor.global_admin
+        || !still_authorized(&d.http.service, auth).await
+    {
+        return false;
+    }
+    let Some(token) = auth.federated_credential.as_deref() else {
+        return false;
+    };
+    d.http.service.workbench_identity(token).await.as_deref()
+        == Ok(auth.actor.principal_id.as_str())
+}
+async fn history_preview(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(input): Json<co_partner_contracts::history::HistoryBatch>,
+) -> Response {
+    if !history_access(&d, &auth, &h).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match d.http.service.history_preview(&auth.actor, input).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_response(business_failure(e)),
+    }
+}
+async fn history_commit(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(input): Json<co_partner_contracts::history::HistoryCommit>,
+) -> Response {
+    if !history_access(&d, &auth, &h).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match d.http.service.history_commit(&auth.actor, input).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_response(business_failure(e)),
+    }
+}
+async fn history_archive(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    h: HeaderMap,
+    Json(input): Json<co_partner_contracts::history::HistoryArchive>,
+) -> Response {
+    if !history_access(&d, &auth, &h).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match d.http.service.history_archive(&auth.actor, input).await {
+        Ok(v) => management_response(Json(v).into_response()),
+        Err(e) => management_response(business_failure(e)),
     }
 }
 async fn business_mutation(

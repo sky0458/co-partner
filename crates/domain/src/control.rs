@@ -16,6 +16,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "history.rs"]
+mod history;
 const HUMAN_REVIEW: &str = "human-review";
 const REGISTER: &str = "co_partner_project_register";
 const CREATE: &str = "co_partner_requirement_create";
@@ -50,6 +52,12 @@ impl ControlDomain {
         q: &co_partner_contracts::observer::Observation,
     ) -> ControlResult<co_partner_contracts::observer::ObservationPage> {
         use co_partner_contracts::observer::Topic;
+        if matches!(
+            q.topic,
+            Topic::HistoryProjects | Topic::HistoryTasks | Topic::HistoryDetail
+        ) {
+            return self.observe_history(actor, q).await;
+        }
         if !(1..=100).contains(&q.limit)
             || q.page > 100_000
             || q.priority.is_some_and(|v| v > 100)
@@ -1026,36 +1034,8 @@ impl ControlDomain {
         if !canonical_uuid(&owner.id) {
             return Err(invalid("owner_principal_id"));
         }
-        validate_project(&input)?;
-        validate_policy(&input.policy)?;
-        let policy_json = canonical(&input.policy)?;
-        let row = ProjectRow {
-            id: new_id(),
-            slug: input.slug,
-            name: input.name,
-            repository_url: input.repository_url,
-            target_ref: input.target_ref,
-            enabled: true,
-            policy_version: 1,
-            revision: 1,
-            created_at_ms: context.now,
-            updated_at_ms: context.now,
-        };
-        let policy_row = PolicyRow {
-            project_id: row.id.clone(),
-            version: 1,
-            digest: digest(policy_json.as_bytes()),
-            policy_json,
-            created_by: actor.principal_id.clone(),
-            created_at_ms: context.now,
-        };
-        let result = ProjectResult {
-            project: project_dto(&row)?,
-            policy: policy_dto(&policy_row)?,
-        };
-        tx.insert_project(&row).await?;
-        tx.insert_policy(&policy_row).await?;
-        tx.insert_owner(&row.id, &owner.id, context.now).await?;
+        let result = register_project_rows(&mut *tx, actor, &input, new_id(), context.now).await?;
+        let row = &result.project;
         let event = context.event(
             &row.id,
             "PROJECT",
@@ -7987,6 +7967,46 @@ fn normalized_path(path: &str) -> bool {
         && !path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
+}
+async fn register_project_rows(
+    tx: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    input: &ProjectRegister,
+    id: String,
+    now: i64,
+) -> ControlResult<ProjectResult> {
+    validate_project(input)?;
+    validate_policy(&input.policy)?;
+    let policy_json = canonical(&input.policy)?;
+    let row = ProjectRow {
+        id,
+        slug: input.slug.clone(),
+        name: input.name.clone(),
+        repository_url: input.repository_url.clone(),
+        target_ref: input.target_ref.clone(),
+        enabled: true,
+        policy_version: 1,
+        revision: 1,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let policy_row = PolicyRow {
+        project_id: row.id.clone(),
+        version: 1,
+        digest: digest(policy_json.as_bytes()),
+        policy_json,
+        created_by: actor.principal_id.clone(),
+        created_at_ms: now,
+    };
+    let result = ProjectResult {
+        project: project_dto(&row)?,
+        policy: policy_dto(&policy_row)?,
+    };
+    tx.insert_project(&row).await?;
+    tx.insert_policy(&policy_row).await?;
+    tx.insert_owner(&row.id, &input.owner_principal_id, now)
+        .await?;
+    Ok(result)
 }
 fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
     bounded_nonempty(&input.name, 1024, "name")?;
