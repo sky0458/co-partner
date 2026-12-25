@@ -75,6 +75,8 @@ export type HistoricalReceipt =
       receipt_limited: true;
       request_digest: string;
     };
+export type HistoricalPreviewResult =
+  HistoricalPreview | { alreadyImported: true; receipt: HistoricalReceipt };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const projectKey = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const taskKey = /^[a-zA-Z0-9._:-]+$/;
@@ -125,6 +127,8 @@ export function parseHistoricalBatch(input: string): HistoricalBatch {
     throw Error("批次 ID 必须为规范 UUID");
   if (!Array.isArray(root.projects) || !root.projects.length)
     throw Error("批次必须包含项目");
+  if (root.projects.length > 20) throw Error("每批最多20个项目，请拆分批次");
+  let taskCount = 0;
   const keys = new Set<string>();
   const projects = root.projects.map((raw, i) => {
     const p = object(raw, "项目 " + (i + 1));
@@ -133,6 +137,8 @@ export function parseHistoricalBatch(input: string): HistoricalBatch {
       throw Error("项目标识无效或重复：" + key);
     keys.add(key);
     if (!Array.isArray(p.tasks)) throw Error("项目任务必须为数组：" + key);
+    taskCount += p.tasks.length;
+    if (taskCount > 200) throw Error("每批最多200条任务，请拆分批次");
     const taskKeys = new Set<string>();
     // Trust neither execution links nor owners in an imported file. The
     // operator must choose the actual live principal/link for each project.

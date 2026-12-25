@@ -10,6 +10,7 @@
     type HistoricalBatch,
     type HistoricalProject,
     type HistoricalPreview,
+    type HistoricalPreviewResult,
     type HistoricalReceipt,
   } from "$lib/history";
   let {
@@ -205,8 +206,9 @@
     const epoch = ++loadEpoch;
     invalidate();
     batch = null;
-    if (file.size > 2 * 1024 * 1024) {
-      notice = "文件过大，请按项目拆分为较小的批次。";
+    if (file.size > 480 * 1024) {
+      notice =
+        "文件超过480KiB，请按项目拆分为较小的批次（每批最多20项目、200条任务）。";
       return;
     }
     try {
@@ -236,14 +238,36 @@
       return;
     }
     const body = JSON.stringify(batch);
+    if (new TextEncoder().encode(body).byteLength > 480 * 1024) {
+      notice = "实际选定后的规范批次超过480KiB，请拆分后重新预览。";
+      return;
+    }
     invalidate();
     busy = true;
     try {
-      const result: HistoricalPreview = await desk.manage(
+      const result: HistoricalPreviewResult = await desk.manage(
         "history-preview",
         JSON.parse(body),
       );
       if (liveBatch !== body) throw Error("输入发生变化，请重新预览");
+      if ("alreadyImported" in result) {
+        const prior = result.receipt;
+        if (
+          result.alreadyImported !== true ||
+          !prior ||
+          prior.batch_id !== batch.batch_id ||
+          prior.kind !== "HISTORICAL_IMPORTED" ||
+          (prior.receipt_limited
+            ? !prior.success || !/^[0-9a-f]{64}$/.test(prior.request_digest)
+            : !Array.isArray(prior.projects))
+        )
+          throw Error("已提交回执缺失或批次不匹配");
+        receipt = prior;
+        preview = null;
+        previewBody = "";
+        notice = "此批次已提交，未重复写入。";
+        return;
+      }
       if (
         !result.preview_id ||
         !result.digest ||

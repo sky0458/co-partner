@@ -110,9 +110,9 @@ def main(old,new):
                 page.get_by_label("历史批次 JSON").set_input_files(str(file))
                 for name in ["Metadata Fixture","Existing Project","Trusted Fixture"]:select_principal(page,"历史事实的实际所有者："+name,"Fixture Owner")
                 cards=page.locator(".history-project-config")
-                cards.filter(has_text="Existing Project").get_by_label("关联方式").select_option("existing")
-                cards.filter(has_text="Existing Project").get_by_label("关联项目").select_option(existing)
-                cards.filter(has_text="Trusted Fixture").get_by_label("关联方式").select_option("create_trusted")
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联方式").select_option("existing")
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联项目").select_option(existing)
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Trusted Fixture",exact=True)).get_by_label("关联方式").select_option("create_trusted")
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as preview:
                     page.get_by_role("button",name="生成服务端预览").click()
                 assert preview.value.status==200
@@ -127,6 +127,18 @@ def main(old,new):
                 page.get_by_role("heading",name="提交完成").wait_for(timeout=10000)
                 assert receipt["projects"][0]["linked_project_id"] is None
                 linked=receipt["projects"][2]["linked_project_id"];assert linked and linked!=existing
+                # Real browser user reopening the exact same selected batch gets
+                # the existing receipt directly, never a second confirmation.
+                page.get_by_label("历史批次 JSON").set_input_files(str(file))
+                for name in ["Metadata Fixture","Existing Project","Trusted Fixture"]:select_principal(page,"历史事实的实际所有者："+name,"Fixture Owner")
+                cards=page.locator(".history-project-config")
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联方式").select_option("existing")
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联项目").select_option(existing)
+                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Trusted Fixture",exact=True)).get_by_label("关联方式").select_option("create_trusted")
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:page.get_by_role("button",name="生成服务端预览").click()
+                assert reloaded.value.status==200 and reloaded.value.json()=={"alreadyImported":True,"receipt":receipt}
+                page.get_by_text("此批次已提交，未重复写入。",exact=True).wait_for(timeout=15000)
+                assert page.get_by_role("button",name="确认并提交历史补录").count()==0
                 page.get_by_title("Metadata Fixture · 历史记录").click(timeout=15000)
                 page.get_by_role("button",name="Verified old external task",exact=True).click(timeout=15000)
                 page.get_by_text("synthetic independently inspected artifact",exact=True).wait_for(timeout=15000)
@@ -222,13 +234,30 @@ def main(old,new):
                 # An explicitly delegated history project for another real owner
                 # returns only the creator's content-free own-batch acknowledgment,
                 # even on the original request. It never grants a membership.
-                delegation={"batch_id":uid(),"projects":[{"key":"delegated-project","name":"Delegated Fixture","repository_url":repo_url,"owner_principal_id":owner2,"link":{"mode":"create_trusted","target_ref":"refs/heads/main","policy":policy()},"tasks":[task("delegated","PARTIAL","Independent owner history fact")]}]}
+                delegation={"batch_id":uid(),"projects":[{"key":"delegated-project","name":"Delegated Fixture","repository_url":repo_url,"owner_principal_id":None,"link":{"mode":"metadata"},"tasks":[task("delegated","PARTIAL","Independent owner history fact")]}]}
+                delegated_file=root/"delegation.json";delegated_file.write_text(json.dumps(delegation))
+                page.get_by_role("button",name="管理",exact=True).click();page.get_by_role("tab",name="历史补录",exact=True).click()
+                def choose_delegate():
+                    page.get_by_label("历史批次 JSON").set_input_files(str(delegated_file))
+                    select_principal(page,"历史事实的实际所有者：Delegated Fixture","Second Owner")
+                    page.get_by_label("关联方式").select_option("create_trusted")
+                choose_delegate()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as dp:page.get_by_role("button",name="生成服务端预览").click()
+                assert dp.value.status==200
+                delegation=dp.value.request.post_data_json
+                delegated_input={"preview_id":dp.value.json()["preview_id"],"batch":delegation}
+                page.once("dialog",lambda d:d.accept())
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-commit") as ack:page.get_by_role("button",name="确认并提交历史补录").click()
+                assert ack.value.status==200
+                minimal={"batch_id":delegation["batch_id"],"kind":"HISTORICAL_IMPORTED","success":True,"receipt_limited":True,"request_digest":dp.value.json()["digest"]}
+                assert ack.value.json()==minimal
+                page.get_by_text("已确认该批次成功。委托其他真人 OWNER 的项目内容不能由此回执读取。",exact=True).wait_for(timeout=15000)
+                choose_delegate()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:page.get_by_role("button",name="生成服务端预览").click()
+                assert reloaded.value.status==200 and reloaded.value.json()=={"alreadyImported":True,"receipt":minimal}
+                page.get_by_text("此批次已提交，未重复写入。",exact=True).wait_for(timeout=15000)
+                assert page.get_by_role("button",name="确认并提交历史补录").count()==0
                 with client() as h:
-                    dp=h.post("/ui/manage/history-preview",headers=headers,json=delegation);assert dp.status_code==200,dp.status_code
-                    delegated_input={"preview_id":dp.json()["preview_id"],"batch":delegation}
-                    ack=h.post("/ui/manage/history-commit",headers=headers,json=delegated_input);assert ack.status_code==200,ack.status_code
-                    minimal={"batch_id":delegation["batch_id"],"kind":"HISTORICAL_IMPORTED","success":True,"receipt_limited":True,"request_digest":dp.json()["digest"]}
-                    assert ack.json()==minimal
                     assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).json()==minimal
                     assert h.post("/ui/manage/history-preview",headers=headers,json=delegation).json()=={"alreadyImported":True,"receipt":minimal}
                     with sqlite3.connect(db) as c:

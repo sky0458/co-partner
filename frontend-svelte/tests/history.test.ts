@@ -65,3 +65,17 @@ test("does not accept ambiguous dates, duplicate records, secret-bearing URLs", 
   unsafe.projects[0].repository_url = "https://user:secret@example.com";
   assert.throws(() => parseHistoricalBatch(JSON.stringify(unsafe)), /账号口令/);
 });
+test("project and task count limits match the unchanged backend import bounds", () => {
+  const manyProjects = source();
+  manyProjects.projects = Array.from({ length: 21 }, (_, i) => ({
+    ...source().projects[0],
+    key: "fixture-" + i,
+  }));
+  assert.throws(() => parseHistoricalBatch(JSON.stringify(manyProjects)), /20/);
+  const manyTasks = source();
+  manyTasks.projects[0].tasks = Array.from({ length: 201 }, (_, i) => ({
+    ...source().projects[0].tasks[0],
+    key: "item:" + i,
+  }));
+  assert.throws(() => parseHistoricalBatch(JSON.stringify(manyTasks)), /200/);
+});
