@@ -25,6 +25,11 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn native_admin_current(
+        &mut self,
+        principal: &str,
+        issuer: &str,
+    ) -> ControlResult<Option<bool>>;
     async fn web_principal_disable_allowed(
         &mut self,
         administrator: &str,
@@ -1099,6 +1104,15 @@ const WORKSPACE_JOINS: &str = " FROM executions e JOIN work_items i ON i.project
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn native_admin_current(
+        &mut self,
+        principal: &str,
+        issuer: &str,
+    ) -> ControlResult<Option<bool>> {
+        let state:Option<Option<bool>>=sqlx::query_scalar("SELECT CASE WHEN p.issuer=? THEN EXISTS(SELECT 1 FROM oauth_accounts a WHERE a.principal_id=p.id AND a.enabled=1 AND a.is_admin=1 AND a.restore_locked=0) ELSE NULL END FROM principals p WHERE p.id=? AND p.kind='HUMAN' AND p.enabled=1").bind(issuer).bind(principal).fetch_optional(&mut *self.tx).await.map_err(storage)?;
+        Ok(state.flatten())
+    }
+
     async fn web_principal_disable_allowed(
         &mut self,
         administrator: &str,

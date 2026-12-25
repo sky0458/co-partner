@@ -264,16 +264,6 @@ impl NativeOAuth {
             t.commit().await.map_err(unavailable)?;
             return Ok(result);
         }
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM oauth_web_receipts WHERE principal_id=?")
-                .bind(&administrator)
-                .fetch_one(&mut *t)
-                .await
-                .map_err(unavailable)?;
-        if count >= 10000 {
-            return Err(E::TemporarilyUnavailable);
-        }
-
         let result = match cmd.command {
             IdentityMutation::InviteHuman {
                 login,
@@ -543,7 +533,14 @@ mod tests {
         let auth = NativeOAuth::connect(repo.clone(), "https://setup.example.invalid", true)
             .await
             .unwrap();
+        let expired = auth.issue_web_setup().await.unwrap();
+        sqlx::query("UPDATE oauth_web_setup SET expires_sec=0 WHERE singleton=1")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert!(!auth.web_setup_status().await.unwrap().available);
         let old = auth.issue_web_setup().await.unwrap();
+        assert_ne!(expired, old);
         let code = auth.issue_web_setup().await.unwrap();
         assert!(auth.web_setup_status().await.unwrap().available);
         let request = |value: String, login: &str| WebEnrollment {

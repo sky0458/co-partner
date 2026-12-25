@@ -3323,3 +3323,55 @@ async fn scoped_multi_repository_claims_create_isolated_worktrees_and_conservati
     assert_eq!(phase(expiring[1].2.execution.id.clone()).await, "RETAINED");
     assert!(noeffpath.exists());
 }
+
+#[tokio::test]
+async fn revoked_native_admin_scope_cannot_cross_serialized_write() {
+    use co_partner_contracts::native_oauth::LocalNativeAccount;
+    use co_partner_infrastructure::NativeOAuth;
+    let (dir, store, d) = fixture().await;
+    let manager = Arc::new(
+        NativeOAuth::connect(store.clone(), "https://native-admin.example.invalid", true)
+            .await
+            .unwrap(),
+    );
+    manager.initialize().await.unwrap();
+    let who = manager
+        .enroll(LocalNativeAccount {
+            login: "nativeadmin".into(),
+            display: "Actual synthetic admin".into(),
+            password: "disposable-fixture-password".into(),
+            bind_owner: None,
+            admin: true,
+        })
+        .await
+        .unwrap()
+        .principal_id;
+    let d = d.with_native_oauth(manager);
+    let stale = auth(&who, true);
+    d.project_register(&stale, project_command(9700))
+        .await
+        .unwrap();
+    // Isolated fixture: simulate the precise point after a concurrent verified
+    // administrator demotion committed while a previous request waited for DB.
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE oauth_accounts SET is_admin=0 WHERE principal_id=?")
+        .bind(&who)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.project_register(&stale, project_command(9701))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    // Separate legacy issuer authority remains independent and unchanged.
+    d.project_register(&auth(ADMIN, true), project_command(9702))
+        .await
+        .unwrap();
+}

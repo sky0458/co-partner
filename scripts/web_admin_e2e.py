@@ -53,7 +53,7 @@ def main(binary):
                 assert h.post("/ui/setup",json={**negative,"code":setup},headers={"Origin":origin}).status_code==403 # old CSRF cookie consumed
             with sync_playwright() as play:
                 browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={spki_hash}"],headless=True)
-                page=browser.new_page()
+                page=browser.new_page();page_errors=[];page.on("pageerror",lambda e:page_errors.append(str(e)))
                 page.goto(origin);page.get_by_role("heading",name="首次初始化").wait_for(timeout=15000)
                 page.get_by_label("一次性初始化授权").fill(setup)
                 page.get_by_label("本人登录名").fill("fixtureadmin");page.get_by_label("显示名称").fill("Fixture Administrator")
@@ -157,6 +157,39 @@ def main(binary):
                     args={"client_id":"co-partner-workbench","redirect_uri":origin+"/oauth/callback","response_type":"code","resource":resource,"scope":"co-partner:mcp co-partner:admin","state":state,"code_challenge":challenge,"code_challenge_method":"S256"}
                     form=h.get("/oauth/authorize",params=args);csrf=re.search(r'name="csrf" value="([^"]+)"',form.text).group(1)
                     assert h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":csrf,"login":"reviewer","password":invite_password,"decision":"approve"}).status_code==403
+                    def wb(login,pw,admin=False):
+                        v=secrets.token_urlsafe(32);st=secrets.token_urlsafe(32)
+                        q={**args,"scope":"co-partner:mcp co-partner:admin" if admin else "co-partner:mcp","state":st,"code_challenge":base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).decode().rstrip("=")}
+                        f=h.get("/oauth/authorize",params=q);cs=re.search(r'name="csrf" value="([^"]+)"',f.text).group(1)
+                        consent=h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":cs,"login":login,"password":pw,"decision":"approve"});assert consent.status_code==303
+                        co=parse_qs(urlsplit(consent.headers["location"]).query)["code"][0]
+                        t=h.post("/oauth/token",data={"grant_type":"authorization_code","client_id":"co-partner-workbench","redirect_uri":origin+"/oauth/callback","code":co,"code_verifier":v,"resource":resource});assert t.status_code==200
+                        return {"Authorization":"Bearer "+t.json()["access_token"],"Origin":origin}
+                    ordinary=wb("reviewer",invite_password)
+                    assert h.post("/ui/manage/identity",json={"operation_id":str(uuid.uuid4()),"command":{"action":"createExecutor","display":"Unauthorized"}},headers=ordinary).status_code==403
+                    with sqlite3.connect(db) as c:pr_rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0]);rq_rev=str(c.execute("SELECT revision FROM requirements WHERE id=?",(req,)).fetchone()[0])
+                    rename={"action":"projectRename","input":{"project_id":project,"expected_revision":pr_rev,"idempotency_key":str(uuid.uuid4()),"name":"Forbidden rename"}}
+                    assert h.post("/ui/manage/business",headers=ordinary,json=rename).status_code==403
+                    archive={"action":"requirementArchive","input":{"project_id":project,"requirement_id":req,"expected_revision":rq_rev,"idempotency_key":str(uuid.uuid4()),"archived":True,"reason":"active run should refuse"}}
+                    assert h.post("/ui/manage/business",headers=auth,json=archive).status_code==409
+                    def ident_action(command,headers=auth,operation=None):
+                        return h.post("/ui/manage/identity",headers=headers,json={"operation_id":operation or str(uuid.uuid4()),"command":command})
+                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":True}).status_code==200
+                    assert h.post("/ui/manage/identity",json=ident,headers=ordinary).status_code==401
+                    reviewer_admin=wb("reviewer",invite_password,True)
+                    assert h.post("/ui/manage/business",headers=reviewer_admin,json=deny).status_code==403 # another admin cannot disable last owner
+                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
+                    assert h.post("/ui/manage/identity",json=ident,headers=reviewer_admin).status_code==401
+                    temp_agent=first.json()["id"]
+                    assert ident_action({"action":"rename","id":temp_agent,"display":"Renamed temporary actor"}).status_code==200
+                    assert h.post("/ui/manage/business",headers=auth,json={"action":"principalDisable","input":{"principal_id":temp_agent,"idempotency_key":str(uuid.uuid4()),"reason":"fixture retire"}}).status_code==200
+                    invite_id=str(uuid.uuid4());invite_cmd={"action":"inviteHuman","login":"revoked-invite","display":"Revoked invitation","admin":False}
+                    invited=ident_action(invite_cmd,operation=invite_id);assert invited.status_code==200
+                    replay_invite=ident_action(invite_cmd,operation=invite_id);assert replay_invite.status_code==200 and replay_invite.json().get("secretAlreadyShown") and "invitation_code" not in replay_invite.json()
+                    assert ident_action({"action":"revokeInvite","id":invited.json()["id"]}).status_code==200
+                    invite_csrf=h.get("/ui/setup").json()["csrf"]
+                    assert h.post("/ui/invitation",headers={"Origin":origin},json={"code":invited.json()["invitation_code"],"csrf":invite_csrf,"login":"","display":"","password":invite_password}).status_code==403
+                assert not page_errors,page_errors
                 browser.close()
             issue(db,ok=False)
             # Real official SDK uses preregistered OAuth; no hand-copied bearer.
@@ -167,6 +200,7 @@ def main(binary):
             import sys
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ops/oauth"))
             from local_owner_console import MemoryStorage
+            sdk_tokens={}
             async def sdk():
                 md=OAuthClientMetadata(redirect_uris=["http://127.0.0.1:18902/callback"],token_endpoint_auth_method="none",scope="co-partner:mcp")
                 storage=MemoryStorage(OAuthClientInformationFull(client_id="fixture-muse",**md.model_dump()));captured=None
@@ -184,7 +218,17 @@ def main(binary):
                             await session.initialize();assert len((await session.list_tools()).tools)==41
                             assert not (await session.call_tool("co_partner_project_get",{"project_id":project})).isError
                 assert storage.tokens and storage.tokens.refresh_token
+                sdk_tokens["access"]=storage.tokens.access_token;sdk_tokens["refresh"]=storage.tokens.refresh_token
             asyncio.run(sdk())
+            with client() as h:
+                headers={"Authorization":"Bearer "+admin_token,"Origin":origin}
+                with sqlite3.connect(db) as c:
+                    gid=c.execute("SELECT grant_id FROM oauth_grants WHERE client_id='fixture-muse' AND revoked_sec IS NULL").fetchone()[0]
+                assert h.post("/ui/manage/identity",headers=headers,json={"operation_id":str(uuid.uuid4()),"command":{"action":"revokeGrant","id":gid}}).status_code==200
+                assert h.post("/mcp",headers={"Authorization":"Bearer "+sdk_tokens["access"],"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+                assert h.post("/ui/manage/identity",headers=headers,json={"operation_id":str(uuid.uuid4()),"command":{"action":"disableClient","id":"fixture-muse"}}).status_code==200
+                assert h.post("/oauth/token",data={"grant_type":"refresh_token","client_id":"fixture-muse","resource":resource,"refresh_token":sdk_tokens["refresh"]}).status_code in (400,401)
+
             with sqlite3.connect(db) as c:
                 assert c.execute("PRAGMA integrity_check").fetchone()==("ok",) and not c.execute("PRAGMA foreign_key_check").fetchall()
                 assert c.execute("SELECT count(*) FROM requirement_versions WHERE requirement_id=?",(req,)).fetchone()==(2,)
@@ -192,7 +236,7 @@ def main(binary):
                 assert c.execute("SELECT count(*) FROM oauth_web_receipts WHERE result_json LIKE '%invitation_code%' OR result_json LIKE '%client_secret%'").fetchone()==(0,)
                 dump="\n".join(c.iterdump())
                 for raw in [setup,rotated,password,invite_password,recovery,invitation,machine_secret,admin_token,old_machine_token]:assert raw not in dump
-            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools and authorized query",flush=True)
+            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; manual roles, last OWNER/admin, explicit promotion and later revoke, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools and authorized query",flush=True)
         finally:stop(server,proxy)
         # New runtime DB at the SAME canonical issuer; old credentials cannot be authorized.
         fresh=str(root/"fresh.db");fresh_code=issue(fresh);server,proxy=launch(fresh)

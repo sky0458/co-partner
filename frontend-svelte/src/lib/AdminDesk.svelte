@@ -205,6 +205,11 @@
     }
   });
   function switchTab(t: Tab) {
+    if (t === tab) return;
+    // Clear the prior topic before Svelte renders the next branch: rows are
+    // typed by topic and must never be interpreted using another schema.
+    list = initial();
+    detail = initial();
     tab = t;
     page = 0;
     notice = "";
@@ -214,6 +219,10 @@
     pending = null;
   }
   function chooseProject(p: string) {
+    if (p === projectId) return;
+    list = initial();
+    projectData = initial();
+    detail = initial();
     projectId = p;
     editing = "";
     formLoaded = "";
@@ -636,8 +645,8 @@
       {#each list.rows as row (row.id)}<article>
           <button onclick={() => selectMember(row)}
             >{row.label} · {row.kind}</button
-          ><small>{row.id} · {row.roles.join(", ") || "无角色"}</small
-          >{#if pr && row.roles.length}<button
+          ><small>{row.id} · {(row.roles ?? []).join(", ") || "无角色"}</small
+          >{#if pr && row.roles?.length}<button
               disabled={busy}
               onclick={() =>
                 confirmAction("撤销这个主体的全部项目角色？", () =>
@@ -814,7 +823,7 @@
     >
     <div class="admin-list">
       {#each list.rows as row (row.id)}<article>
-          <b>{row.label}</b>{#each row.options as option}<button
+          <b>{row.label}</b>{#each row.options ?? [] as option}<button
               disabled={!decisionReason.trim()}
               onclick={() => decide(row, option.id)}>{option.label}</button
             >{/each}{#if row.freeText}<button

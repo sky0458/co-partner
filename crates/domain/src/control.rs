@@ -508,6 +508,28 @@ impl ControlDomain {
             .await
     }
 
+    // A concurrently demoted native administrator cannot use a previously
+    // authenticated admin flag to cross a later serialized domain write.
+    // Legacy/federated issuers retain their existing independent authority path.
+    async fn current_global_admin(
+        &self,
+        tx: &mut dyn ControlTransaction,
+        actor: &AuthContext,
+    ) -> ControlResult<bool> {
+        if !actor.global_admin {
+            return Ok(false);
+        }
+        if let Some(native) = self.native_oauth.as_ref() {
+            if let Some(current) = tx
+                .native_admin_current(&actor.principal_id, &native.profile().issuer)
+                .await?
+            {
+                return Ok(current);
+            }
+        }
+        Ok(true)
+    }
+
     /// Register or revise a preprovisioned executor. Global admin cannot grant themselves project roles.
     pub async fn executor_register(
         &self,
@@ -516,7 +538,7 @@ impl ControlDomain {
     ) -> ControlResult<ApiSuccess<PrincipalProfile>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
-        if !actor.global_admin
+        if !self.current_global_admin(&mut *tx, actor).await?
             || !tx
                 .principal(&actor.principal_id)
                 .await?
@@ -904,7 +926,7 @@ impl ControlDomain {
     ) -> ControlResult<ApiSuccess<ProjectResult>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
-        if !actor.global_admin
+        if !self.current_global_admin(&mut *tx, actor).await?
             || !tx
                 .principal(&actor.principal_id)
                 .await?
