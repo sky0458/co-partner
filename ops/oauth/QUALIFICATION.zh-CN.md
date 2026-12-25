@@ -22,3 +22,9 @@
 - 0013 真实程序复验：独立上一候选的实际 0012 native 管理员库，迁移时恢复摘要/checkpoint 为 NULL，直接恢复被拒；本人旧口令在实际 TTY 通过后首次旋转换密及生成恢复证明/checkpoint，旧 UUID、issuer、subject、admin 属性及项目角色完全保持。真 V3 迁移 0008–0013 和独立备份恢复同样通过。
 - 真 Chromium 的本人现口令改密、旧授权撤销；真实 TTY 正常改密、禁用后本人原 OWNER/admin 恢复、跨账户/错误/旧凭据重放和非OWNER恢复被拒，独立主体/旧V3不受影响。另用真实较旧 SQLite 备份（早于口令轮换）锁住旧登录；独立保全的最新非秘密 credential checkpoint 与较旧库不匹配时，即使提供旧恢复凭据也拒绝，保持隔离。
 - 最终恢复版本本机完整 OAuth/TLS/官方SDK/Chromium/灾备和纯原生模式再次通过。隔离 x86_64 Debug、16并发实际私有loopback读全200，样本25.72–67.19ms；该次真实临时TLS bridge含握手排队、尾部1.28s；全流程 单 Rust 进程峰值135544KiB、累计CPU 5.64s、冷启567.49ms；无额外身份服务。实际 ARM64/Pingap 和真人产品接入仍须独立现场验收。
+
+## CP02 独立审核补充：实际执行停止与工作树回收
+
+独立验收发现先前只按租约终结扫描物理回收，会在外部进程未真实停止时删除干净工作树。统一全部物理回收入口；异常/取消/到期/撤权均保留 PENDING，必须有绑定具体终结执行/fence 的独立 OWNER STOPPED 对账；NO_EFFECT、NEEDS_INPUT 不自动回收。正常 verified SUCCEEDED 仅在无待确认外部操作及实际非force干净检查下回收。执行者必须先真实结束所有子进程再提交正常完成。服务无不受管真实进程终止能力，不能把 fence 当 kill。
+
+云端真 Git SHA1/SHA256、同仓两个独立 Registry 并发及同幂等领取、真实活 OS worker 取消后目录保留、fixture 操作者实际终止该进程后独立证明并回收、正常成功保留分支、失败与到期仅 STOPPED 后回收、NO_EFFECT 保留、临时真实目录锁与持久化退避边界、dirty/ignored/assume-unchanged 隐藏数据保留均验证通过；通过同一行持久写权限重检消除晚创建与重复清理。作用域独立 repo attestation 修正同样由此实测覆盖。独立目标测试63.02秒，含最终隐藏索引负例的全 65 Rust 并行测试为 65/0/0（领域21项64.69秒）；严格 Clippy、架构与字典门禁通过。既有 native OAuth/Credential/DB 0013 基线保持，不改迁移，不部署生产。

@@ -161,12 +161,69 @@ impl Entry {
     }
     fn host_lock(&self) -> ControlResult<fs::File> {
         root(&self.root)?;
-        let file = fs::File::open(&self.root).map_err(|_| unverified())?;
+        // Lock the exact private directory inode across processes; never
+        // follow a replacement symlink between validation and open.
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|_| unverified())?;
+        let file = fs::File::from(fd);
         file.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => git_temporarily_unavailable(),
             _ => unverified(),
         })?;
+        root(&self.root)?;
+        let held = file.metadata().map_err(|_| unverified())?;
+        let actual = fs::symlink_metadata(&self.root).map_err(|_| unverified())?;
+        if (held.dev(), held.ino()) != (actual.dev(), actual.ino()) {
+            return Err(unverified());
+        }
         Ok(file)
+    }
+    async fn host_lock_wait(&self) -> ControlResult<fs::File> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match self.host_lock() {
+                    Err(e) if e.retryable => tokio::time::sleep(Duration::from_millis(25)).await,
+                    r => return r,
+                }
+            }
+        })
+        .await
+        .map_err(|_| git_temporarily_unavailable())?
+    }
+    fn path_identity(&self, path: &Path, work_ref: &str) -> ControlResult<[(u64, u64); 3]> {
+        root(&self.root)?;
+        let gd = self
+            .git
+            .checkout
+            .join(".git")
+            .join("worktrees")
+            .join(ids(work_ref)?[2]);
+        let work = fs::symlink_metadata(path).map_err(|_| unverified())?;
+        let dot = fs::symlink_metadata(path.join(".git")).map_err(|_| unverified())?;
+        let admin = fs::symlink_metadata(&gd).map_err(|_| unverified())?;
+        let uid = rustix::process::geteuid().as_raw();
+        if !work.is_dir()
+            || !dot.is_file()
+            || !admin.is_dir()
+            || dot.nlink() != 1
+            || [&work, &dot, &admin]
+                .iter()
+                .any(|m| m.uid() != uid || m.mode() & 0o022 != 0)
+            || path.canonicalize().map_err(|_| unverified())? != path
+            || gd.canonicalize().map_err(|_| unverified())? != gd
+        {
+            return Err(unverified());
+        }
+        Ok([
+            (work.dev(), work.ino()),
+            (dot.dev(), dot.ino()),
+            (admin.dev(), admin.ino()),
+        ])
     }
 }
 #[async_trait]
@@ -178,7 +235,13 @@ impl TrustedGit for LocalGitRegistry {
         self.entry(p, r).is_ok()
     }
     async fn verify_base(&self, r: &str, t: &str, b: &str) -> ControlResult<BaseProof> {
-        self.git(r)?.verify_base(r, t, b).await
+        if let Some(e) = self.entries.get(r) {
+            let _lock = e.lock.lock().await;
+            let _host = e.host_lock_wait().await?;
+            e.git.verify_base(r, t, b).await
+        } else {
+            self.git(r)?.verify_base(r, t, b).await
+        }
     }
     async fn verify_candidate(
         &self,
@@ -189,7 +252,13 @@ impl TrustedGit for LocalGitRegistry {
         c: &str,
         d: &[String],
     ) -> ControlResult<CandidateProof> {
-        self.git(r)?.verify_candidate(r, t, b, w, c, d).await
+        if let Some(e) = self.entries.get(r) {
+            let _lock = e.lock.lock().await;
+            let _host = e.host_lock_wait().await?;
+            e.git.verify_candidate(r, t, b, w, c, d).await
+        } else {
+            self.git(r)?.verify_candidate(r, t, b, w, c, d).await
+        }
     }
     async fn prepare_workspace(&self, p: &str, s: &WorkspaceSpec) -> ControlResult<String> {
         let e = self.entry(p, &s.repository_url)?;
@@ -197,7 +266,7 @@ impl TrustedGit for LocalGitRegistry {
         let path = e.root.join(id);
         let pathstr = path.to_str().ok_or_else(unverified)?;
         let _lock = e.lock.lock().await;
-        let _host = e.host_lock()?;
+        let _host = e.host_lock_wait().await?;
         e.git
             .verify_base(&s.repository_url, &s.target_ref, &s.base_sha)
             .await?;
@@ -236,13 +305,47 @@ impl TrustedGit for LocalGitRegistry {
     async fn retire_workspace(&self, p: &str, r: &str, w: &str) -> ControlResult<()> {
         let e = self.entry(p, r)?;
         let path = e.root.join(ids(w)?[2]);
-        let _lock = e.lock.lock().await;
+        // Retirement operates under persisted write authority. If any
+        // cooperating process owns either Git lock, defer rather than waiting
+        // for it while blocking database writers.
+        let _lock = e
+            .lock
+            .try_lock()
+            .map_err(|_| git_temporarily_unavailable())?;
         let _host = e.host_lock()?;
+        e.git.check_checkout(r).await?;
+        let gd = e
+            .git
+            .checkout
+            .join(".git")
+            .join("worktrees")
+            .join(ids(w)?[2]);
         if matches!(fs::symlink_metadata(&path),Err(x) if x.kind()==std::io::ErrorKind::NotFound) {
-            return Ok(());
+            // Git metadata surviving a missing directory does not prove a
+            // complete removal. Do not prune unknown administrative data.
+            return match fs::symlink_metadata(&gd) {
+                Err(x) if x.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(unverified()),
+            };
         }
+        let identity = e.path_identity(&path, w)?;
         e.verify_path(&path, w, None).await?;
         let s = path.to_str().ok_or_else(unverified)?;
+        // Index flags such as assume-unchanged and skip-worktree can hide
+        // modifications from ordinary Git status. Retain rather than altering
+        // these flags or claiming a clean checkout.
+        let index = e
+            .git
+            .git_raw(&["-C", s, "ls-files", "-v", "-z", "--"], 8 * 1024 * 1024)
+            .await?;
+        if (!index.is_empty() && index.last() != Some(&0))
+            || index
+                .split(|b| *b == 0)
+                .filter(|x| !x.is_empty())
+                .any(|x| !x.starts_with(b"H "))
+        {
+            return Err(unverified());
+        }
         if !e
             .git
             .git_raw(
@@ -253,6 +356,7 @@ impl TrustedGit for LocalGitRegistry {
                     "--porcelain=v1",
                     "--untracked-files=all",
                     "--ignored=matching",
+                    "--ignore-submodules=none",
                 ],
                 65536,
             )
@@ -261,7 +365,22 @@ impl TrustedGit for LocalGitRegistry {
         {
             return Err(unverified());
         }
+        // Verify both linked identities again at the removal boundary.
+        // Git's own non-force remove independently checks worktree cleanliness
+        // and locks, never delete raw directory trees or the branch.
+        e.verify_path(&path, w, None).await?;
+        if e.path_identity(&path, w)? != identity {
+            return Err(unverified());
+        }
         e.git.git(&["worktree", "remove", "--", s]).await?;
-        Ok(())
+        match (fs::symlink_metadata(&path), fs::symlink_metadata(&gd)) {
+            (Err(a), Err(b))
+                if a.kind() == std::io::ErrorKind::NotFound
+                    && b.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+            _ => Err(unverified()),
+        }
     }
 }

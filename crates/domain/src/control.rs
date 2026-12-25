@@ -693,15 +693,36 @@ impl ControlDomain {
         }
         if let Some(git) = &self.git {
             let mut read = self.store.begin_read().await?;
-            let rows = read.workspace_retirements(now).await?;
+            let rows = read
+                .workspace_retirements(Utc::now().timestamp_millis())
+                .await?;
             read.commit().await?;
-            for (proj, id, url, work_ref, attempts) in rows {
-                let result = git.retire_workspace(&proj, &url, &work_ref).await;
+            for (proj, id) in rows {
+                // Global lock order: persisted write authority -> repository mutex ->
+                // cross-process directory lock. Never acquire SQLite while a Git
+                // lock is held. Revalidate stale scan rows under the write txn;
+                // another process cannot prepare or reclassify this worktree.
                 let mut t = self.store.begin_write().await?;
+                let Some((url, work_ref, attempts)) = t
+                    .workspace_retirement(&proj, &id, Utc::now().timestamp_millis())
+                    .await?
+                else {
+                    t.commit().await?;
+                    continue;
+                };
+                let result = git.retire_workspace(&proj, &url, &work_ref).await;
                 match result {
                     Ok(()) => t.workspace_phase(&proj, &id, "RETIRED", None).await?,
                     Err(e) if e.retryable => {
-                        t.workspace_cleanup_defer(&proj, &id, attempts, now).await?
+                        // Backoff starts at the actual failed attempt, not the
+                        // potentially old timestamp of the initial expiry sweep.
+                        t.workspace_cleanup_defer(
+                            &proj,
+                            &id,
+                            attempts,
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await?
                     }
                     Err(_) => t.workspace_phase(&proj, &id, "RETAINED", None).await?,
                 }
@@ -1439,23 +1460,30 @@ impl ControlDomain {
         };
         if let Some(s) = spec {
             let git = self.git.as_ref().ok_or_else(internal)?;
-            let path = git.prepare_workspace(&project, &s).await?;
+            // Never create a late orphan after cancellation/reconciliation and
+            // retirement. Acquire the persistent write authority before Git's
+            // repo/host locks and check the actual fence both before and after
+            // preparing. Any cancelled/expired/failed preparation stays PENDING
+            // for the same independently authorized retirement path. A replay
+            // must not remove a tree another legitimate caller already received.
             let mut tx = self.store.begin_write().await?;
-            let valid = verify_claim_replay(
+            verify_claim_replay(
                 self.resource_manager.as_deref(),
                 &mut *tx,
                 actor,
                 &project,
                 &result,
             )
-            .await;
-            if let Err(err) = valid {
-                drop(tx);
-                let _ = git
-                    .retire_workspace(&project, &s.repository_url, &s.work_ref)
-                    .await;
-                return Err(err);
-            }
+            .await?;
+            let path = git.prepare_workspace(&project, &s).await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *tx,
+                actor,
+                &project,
+                &result,
+            )
+            .await?;
             if let ClaimResult::Claimed { assignment, .. } = &result.result {
                 tx.workspace_phase(&project, &assignment.execution.id, "ACTIVE", Some(&path))
                     .await?;
@@ -3533,6 +3561,12 @@ impl ControlDomain {
                 ));
             }
             if manual && input.kind == EvidenceKind::Reconciliation {
+                if e.principal_id == actor.principal_id {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "Independent cessation evidence is required.",
+                    ));
+                }
                 let ended = e.ended_at_ms.ok_or_else(|| {
                     error(
                         ErrorCode::InvalidTransition,
@@ -3716,7 +3750,10 @@ impl ControlDomain {
             &input.idempotency_key,
             &input,
         )?;
-        if tx.project(&project.id).await?.as_ref() != Some(&project)
+        if scoped_project(
+            tx.project(&project.id).await?.ok_or_else(not_found)?,
+            &run.repository_base_json,
+        )? != project
             || tx.run_by_id(&project.id, &run.id).await?.as_ref() != Some(&run)
             || tx.work_row(&project.id, &item.id).await?.as_ref() != Some(&item)
         {
@@ -3731,6 +3768,7 @@ impl ControlDomain {
                 .await?
                 .ok_or_else(not_found)?;
             if e.fence != *fence
+                || e.principal_id == actor.principal_id
                 || e.ended_at_ms != Some(*ended)
                 || e.reconciliation_state != "PENDING"
             {
@@ -5996,6 +6034,12 @@ impl ControlDomain {
             .execution_row(&input.project_id, &input.execution_id)
             .await?
             .ok_or_else(not_found)?;
+        if ex.principal_id == actor.principal_id {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Independent cessation reconciliation is required.",
+            ));
+        }
         if ex.reconciliation_state != "PENDING" || matches!(ex.state.as_str(), "LEASED" | "RUNNING")
         {
             return Err(error(
@@ -6050,6 +6094,7 @@ impl ControlDomain {
                 let metadata: Value =
                     serde_json::from_str(&e.metadata_json).map_err(|_| internal())?;
                 if e.execution_id.as_ref() != Some(&ex.id)
+                    || e.created_by == ex.principal_id
                     || e.work_item_id != w.id
                     || e.candidate_epoch != ex.candidate_epoch
                     || e.candidate_sha != ex.candidate_sha

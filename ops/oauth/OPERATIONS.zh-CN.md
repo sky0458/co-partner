@@ -81,7 +81,7 @@ python3 local_owner_console.py --resource "$SITE/mcp" --client-id <console-id> -
 
 ## 4. 并行工作树和人工审核
 
-`CO_PARTNER_GIT_REGISTRY` 为受控 JSON，记录 repository_url、checkout、workspace_root、projects（明确的项目 UUID）。每个受信仓独立私有 checkout 和专用空根（0700），目录不重叠；禁止外部请求任意决定路径、协议、仓。需求冻结授权 repo/ref/SHA；每次有效领取服务端独立分支及目录，幂等重试使用原租约。基线变动拒绝；取消/过期只回收通过身份和干净检查的目录，不删除分支或自动 merge/push。脏目录、忽略数据或未知身份安全保留；暂时锁忙最多六次，1/2/4/8/16 秒退避后保留。
+`CO_PARTNER_GIT_REGISTRY` 为受控 JSON，记录 repository_url、checkout、workspace_root、projects（明确的项目 UUID）。每个受信仓独立私有 checkout 和专用空根（0700），目录不重叠；禁止外部请求任意决定路径、协议、仓。需求冻结授权 repo/ref/SHA；每次有效领取服务端独立分支及目录，幂等重试使用原租约。基线变动拒绝；工作目录严格由独立执行 ID 推导，准备路径前后在 SQLite 写事务校验 fence。所有物理回收统一走有界退休流程：已正常验证且执行者明确完成的 SUCCEEDED 可在检查无外部待确认操作后回收；撤权、取消、过期、异常报告仅使 fence 失效，**绝不代表机器上的 worker 已停止**，其 PENDING 目录必须保留，直到实际独立 OWNER 核实旧进程已停止、以绑定同一执行/fence/终结时刻的 MANUAL_ATTEST/STOPPED 证据完成对账。不能自审；单独 NO_EFFECT 仅确认无外部副作用，不证明进程停止，NEEDS_INPUT 也可能仍有本地进程，均保留待真实操作员核实处理。该服务不会尝试杀死不受管理的远端/本地进程。Git 证明、准备、回收统一遵守同仓互斥与跨进程锁；回收在最新持久化权威校验、原目录及双向Git标记、拒绝隐藏索引标记、非force干净检查之后执行，保留分支。不删除分支或自动 merge/push。脏目录、忽略数据或未知身份安全保留；暂时锁忙最多六次，1/2/4/8/16 秒从实际失败时间退避后保留。管理员须避免在受管 checkout 上绕过协作锁并行执行维护操作；状态异常先核实真实进程、目录和分支再记入审计。
 工作台 WS 查任务、准确进度及 SHA。真实独立 HUMAN 对 REVIEW 候选亲自领取、检查证据、在租约内主动选择通过/退回、填写理由、提交并回读；续期或过期后须合规对账才能再领。DEVELOP/VALIDATE/REVIEW/DELIVER 冻结各阶段能力，并在活跃策略变动、撤销、再领、心跳和操作中复核。历史不改写。
 
 ## 5. 一次切换及回退

@@ -79,6 +79,20 @@ fn git_temporarily_unavailable() -> ControlError {
         details: Default::default(),
     }
 }
+fn checkout_scan_error(e: std::io::Error) -> ControlError {
+    // Another legitimate worktree can atomically rename an index/ref lock
+    // while the trusted common gitdir is being inspected. Retry the whole
+    // observation rather than accepting partial facts or permanently
+    // misclassifying an otherwise safe workspace.
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::Interrupted
+    ) {
+        git_temporarily_unavailable()
+    } else {
+        unverified()
+    }
+}
 fn oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
@@ -116,7 +130,7 @@ fn validate_checkout(path: &std::path::Path) -> ControlResult<()> {
         if count > 100_000 {
             return Err(unverified());
         }
-        let m = fs::symlink_metadata(&file).map_err(|_| unverified())?;
+        let m = fs::symlink_metadata(&file).map_err(checkout_scan_error)?;
         if !(m.uid() == uid || m.uid() == 0) || m.mode() & 0o022 != 0 {
             return Err(unverified());
         }
@@ -124,8 +138,8 @@ fn validate_checkout(path: &std::path::Path) -> ControlResult<()> {
             return Err(unverified());
         }
         if m.is_dir() {
-            for entry in fs::read_dir(file).map_err(|_| unverified())? {
-                pending.push(entry.map_err(|_| unverified())?.path());
+            for entry in fs::read_dir(file).map_err(checkout_scan_error)? {
+                pending.push(entry.map_err(checkout_scan_error)?.path());
                 if pending.len() > 100_000 {
                     return Err(unverified());
                 }
@@ -223,6 +237,50 @@ impl LocalGitManager {
             .trim()
             .into())
     }
+    async fn check_checkout(&self, repository: &str) -> ControlResult<String> {
+        if self.repository != repository {
+            return Err(unverified());
+        }
+        let trusted = self.checkout.clone();
+        tokio::task::spawn_blocking(move || validate_checkout(&trusted))
+            .await
+            .map_err(|_| unverified())??;
+        let config = self
+            .git(&["config", "--local", "--no-includes", "--list"])
+            .await?;
+        if config.lines().any(|line| {
+            let k = line
+                .split_once('=')
+                .map_or(line, |(k, _)| k)
+                .to_ascii_lowercase();
+            k == "extensions.partialclone"
+                || k == "extensions.worktreeconfig"
+                || k == "core.fsmonitor"
+                || k.starts_with("filter.")
+                || k.starts_with("include.")
+                || k.starts_with("includeif.")
+                || k.starts_with("remote.") && k.ends_with(".promisor")
+        }) {
+            return Err(unverified());
+        }
+        let actual = self.git(&["rev-parse", "--show-toplevel"]).await?;
+        if std::path::Path::new(&actual) != self.checkout {
+            return Err(unverified());
+        }
+        let origin = self
+            .git(&[
+                "config",
+                "--local",
+                "--no-includes",
+                "--get-all",
+                "remote.origin.url",
+            ])
+            .await?;
+        if origin != repository {
+            return Err(unverified());
+        }
+        self.git(&["rev-parse", "--show-object-format"]).await
+    }
     async fn tree_changes(
         &self,
         base: &str,
@@ -292,41 +350,7 @@ impl TrustedGit for LocalGitManager {
         }
         tokio::time::timeout(Duration::from_secs(20), async {
             let _slot = self.slots.acquire().await.map_err(|_| unverified())?;
-            let trusted = self.checkout.clone();
-            tokio::task::spawn_blocking(move || validate_checkout(&trusted))
-                .await
-                .map_err(|_| unverified())??;
-            let config = self
-                .git(&["config", "--local", "--no-includes", "--list"])
-                .await?;
-            if config.lines().any(|line| {
-                let k = line.split_once('=').map_or(line, |(k, _)| k);
-                k.eq_ignore_ascii_case("extensions.partialclone")
-                    || k.eq_ignore_ascii_case("core.fsmonitor")
-                    || k.starts_with("filter.")
-                    || k.starts_with("include.")
-                    || k.starts_with("includeif.")
-                    || k.starts_with("remote.") && k.ends_with(".promisor")
-            }) {
-                return Err(unverified());
-            }
-            let actual = self.git(&["rev-parse", "--show-toplevel"]).await?;
-            if std::path::Path::new(&actual) != self.checkout {
-                return Err(unverified());
-            }
-            let origin = self
-                .git(&[
-                    "config",
-                    "--local",
-                    "--no-includes",
-                    "--get-all",
-                    "remote.origin.url",
-                ])
-                .await?;
-            if origin != repository {
-                return Err(unverified());
-            }
-            let format = self.git(&["rev-parse", "--show-object-format"]).await?;
+            let format = self.check_checkout(repository).await?;
             if (format.as_str(), base.len()) != ("sha1", 40)
                 && (format.as_str(), base.len()) != ("sha256", 64)
             {

@@ -39,10 +39,13 @@ pub trait ControlTransaction: Send {
         observed: i64,
         now: i64,
     ) -> ControlResult<()>;
-    async fn workspace_retirements(
+    async fn workspace_retirements(&mut self, now: i64) -> ControlResult<Vec<(String, String)>>;
+    async fn workspace_retirement(
         &mut self,
+        project: &str,
+        id: &str,
         now: i64,
-    ) -> ControlResult<Vec<(String, String, String, String, i64)>>;
+    ) -> ControlResult<Option<(String, String, i64)>>;
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)>;
     async fn observe(
         &mut self,
@@ -1064,6 +1067,11 @@ const REQUIREMENT_UPDATED: &str = "MAX(r.updated_at_ms,COALESCE((SELECT MAX(MAX(
 const REQUIREMENT_COLUMNS: &str =
     "r.id,r.project_id,r.external_ref,r.head_version,r.revision,r.created_by,r.created_at_ms";
 const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution, EXISTS(SELECT 1 FROM run_base_proofs b WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.base_sha=r.base_sha) AS base_verified FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
+// No directory is eligible merely because a fence expired or was revoked. Only
+// explicitly settled normal execution or independently attested cessation may
+// authorize non-force retirement. NO_EFFECT alone does not prove a worker stopped.
+const WORKSPACE_RETIREMENT: &str = "e.workspace_cleanup_after_ms<=? AND e.workspace_phase IN ('PENDING','ACTIVE') AND e.ended_at_ms IS NOT NULL AND ((e.reconciliation_state='NOT_REQUIRED' AND e.state='SUCCEEDED') OR (e.reconciliation_state='RESOLVED' AND e.reconciliation_outcome='STOPPED' AND e.reconciled_by IS NOT NULL AND e.reconciled_by<>e.principal_id AND e.reconciled_at_ms>=e.ended_at_ms)) AND NOT EXISTS(SELECT 1 FROM external_operations o WHERE o.project_id=e.project_id AND o.execution_id=e.id AND o.state IN ('INTENDED','SENT','UNKNOWN')) AND r.repository_base_json IS NOT NULL";
+const WORKSPACE_JOINS: &str = " FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE ";
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
@@ -1093,11 +1101,28 @@ impl ControlTransaction for SqliteControlTransaction {
          .bind(now.saturating_add(delay)).bind(p).bind(id).bind(observed).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
-    async fn workspace_retirements(
+    async fn workspace_retirements(&mut self, now: i64) -> ControlResult<Vec<(String, String)>> {
+        let sql = format!("SELECT e.project_id,e.id{WORKSPACE_JOINS}{WORKSPACE_RETIREMENT} ORDER BY e.workspace_cleanup_after_ms,e.id LIMIT 32");
+        sqlx::query_as(&sql)
+            .bind(now)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(storage)
+    }
+    async fn workspace_retirement(
         &mut self,
+        project: &str,
+        id: &str,
         now: i64,
-    ) -> ControlResult<Vec<(String, String, String, String, i64)>> {
-        sqlx::query_as("SELECT e.project_id,e.id,json_extract(r.repository_base_json,'$.repository_url'),e.work_ref,e.workspace_cleanup_attempts FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE e.workspace_cleanup_after_ms<=? AND e.workspace_phase IN ('PENDING','ACTIVE') AND e.state NOT IN ('LEASED','RUNNING') AND r.repository_base_json IS NOT NULL ORDER BY e.workspace_cleanup_after_ms,e.id LIMIT 32").bind(now).fetch_all(&mut *self.tx).await.map_err(storage)
+    ) -> ControlResult<Option<(String, String, i64)>> {
+        let sql = format!("SELECT json_extract(r.repository_base_json,'$.repository_url'),e.work_ref,e.workspace_cleanup_attempts{WORKSPACE_JOINS}{WORKSPACE_RETIREMENT} AND e.project_id=? AND e.id=?");
+        sqlx::query_as(&sql)
+            .bind(now)
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)
     }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
         sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
