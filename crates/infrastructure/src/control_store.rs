@@ -26,6 +26,21 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn web_session_current(
+        &mut self,
+        sid: &str,
+        principal: &str,
+        admin: bool,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn revoke_web_sessions(
+        &mut self,
+        target: &str,
+        actor: &str,
+        reason: &str,
+        now: i64,
+    ) -> ControlResult<()>;
+
     async fn history_preview(&mut self, id: &str) -> ControlResult<Option<HistoryPreviewRow>>;
     async fn history_add_preview(&mut self, r: &HistoryPreviewRow, now: i64) -> ControlResult<()>;
     async fn history_consume_preview(&mut self, id: &str, now: i64) -> ControlResult<bool>;
@@ -1184,6 +1199,29 @@ const WORKSPACE_JOINS: &str = " FROM executions e JOIN work_items i ON i.project
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn web_session_current(
+        &mut self,
+        sid: &str,
+        principal: &str,
+        admin: bool,
+        now: i64,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_jwt_sessions s JOIN oauth_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE s.id=? AND s.principal_id=? AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.is_admin=? AND s.revoked_sec IS NULL AND s.created_sec<=? AND s.expires_sec>?)").bind(sid).bind(principal).bind(admin).bind(now).bind(now).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn revoke_web_sessions(
+        &mut self,
+        target: &str,
+        actor: &str,
+        reason: &str,
+        now: i64,
+    ) -> ControlResult<()> {
+        let n=sqlx::query("UPDATE web_jwt_sessions SET revoked_sec=?,revoke_reason=? WHERE principal_id=? AND revoked_sec IS NULL").bind(now).bind(reason).bind(target).execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
+        if n > 0 {
+            // SQLite randomblob is unnecessary for authentication; this is a unique audit id.
+            sqlx::query("INSERT INTO web_jwt_events(id,actor_id,target_id,event_name,created_at_ms) VALUES(?,?,?,?,?)").bind(uuid::Uuid::new_v4().to_string()).bind(actor).bind(target).bind(reason).bind(now*1000).execute(&mut *self.tx).await.map_err(storage)?;
+        }
+        Ok(())
+    }
     async fn history_preview(&mut self, id: &str) -> ControlResult<Option<HistoryPreviewRow>> {
         sqlx::query("SELECT * FROM historical_import_previews WHERE id=?")
             .bind(id)
@@ -1552,7 +1590,7 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)
     }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
-        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM oauth_admin_events)+(SELECT count(*) FROM historical_import_batches)+(SELECT count(*) FROM historical_archive_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM oauth_admin_events)+(SELECT count(*) FROM historical_import_batches)+(SELECT count(*) FROM historical_archive_events)+(SELECT count(*) FROM web_jwt_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn observe(
         &mut self,

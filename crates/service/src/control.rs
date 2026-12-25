@@ -55,6 +55,26 @@ impl ControlService {
     pub fn new(domain: ControlDomain) -> Self {
         Self { domain }
     }
+    pub async fn web_login(
+        &self,
+        login: &str,
+        password: String,
+        prior: Option<&str>,
+    ) -> OAuthResult<co_partner_contracts::web_session::WebLoginResult> {
+        self.domain.web_login(login, password, prior).await
+    }
+    pub async fn web_validate(
+        &self,
+        raw: &str,
+    ) -> OAuthResult<co_partner_contracts::web_session::WebSessionInfo> {
+        self.domain.web_validate(raw).await
+    }
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> OAuthResult<bool> {
+        self.domain.web_revoke(raw, sid).await
+    }
+    pub async fn web_rotate(&self, raw: &str, password: String) -> OAuthResult<()> {
+        self.domain.web_rotate(raw, password).await
+    }
     pub fn native_oauth_enabled(&self) -> bool {
         self.domain.native_oauth_enabled()
     }

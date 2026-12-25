@@ -106,7 +106,8 @@ impl SqliteControlTransaction {
             Topic::HistoryProjects | Topic::HistoryTasks | Topic::HistoryDetail => {
                 return Err(invalid_row())
             }
-            Topic::ManageMe
+            Topic::WebSessions
+            | Topic::ManageMe
             | Topic::ManageUsers
             | Topic::ManageClients
             | Topic::ManageInvites

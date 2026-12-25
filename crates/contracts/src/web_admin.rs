@@ -50,6 +50,8 @@ pub enum IdentityMutation {
         client_id: String,
         redirect_uri: Option<String>,
         actor_id: String,
+        #[serde(default)]
+        grantor_id: Option<String>,
         client_type: String,
     },
     DisableClient {

@@ -129,6 +129,12 @@ impl ControlDomain {
     ) -> ControlResult<()> {
         authenticate(tx, actor).await?;
         let native = self.native_oauth.as_ref().ok_or_else(not_found)?;
+        if actor.web_session_id.is_none() {
+            return Err(error(
+                ErrorCode::AuthenticationRequired,
+                "Browser session required.",
+            ));
+        }
         if !actor.global_admin
             || tx
                 .native_admin_current(&actor.principal_id, &native.profile().issuer)
@@ -560,6 +566,12 @@ impl ControlDomain {
         let mut tx = self.store.begin_read().await?;
         authenticate(&mut *tx, actor).await?;
         let native = self.native_oauth.as_ref().ok_or_else(not_found)?;
+        if actor.web_session_id.is_none() {
+            return Err(error(
+                ErrorCode::AuthenticationRequired,
+                "Browser session required.",
+            ));
+        }
         if !tx.native_login_active(&actor.principal_id).await? {
             return Err(error(
                 ErrorCode::Forbidden,

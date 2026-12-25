@@ -16,6 +16,7 @@ use co_partner_contracts::observer::{
     OBSERVE_PART_BYTES,
 };
 use co_partner_contracts::observer::{OBSERVE_GLOBAL_CACHE_BYTES, OBSERVE_IN_FLIGHT};
+use co_partner_contracts::{v1::AuthContext, web_session::*};
 use co_partner_service::ControlService;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -67,6 +68,18 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
     };
     Ok(Router::new()
         .route("/ui/session", post(ticket).delete(cancel_ticket))
+        .route(
+            "/ui/web/logout",
+            post(web_logout).layer(DefaultBodyLimit::max(128)),
+        )
+        .route(
+            "/ui/web/revoke",
+            post(web_revoke).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/ui/web/rotate",
+            post(web_rotate).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/ui/manage/identity", post(identity_mutation))
         .route("/ui/manage/business", post(business_mutation))
         .route(
@@ -88,8 +101,13 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         .route("/ui/review/evidence", post(human_review_evidence))
         .route_layer(axum::middleware::from_fn_with_state(
             http,
-            authenticate_http,
+            authenticate_workbench,
         ))
+        .route("/ui/web/status", get(web_status))
+        .route(
+            "/ui/web/login",
+            post(web_login).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/ui/setup",
             get(setup_status)
@@ -131,6 +149,227 @@ fn management_error(e: co_partner_contracts::native_oauth::OAuthError) -> Respon
         _ => StatusCode::BAD_REQUEST,
     };
     management_response((status, Json(json!({"error":e.code()}))).into_response())
+}
+const WEB_COOKIE: &str = "__Host-cp_web_session";
+const LOGIN_CSRF_COOKIE: &str = "__Host-cp_login_csrf";
+fn unique_cookie(h: &HeaderMap, name: &str) -> Option<String> {
+    let mut result = None;
+    for header in h.get_all(header::COOKIE).iter() {
+        for item in header.to_str().ok()?.split(';') {
+            let Some((k, v)) = item.trim().split_once('=') else {
+                continue;
+            };
+            if k == name {
+                if result.is_some() || v.is_empty() || v.len() > 4096 {
+                    return None;
+                }
+                result = Some(v.to_owned());
+            }
+        }
+    }
+    result
+}
+fn csrf_header(h: &HeaderMap) -> Option<&str> {
+    if h.get_all("x-cp-csrf").iter().count() != 1 {
+        return None;
+    }
+    h.get("x-cp-csrf")?.to_str().ok()
+}
+fn cookie(r: &mut Response, name: &str, value: &str, ttl: i64) {
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Max-Age={ttl}; Secure; HttpOnly; SameSite=Strict"
+    )) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+fn auth_response(status: StatusCode) -> Response {
+    management_response(status.into_response())
+}
+async fn web_status(State(d): State<Desk>, h: HeaderMap) -> Response {
+    if !native_site(&d, &h) || h.contains_key(header::AUTHORIZATION) {
+        return auth_response(StatusCode::FORBIDDEN);
+    }
+    if let Some(token) = unique_cookie(&h, WEB_COOKIE) {
+        if let Ok(v) = d.http.service.web_validate(&token).await {
+            return management_response(
+                Json(json!({"authenticated":true,"session":v})).into_response(),
+            );
+        }
+    }
+    let csrf = Uuid::new_v4().to_string();
+    let mut r =
+        management_response(Json(json!({"authenticated":false,"csrf":csrf})).into_response());
+    cookie(&mut r, LOGIN_CSRF_COOKIE, &csrf, 600);
+    r
+}
+async fn web_login(State(d): State<Desk>, h: HeaderMap, Json(input): Json<WebLogin>) -> Response {
+    if !native_site(&d, &h)
+        || !from_site(&d, &h)
+        || h.contains_key(header::AUTHORIZATION)
+        || unique_cookie(&h, LOGIN_CSRF_COOKIE).as_deref() != Some(&input.csrf)
+        || csrf_header(&h) != Some(&input.csrf)
+        || random_id(&input.csrf).is_none()
+    {
+        return auth_response(StatusCode::FORBIDDEN);
+    }
+    let Ok(_permit) = d.http.in_flight.clone().try_acquire_owned() else {
+        return auth_response(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let prior = unique_cookie(&h, WEB_COOKIE);
+    let mut r = match d
+        .http
+        .service
+        .web_login(&input.login, input.password, prior.as_deref())
+        .await
+    {
+        Ok(v) => {
+            let mut r = management_response(Json(json!({"session":v.info})).into_response());
+            cookie(&mut r, WEB_COOKIE, &v.token, 604800);
+            r
+        }
+        Err(e) => management_error(e),
+    };
+    cookie(&mut r, LOGIN_CSRF_COOKIE, "", 0);
+    r
+}
+async fn authenticate_workbench(
+    State(state): State<HttpState>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let lane = super::external_lane(request.headers(), &state);
+    if lane == Ok(false) && state.config.legacy_enabled {
+        return authenticate_http(State(state), request, next).await;
+    }
+    if lane != Ok(true)
+        || !state.service.native_oauth_enabled()
+        || request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().get_all(header::ORIGIN).iter().count() != 1
+    {
+        return auth_response(StatusCode::FORBIDDEN);
+    }
+    let Ok(_permit) = state.in_flight.clone().try_acquire_owned() else {
+        return auth_response(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let Some(raw) = unique_cookie(request.headers(), WEB_COOKIE) else {
+        return auth_response(StatusCode::UNAUTHORIZED);
+    };
+    let Ok(v) = state.service.web_validate(&raw).await else {
+        return auth_response(StatusCode::UNAUTHORIZED);
+    };
+    if csrf_header(request.headers()) != Some(&v.csrf) {
+        return auth_response(StatusCode::FORBIDDEN);
+    }
+    let slots = {
+        let Ok(mut slots) = state.principals.lock() else {
+            return auth_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        slots.retain(|_, v| v.strong_count() > 0);
+        if let Some(s) = slots
+            .get(&v.principal_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            s
+        } else {
+            let s = Arc::new(tokio::sync::Semaphore::new(8));
+            slots.insert(v.principal_id.clone(), Arc::downgrade(&s));
+            s
+        }
+    };
+    let Ok(_subject) = slots.try_acquire_owned() else {
+        return auth_response(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let remaining = v
+        .expires_at
+        .saturating_mul(1000)
+        .saturating_sub(Utc::now().timestamp_millis());
+    if remaining <= 0 {
+        return auth_response(StatusCode::UNAUTHORIZED);
+    }
+    request.headers_mut().remove(header::COOKIE);
+    request.headers_mut().remove("x-cp-csrf");
+    request.extensions_mut().insert(HttpAuthorization {
+        actor: AuthContext {
+            principal_id: v.principal_id,
+            global_admin: v.admin,
+            request_id: Uuid::new_v4().to_string(),
+            web_session_id: Some(v.session_id),
+        },
+        expires_at: v.expires_at,
+        federated_credential: Some(Arc::<str>::from(raw)),
+    });
+    match tokio::time::timeout(
+        Duration::from_millis(remaining.min(60_000) as u64),
+        next.run(request),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => auth_response(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+async fn web_logout(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+) -> Response {
+    let (Some(sid), Some(raw)) = (
+        auth.actor.web_session_id.as_deref(),
+        auth.federated_credential.as_deref(),
+    ) else {
+        return auth_response(StatusCode::FORBIDDEN);
+    };
+    match d.http.service.web_revoke(raw, sid).await {
+        Ok(true) => {
+            let mut r = auth_response(StatusCode::NO_CONTENT);
+            cookie(&mut r, WEB_COOKIE, "", 0);
+            r
+        }
+        Ok(false) => auth_response(StatusCode::FORBIDDEN),
+        Err(e) => management_error(e),
+    }
+}
+async fn web_revoke(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    Json(input): Json<WebRevoke>,
+) -> Response {
+    let (Some(_), Some(raw)) = (
+        auth.actor.web_session_id.as_deref(),
+        auth.federated_credential.as_deref(),
+    ) else {
+        return auth_response(StatusCode::FORBIDDEN);
+    };
+    match d.http.service.web_revoke(raw, &input.session_id).await {
+        Ok(self_revoked) => {
+            let mut r =
+                management_response(Json(json!({"self_revoked":self_revoked})).into_response());
+            if self_revoked {
+                cookie(&mut r, WEB_COOKIE, "", 0);
+            }
+            r
+        }
+        Err(e) => management_error(e),
+    }
+}
+async fn web_rotate(
+    State(d): State<Desk>,
+    Extension(auth): Extension<HttpAuthorization>,
+    Json(input): Json<WebRotate>,
+) -> Response {
+    let (Some(_), Some(raw)) = (
+        auth.actor.web_session_id.as_deref(),
+        auth.federated_credential.as_deref(),
+    ) else {
+        return auth_response(StatusCode::FORBIDDEN);
+    };
+    match d.http.service.web_rotate(raw, input.current_password).await {
+        Ok(()) => {
+            let mut r = auth_response(StatusCode::NO_CONTENT);
+            cookie(&mut r, WEB_COOKIE, "", 0);
+            r
+        }
+        Err(e) => management_error(e),
+    }
 }
 fn setup_cookie(h: &HeaderMap) -> Option<String> {
     let mut result = None;
@@ -224,6 +463,7 @@ async fn identity_mutation(
     if !native_site(&d, &h)
         || !from_site(&d, &h)
         || !auth.actor.global_admin
+        || auth.actor.web_session_id.is_none()
         || !still_authorized(&d.http.service, &auth).await
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -240,6 +480,7 @@ async fn history_access(d: &Desk, auth: &HttpAuthorization, h: &HeaderMap) -> bo
     if !native_site(d, h)
         || !from_site(d, h)
         || !auth.actor.global_admin
+        || auth.actor.web_session_id.is_none()
         || !still_authorized(&d.http.service, auth).await
     {
         return false;
@@ -300,6 +541,7 @@ async fn business_mutation(
 ) -> Response {
     if !native_site(&d, &h)
         || !from_site(&d, &h)
+        || auth.actor.web_session_id.is_none()
         || auth.federated_credential.is_none()
         || !still_authorized(&d.http.service, &auth).await
     {
@@ -335,6 +577,7 @@ async fn change_password(
     // Only native bearer-authenticated HUMAN accounts, actual same-site Origin, and current
     // password proof. No recovery request or recovery credential in HTTP.
     if !d.http.service.native_oauth_enabled()
+        || auth.actor.web_session_id.is_none()
         || auth.federated_credential.is_none()
         || !from_site(&d, &h)
         || !still_authorized(&d.http.service, &auth).await
@@ -352,7 +595,11 @@ async fn change_password(
         Err(OAuthError::InvalidRequest) => StatusCode::BAD_REQUEST,
         Err(_) => StatusCode::FORBIDDEN,
     };
-    ([(header::CACHE_CONTROL, "no-store")], status).into_response()
+    let mut r = auth_response(status);
+    if status == StatusCode::NO_CONTENT {
+        cookie(&mut r, WEB_COOKIE, "", 0);
+    }
+    r
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -726,6 +973,9 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
             prune_tickets(&mut m, Instant::now());
             m.get_mut(&attempt).and_then(|t| {
                 if t.proof != Some(proof)
+                    || (t.auth.actor.web_session_id.is_some()
+                        && unique_cookie(&h, WEB_COOKIE).as_deref()
+                            != t.auth.federated_credential.as_deref())
                     || super::external_lane(&h, &d.http).ok()
                         != Some(t.auth.federated_credential.is_some())
                 {
@@ -990,7 +1240,10 @@ impl ObserverConnection {
                 start.elapsed().as_micros()
             );
         }
-        if !self.authorized() {
+        if !self.authorized()
+            || (self.auth.actor.web_session_id.is_some()
+                && !still_authorized(&self.service, &self.auth).await)
+        {
             let _ = send(s, json!({"type":"expired"})).await;
             return Refresh::Close;
         }
@@ -1292,6 +1545,7 @@ mod tests {
                 principal_id: id.to_owned(),
                 global_admin: false,
                 request_id: String::new(),
+                web_session_id: None,
             },
             expires_at: expire,
         }

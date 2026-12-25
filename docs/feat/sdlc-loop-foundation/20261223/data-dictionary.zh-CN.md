@@ -2,6 +2,124 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+## `web_jwt_signing`
+
+独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `singleton` | INTEGER | 否 | — | 1 | 固定1，唯一当前Web签发密钥。 |
+| `key_id` | TEXT | 否 | — | — | Web JWT 签发密钥唯一随机版本；不是密钥本身。 |
+| `signing_key` | BLOB | 否 | — | — | 本机独立256位密码学随机签发密钥，私有库保护且不得输出或作为 OAuth 令牌。 |
+| `created_sec` | INTEGER | 否 | — | — | 真实创建时刻UTC epoch 秒。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE web_jwt_signing (
+    -- 字典：singleton — 固定1，唯一当前Web签发密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：key_id — Web JWT 签发密钥唯一随机版本；不是密钥本身。
+    key_id TEXT NOT NULL UNIQUE,
+    -- 字典：signing_key — 本机独立256位密码学随机签发密钥，私有库保护且不得输出或作为 OAuth 令牌。
+    signing_key BLOB NOT NULL CHECK(length(signing_key)=32),
+    -- 字典：created_sec — 真实创建时刻UTC epoch 秒。
+    created_sec INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_web_jwt_signing_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `web_jwt_sessions`
+
+浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。 UUID；服务端生成规范小写字符串。 |
+| `key_id` | TEXT | 否 | — | — | Web JWT 签发密钥唯一随机版本；不是密钥本身。 |
+| `principal_id` | TEXT | 否 | — | — | 认证主体 UUID，来自受信任注册而非请求自称。 |
+| `jti_digest` | TEXT | 否 | — | — | 独立随机 jti 的 SHA256 摘要，绑定会话与黑名单。 |
+| `csrf_digest` | TEXT | 否 | — | — | 同源写入CSRF随机证明SHA256摘要，非身份凭据。 |
+| `credential_revision` | INTEGER | 否 | — | — | 每次真实凭据换入的正整数代次。 |
+| `is_admin` | INTEGER | 否 | — | — | 会话签发时的管理员状态，必须与当前真人状态一致。 |
+| `created_sec` | INTEGER | 否 | — | — | 真实创建时刻UTC epoch 秒。 |
+| `expires_sec` | INTEGER | 否 | — | — | Web JWT 固定七日绝对到期UTC epoch 秒。 |
+| `revoked_sec` | INTEGER | 是 | — | — | 真实撤销UTC epoch秒；保留至绝对有效期。 |
+| `revoke_reason` | TEXT | 是 | — | — | 服务端限定撤销原因；不含凭据。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE web_jwt_sessions (
+    -- 字典：id — 浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：key_id — Web JWT 签发密钥唯一随机版本；不是密钥本身。
+    key_id TEXT NOT NULL,
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：jti_digest — 独立随机 jti 的 SHA256 摘要，绑定会话与黑名单。
+    jti_digest TEXT NOT NULL UNIQUE CHECK(length(jti_digest)=64),
+    -- 字典：csrf_digest — 同源写入CSRF随机证明SHA256摘要，非身份凭据。
+    csrf_digest TEXT NOT NULL CHECK(length(csrf_digest)=64),
+    -- 字典：credential_revision — 每次真实凭据换入的正整数代次。
+    credential_revision INTEGER NOT NULL,
+    -- 字典：is_admin — 会话签发时的管理员状态，必须与当前真人状态一致。
+    is_admin INTEGER NOT NULL CHECK(is_admin IN(0,1)),
+    -- 字典：created_sec — 真实创建时刻UTC epoch 秒。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — Web JWT 固定七日绝对到期UTC epoch 秒。
+    expires_sec INTEGER NOT NULL CHECK(expires_sec=created_sec+604800),
+    -- 字典：revoked_sec — 真实撤销UTC epoch秒；保留至绝对有效期。
+    revoked_sec INTEGER,
+    -- 字典：revoke_reason — 服务端限定撤销原因；不含凭据。
+    revoke_reason TEXT,
+    CHECK((revoked_sec IS NULL)=(revoke_reason IS NULL))
+) STRICT;
+```
+
+**索引：**
+- `ix_web_session_principal`：浏览器本人会话、到期及撤销的有限分页。。
+  `CREATE INDEX ix_web_session_principal ON web_jwt_sessions(principal_id,expires_sec,revoked_sec)`
+- `sqlite_autoindex_web_jwt_sessions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_web_jwt_sessions_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+## `web_jwt_events`
+
+浏览器会话新增、撤销、密钥轮换的独立追加审计。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 浏览器会话新增、撤销、密钥轮换的独立追加审计。 UUID；服务端生成规范小写字符串。 |
+| `actor_id` | TEXT | 是 | — | — | 真实触发操作的认证主体 UUID。 |
+| `target_id` | TEXT | 是 | — | — | 此次审计涉及的真人主体UUID，允许全局轮换为NULL。 |
+| `session_id` | TEXT | 是 | — | — | 公开可撤销会话 UUID，非 JWT 或 jti。 |
+| `event_name` | TEXT | 否 | — | — | 仅记录明确操作类型。 |
+| `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE web_jwt_events (
+    -- 字典：id — 浏览器会话新增、撤销、密钥轮换的独立追加审计。 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT REFERENCES principals(id),
+    -- 字典：target_id — 此次审计涉及的真人主体UUID，允许全局轮换为NULL。
+    target_id TEXT REFERENCES principals(id),
+    -- 字典：session_id — 公开可撤销会话 UUID，非 JWT 或 jti。
+    session_id TEXT,
+    -- 字典：event_name — 仅记录明确操作类型。
+    event_name TEXT NOT NULL,
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_web_jwt_events_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+
 ## `historical_import_previews`
 
 外部历史补录预览：真实管理员、批次、内容和计划短时绑定。

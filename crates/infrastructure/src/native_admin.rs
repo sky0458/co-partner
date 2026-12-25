@@ -202,50 +202,14 @@ impl NativeOAuth {
     }
     async fn web_admin(&self, t: &mut Tx<'_>, token: &str, now: i64) -> OAuthResult<String> {
         self.check_issuer(t).await?;
-        if !opaque(token, "cpac_") {
+        let info = self.web_validate_in(t, token, now).await?;
+        if !info.admin {
             return Err(E::AccessDenied);
         }
-        let tok = Self::token_row(t, token).await?;
-        if tok.token_kind != "ACCESS"
-            || tok.consumed_sec.is_some()
-            || tok.created_sec > now
-            || tok.expires_sec <= now
-        {
-            return Err(E::AccessDenied);
-        }
-        let g = Self::grant(t, &tok.grant_id).await?;
-        let c = Self::client(t, &g.client_id).await?;
-        if !self.live_grant(t, &g, &c, now).await?
-            || c.client_type != "WORKBENCH"
-            || g.actor_id != g.grantor_id.unwrap_or_default()
-        {
-            return Err(E::AccessDenied);
-        }
-        Ok(g.actor_id)
+        Ok(info.principal_id)
     }
     pub async fn workbench_identity(&self, token: &str) -> OAuthResult<String> {
-        let now = time()?;
-        let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
-        self.check_issuer(&mut t).await?;
-        if !opaque(token, "cpac_") {
-            return Err(E::AccessDenied);
-        }
-        let tok = Self::token_row(&mut t, token).await?;
-        if tok.token_kind != "ACCESS"
-            || tok.consumed_sec.is_some()
-            || tok.created_sec > now
-            || tok.expires_sec <= now
-        {
-            return Err(E::AccessDenied);
-        }
-        let g = Self::grant(&mut t, &tok.grant_id).await?;
-        let c = Self::client(&mut t, &g.client_id).await?;
-        self.live_grant(&mut t, &g, &c, now).await?;
-        if c.client_type != "WORKBENCH" || g.grantor_id.as_deref() != Some(&g.actor_id) {
-            return Err(E::AccessDenied);
-        }
-        t.commit().await.map_err(unavailable)?;
-        Ok(g.actor_id)
+        Ok(self.web_validate(token).await?.principal_id)
     }
     pub async fn identity_mutate(&self, token: &str, cmd: IdentityEnvelope) -> OAuthResult<Value> {
         let now = time()?;
@@ -354,6 +318,8 @@ impl NativeOAuth {
                     .await
                     .map_err(unavailable)?;
                 sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE actor_id=? AND revoked_sec IS NULL").bind(now).bind(&id).execute(&mut *t).await.map_err(unavailable)?;
+                Self::revoke_web_actor(&mut t, &id, Some(&administrator), "WEB_ADMIN_CHANGED", now)
+                    .await?;
                 if !admin {
                     Self::revoke_invites(&mut t, Some(&id), now).await?;
                 }
@@ -375,6 +341,7 @@ impl NativeOAuth {
                 client_id,
                 redirect_uri,
                 actor_id,
+                grantor_id,
                 client_type,
             } => {
                 if !id_text(&client_id)
@@ -385,7 +352,7 @@ impl NativeOAuth {
                     return Err(E::InvalidRequest);
                 }
                 let service = client_type == "SERVICE";
-                if service != redirect_uri.is_none() {
+                if service != redirect_uri.is_none() || (service && grantor_id.is_some()) {
                     return Err(E::InvalidRequest);
                 }
                 if let Some(uri) = redirect_uri.as_deref() {
@@ -403,7 +370,15 @@ impl NativeOAuth {
                 let grantor = if service {
                     None
                 } else {
-                    Some(administrator.as_str())
+                    let selected = grantor_id.as_deref().unwrap_or(&administrator);
+                    if !principal_id(selected) {
+                        return Err(E::InvalidRequest);
+                    }
+                    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE p.id=? AND p.issuer=? AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0)").bind(selected).bind(&self.profile.issuer).fetch_one(&mut *t).await.map_err(unavailable)?;
+                    if !valid {
+                        return Err(E::AccessDenied);
+                    }
+                    Some(selected)
                 };
                 sqlx::query("INSERT INTO oauth_clients(client_id,redirect_uri,grantor_id,actor_id,secret_digest,client_type) VALUES(?,?,?,?,?,?)").bind(&client_id).bind(redirect_uri).bind(grantor).bind(actor_id).bind(secret.as_deref().map(digest)).bind(client_type).execute(&mut *t).await.map_err(|_|E::InvalidRequest)?;
                 Self::event(
@@ -480,42 +455,64 @@ impl NativeOAuth {
     }
     pub async fn management_read(
         &self,
+        sid: &str,
         principal: &str,
         admin: bool,
         q: &Observation,
     ) -> OAuthResult<ObservationPage> {
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
+        Self::require_web_session(&mut t, sid, principal, time()?).await?;
         let account:Option<i64>=sqlx::query_scalar("SELECT a.is_admin FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN'").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?;
         let actual_admin = account == Some(1) && admin;
         let n = i64::from(q.limit);
         let off = n * i64::from(q.page);
         let rel=match q.topic{
             Topic::ManageMe=>{let row=sqlx::query("SELECT id,display_name FROM principals WHERE id=? AND kind='HUMAN' AND enabled=1").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;if account.is_none(){return Err(E::AccessDenied)};t.commit().await.map_err(unavailable)?;return Ok(ObservationPage{rows:vec![json!({"id":row.get::<String,_>("id"),"label":row.get::<String,_>("display_name"),"admin":actual_admin})],meta:json!({"total":1})})}
-            Topic::ManageUsers if actual_admin=>"SELECT json_object('id',p.id,'label',p.display_name,'kind',p.kind,'enabled',p.enabled AND coalesce(a.enabled,1),'login',a.login_name,'admin',coalesce(a.is_admin,0),'engine',ep.engine,'model',ep.model_label,'capabilities',json(coalesce(ep.capabilities_json,'[]')),'profileRevision',CAST(ep.revision AS TEXT),'profileEnabled',ep.enabled) AS row FROM principals p LEFT JOIN oauth_accounts a ON a.principal_id=p.id LEFT JOIN executor_profiles ep ON ep.principal_id=p.id WHERE p.kind IN ('HUMAN','EXECUTOR') ORDER BY p.display_name,p.id",
+            Topic::ManageUsers if actual_admin=>"SELECT json_object('id',p.id,'label',p.display_name,'kind',p.kind,'enabled',p.enabled AND coalesce(a.enabled,1),'login',a.login_name,'admin',coalesce(a.is_admin,0),'engine',ep.engine,'model',ep.model_label,'capabilities',json(coalesce(ep.capabilities_json,'[]')),'profileRevision',CAST(ep.revision AS TEXT),'profileEnabled',ep.enabled) AS row FROM principals p LEFT JOIN oauth_accounts a ON a.principal_id=p.id LEFT JOIN executor_profiles ep ON ep.principal_id=p.id WHERE p.kind IN ('HUMAN','EXECUTOR') AND (?1 IS NULL OR instr(lower(p.display_name),lower(?1))>0 OR instr(p.id,?1)>0 OR instr(lower(coalesce(a.login_name,'')),lower(?1))>0) AND (?2 IS NULL OR (?2='ENABLED_EXECUTOR' AND p.kind='EXECUTOR' AND p.enabled=1) OR (?2='ENABLED_HUMAN' AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0)) ORDER BY p.display_name,p.id",
             Topic::ManageClients if actual_admin=>"SELECT json_object('id',client_id,'label',client_id,'type',client_type,'redirect',redirect_uri,'actor',actor_id,'grantor',grantor_id,'enabled',enabled) AS row FROM oauth_clients ORDER BY client_id",
             Topic::ManageInvites if actual_admin=>"SELECT json_object('id',id,'label',display_name,'login',login_name,'admin',is_admin,'expires',expires_sec,'consumed',consumed_sec,'revoked',revoked_sec) AS row FROM oauth_web_invites ORDER BY created_sec DESC,id",
             Topic::ManageGrants if actual_admin=>"SELECT json_object('id',grant_id,'label',client_id,'actor',actor_id,'grantor',grantor_id,'scope',oauth_scope,'expires',expires_sec,'revoked',revoked_sec) AS row FROM oauth_grants ORDER BY created_sec DESC,grant_id",
             _=>return Err(E::AccessDenied)
         };
-        let rows: Vec<String> =
-            sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ? OFFSET ?"))
-                .bind(n)
-                .bind(off)
-                .fetch_all(&mut *t)
-                .await
-                .map_err(unavailable)?;
-        let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-            .fetch_one(&mut *t)
-            .await
-            .map_err(unavailable)?;
+        let (rows, total): (Vec<String>, i64) = if q.topic == Topic::ManageUsers {
+            (
+                sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ?3 OFFSET ?4"))
+                    .bind(&q.keyword)
+                    .bind(&q.status)
+                    .bind(n)
+                    .bind(off)
+                    .fetch_all(&mut *t)
+                    .await
+                    .map_err(unavailable)?,
+                sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                    .bind(&q.keyword)
+                    .bind(&q.status)
+                    .fetch_one(&mut *t)
+                    .await
+                    .map_err(unavailable)?,
+            )
+        } else {
+            (
+                sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ? OFFSET ?"))
+                    .bind(n)
+                    .bind(off)
+                    .fetch_all(&mut *t)
+                    .await
+                    .map_err(unavailable)?,
+                sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                    .fetch_one(&mut *t)
+                    .await
+                    .map_err(unavailable)?,
+            )
+        };
         t.commit().await.map_err(unavailable)?;
         Ok(ObservationPage {
             rows: rows
                 .into_iter()
                 .map(|s| serde_json::from_str(&s).map_err(unavailable))
                 .collect::<OAuthResult<_>>()?,
-            meta: json!({"total":total}),
+            meta: json!({"total":total,"admin":actual_admin}),
         })
     }
 }

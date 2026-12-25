@@ -24,6 +24,7 @@ pub enum Topic {
     HistoryProjects,
     HistoryTasks,
     HistoryDetail,
+    WebSessions,
     ManageMe,
     ManageUsers,
     ManageClients,

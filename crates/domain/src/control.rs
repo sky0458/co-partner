@@ -74,7 +74,8 @@ impl ControlDomain {
                         | "CANCELLED"
                         | "DONE"
                         | "ATTENTION"
-                )
+                ) && !(q.topic == Topic::ManageUsers
+                    && matches!(s, "ENABLED_EXECUTOR" | "ENABLED_HUMAN"))
             })
         {
             return Err(invalid("query"));
@@ -95,7 +96,8 @@ impl ControlDomain {
         }
         if matches!(
             q.topic,
-            Topic::ManageMe
+            Topic::WebSessions
+                | Topic::ManageMe
                 | Topic::ManageUsers
                 | Topic::ManageClients
                 | Topic::ManageInvites
@@ -104,18 +106,26 @@ impl ControlDomain {
             if q.project.is_some() || q.requirement.is_some() {
                 return Err(invalid("management_query"));
             }
-            let mut page = self
-                .native_oauth
-                .as_ref()
-                .ok_or_else(not_found)?
-                .management_read(&actor.principal_id, actor.global_admin, q)
-                .await
-                .map_err(|_| {
-                    error(
-                        ErrorCode::Forbidden,
-                        "Management observation requires the authorized human scope.",
-                    )
-                })?;
+            let p = self.native_oauth.as_ref().ok_or_else(not_found)?;
+            let sid = actor.web_session_id.as_deref().ok_or_else(|| {
+                error(
+                    ErrorCode::AuthenticationRequired,
+                    "Browser session required.",
+                )
+            })?;
+            let result = if q.topic == Topic::WebSessions {
+                p.web_sessions(sid, &actor.principal_id, actor.global_admin, q)
+                    .await
+            } else {
+                p.management_read(sid, &actor.principal_id, actor.global_admin, q)
+                    .await
+            };
+            let mut page = result.map_err(|_| {
+                error(
+                    ErrorCode::Forbidden,
+                    "Management observation requires the authorized human scope.",
+                )
+            })?;
             if q.topic == Topic::ManageMe {
                 for row in &mut page.rows {
                     if row["admin"].as_bool() == Some(true) {
@@ -237,6 +247,42 @@ impl ControlDomain {
         self.native_oauth = Some(p);
         self
     }
+    pub async fn web_login(
+        &self,
+        login: &str,
+        password: String,
+        prior: Option<&str>,
+    ) -> OAuthResult<co_partner_contracts::web_session::WebLoginResult> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_login(login, password, prior)
+            .await
+    }
+    pub async fn web_validate(
+        &self,
+        raw: &str,
+    ) -> OAuthResult<co_partner_contracts::web_session::WebSessionInfo> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_validate(raw)
+            .await
+    }
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> OAuthResult<bool> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_revoke(raw, sid)
+            .await
+    }
+    pub async fn web_rotate(&self, raw: &str, password: String) -> OAuthResult<()> {
+        self.native_oauth
+            .as_ref()
+            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .web_rotate(raw, password)
+            .await
+    }
     pub fn native_oauth_enabled(&self) -> bool {
         self.native_oauth.is_some()
     }
@@ -267,6 +313,7 @@ impl ControlDomain {
                     principal_id: x.principal_id,
                     global_admin: x.global_admin,
                     request_id: new_id(),
+                    web_session_id: None,
                 },
                 x.expires_at,
             ));
@@ -292,6 +339,7 @@ impl ControlDomain {
                     principal_id: p.id,
                     request_id: new_id(),
                     global_admin: s.independently_enrolled_admin && p.kind == "HUMAN",
+                    web_session_id: None,
                 },
                 s.expires_at,
             ))
@@ -411,7 +459,15 @@ impl ControlDomain {
         self.native_oauth
             .as_ref()
             .ok_or(OAuthError::TemporarilyUnavailable)?
-            .change_authenticated(&actor.principal_id, current, new)
+            .change_authenticated(
+                &actor.principal_id,
+                actor
+                    .web_session_id
+                    .as_deref()
+                    .ok_or(OAuthError::AccessDenied)?,
+                current,
+                new,
+            )
             .await
     }
     pub async fn oauth_register_client(
@@ -786,6 +842,15 @@ impl ControlDomain {
         revoke_executions(&mut *tx, &context, affected).await?;
         tx.set_member_roles(&project.id, &principal.id, &removed, &added, context.now)
             .await?;
+        if !removed.is_empty() && principal.kind == "HUMAN" {
+            tx.revoke_web_sessions(
+                &principal.id,
+                &actor.principal_id,
+                "WEB_PROJECT_PERMISSION_REVOKED",
+                context.now / 1000,
+            )
+            .await?;
+        }
         if removed
             .iter()
             .any(|r| matches!(r.as_str(), "OWNER" | "REVIEWER" | "VERIFIER"))
@@ -854,6 +919,7 @@ impl ControlDomain {
                     principal_id: LEASE_REAPER_PRINCIPAL.into(),
                     global_admin: false,
                     request_id: new_id(),
+                    web_session_id: None,
                 };
                 let mut tx = self.store.begin_write().await?;
                 if !tx
@@ -953,6 +1019,7 @@ impl ControlDomain {
             principal_id: p.id,
             global_admin: admin_scope && p.kind == "HUMAN",
             request_id: new_id(),
+            web_session_id: None,
         };
         tx.commit().await?;
         Ok(actor)
@@ -1306,6 +1373,13 @@ impl ControlDomain {
         let live = tx.live_executions(Some(&input.principal_id), None).await?;
         revoke_executions(&mut *tx, &cx, live).await?;
         invalidate_manual_authorizations(&mut *tx, &cx, None, Some(&input.principal_id)).await?;
+        tx.revoke_web_sessions(
+            &input.principal_id,
+            &actor.principal_id,
+            "WEB_PRINCIPAL_DISABLED",
+            cx.now / 1000,
+        )
+        .await?;
         if !tx
             .web_principal_disable(&input.principal_id, cx.now)
             .await?
@@ -7831,6 +7905,18 @@ async fn authenticate(tx: &mut dyn ControlTransaction, actor: &AuthContext) -> C
             ErrorCode::AuthenticationRequired,
             "An enabled authenticated principal is required.",
         ));
+    }
+    if let Some(sid) = actor.web_session_id.as_deref() {
+        let now = Utc::now().timestamp();
+        if !tx
+            .web_session_current(sid, &actor.principal_id, actor.global_admin, now)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::AuthenticationRequired,
+                "The browser session is no longer active.",
+            ));
+        }
     }
     Ok(())
 }

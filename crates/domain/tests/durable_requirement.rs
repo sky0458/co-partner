@@ -28,6 +28,7 @@ fn auth(id: &str, admin: bool) -> AuthContext {
         principal_id: id.into(),
         global_admin: admin,
         request_id: "test-request".into(),
+        web_session_id: None,
     }
 }
 fn key(number: u32) -> String {

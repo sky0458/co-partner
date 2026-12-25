@@ -32,6 +32,7 @@ impl LocalIdentity {
             principal_id: self.principal_id.clone(),
             global_admin: self.global_admin,
             request_id: Uuid::new_v4().to_string(),
+            web_session_id: None,
         }
     }
 }
@@ -784,6 +785,17 @@ struct HttpState {
 async fn authorization_current(service: &ControlService, auth: &HttpAuthorization) -> bool {
     if auth.expires_at <= Utc::now().timestamp() {
         return false;
+    }
+    if let Some(sid) = auth.actor.web_session_id.as_deref() {
+        return match &auth.federated_credential {
+            Some(token) => service.web_validate(token).await.is_ok_and(|v| {
+                v.principal_id == auth.actor.principal_id
+                    && v.admin == auth.actor.global_admin
+                    && v.session_id == sid
+                    && v.expires_at == auth.expires_at
+            }),
+            None => false,
+        };
     }
     if let Some(token) = &auth.federated_credential {
         service.federated_auth(token).await.is_ok_and(|(a, e)| {

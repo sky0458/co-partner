@@ -302,6 +302,7 @@ dependencies = [
  "co-partner-contracts",
  "getrandom 0.4.4",
  "hex",
+ "jsonwebtoken",
  "reqwest",
  "rustix",
  "serde",

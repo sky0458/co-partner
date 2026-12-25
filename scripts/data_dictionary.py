@@ -13,6 +13,9 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "web_jwt_signing":"独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。",
+    "web_jwt_sessions":"浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。",
+    "web_jwt_events":"浏览器会话新增、撤销、密钥轮换的独立追加审计。",
     "historical_import_previews":"外部历史补录预览：真实管理员、批次、内容和计划短时绑定。",
     "historical_import_batches":"真实历史补录批次：不可变请求及响应摘要。",
     "historical_projects":"独立历史项目元数据：无关联则不具运行权限。",
@@ -294,6 +297,7 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "ix_web_session_principal":"浏览器本人会话、到期及撤销的有限分页。",
     "ix_historical_preview_actor":"真实管理员的有界预览与到期。",
     "ix_historical_tasks_project_status":"历史项目、外部状态及归档分页。",
 
@@ -346,6 +350,23 @@ INDEX = {
     "ix_audit_aggregate":"按聚合读取其审计历史",
 }
 def meaning(name, field):
+    if name.startswith("web_jwt_"):
+        special = {
+            "singleton":"固定1，唯一当前Web签发密钥。",
+            "key_id":"Web JWT 签发密钥唯一随机版本；不是密钥本身。",
+            "signing_key":"本机独立256位密码学随机签发密钥，私有库保护且不得输出或作为 OAuth 令牌。",
+            "created_sec":"真实创建时刻UTC epoch 秒。",
+            "expires_sec":"Web JWT 固定七日绝对到期UTC epoch 秒。",
+            "jti_digest":"独立随机 jti 的 SHA256 摘要，绑定会话与黑名单。",
+            "csrf_digest":"同源写入CSRF随机证明SHA256摘要，非身份凭据。",
+            "is_admin":"会话签发时的管理员状态，必须与当前真人状态一致。",
+            "revoked_sec":"真实撤销UTC epoch秒；保留至绝对有效期。",
+            "revoke_reason":"服务端限定撤销原因；不含凭据。",
+            "target_id":"此次审计涉及的真人主体UUID，允许全局轮换为NULL。",
+            "session_id":"公开可撤销会话 UUID，非 JWT 或 jti。",
+        }
+        if field in special: return special[field]
+
     if name.startswith("historical_"):
         if field=="request_digest": return "规范外部历史请求SHA256，绑定预览、确认与幂等。"
         if name=="historical_tasks" and field=="payload_json": return "不可变外部证据JSON，保留来源、提交、CI与有据时间。"

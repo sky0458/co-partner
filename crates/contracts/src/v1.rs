@@ -11,6 +11,8 @@ pub struct AuthContext {
     pub principal_id: String,
     pub global_admin: bool,
     pub request_id: String,
+    /// Server-verified Web session identifier; never accepted from MCP input.
+    pub web_session_id: Option<String>,
 }
 
 /// 资源方公开的受信 OAuth 接入参数；不包含凭据。

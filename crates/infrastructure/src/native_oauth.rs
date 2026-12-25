@@ -475,12 +475,13 @@ impl NativeOAuth {
         &self,
         input: LocalPasswordChange,
     ) -> OAuthResult<NativeEnrollmentReceipt> {
-        self.change_password(input, true).await
+        self.change_password(input, true, None).await
     }
     async fn change_password(
         &self,
         input: LocalPasswordChange,
         rotate_recovery: bool,
+        web_session: Option<&str>,
     ) -> OAuthResult<NativeEnrollmentReceipt> {
         let proof = Zeroizing::new(input.proof);
         let new_secret = Zeroizing::new(input.new_password);
@@ -564,6 +565,10 @@ impl NativeOAuth {
             return Err(E::AccessDenied);
         }
         let id = &current.preview.principal_id;
+        if let Some(sid) = web_session {
+            Self::require_web_session(&mut t, sid, id, now).await?;
+        }
+        Self::revoke_web_actor(&mut t, id, Some(id), "WEB_CREDENTIAL_CHANGED", now).await?;
         let checkpoint = Uuid::new_v4().to_string();
         // Only the local native account row changes. Existing principals and roles never change.
         sqlx::query("UPDATE oauth_accounts SET password_phc=?,recovery_digest=?,enabled=1,restore_locked=0,credential_revision=credential_revision+1,credential_checkpoint=? WHERE principal_id=?").bind(phc).bind(digest_new).bind(&checkpoint).bind(id).execute(&mut *t).await.map_err(unavailable)?;
@@ -594,6 +599,7 @@ impl NativeOAuth {
     pub async fn change_authenticated(
         &self,
         principal: &str,
+        web_session: &str,
         current_password: String,
         new_password: String,
     ) -> OAuthResult<()> {
@@ -601,6 +607,7 @@ impl NativeOAuth {
         self.check_issuer(&mut t).await?;
         let login:String=sqlx::query_scalar("SELECT a.login_name FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND p.enabled=1 AND p.kind='HUMAN'").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;
         let now = time()?;
+        Self::require_web_session(&mut t, web_session, principal, now).await?;
         sqlx::query("DELETE FROM oauth_account_rate WHERE window_sec<=?")
             .bind(now - 60)
             .execute(&mut *t)
@@ -626,6 +633,7 @@ impl NativeOAuth {
                     restore_checkpoint: None,
                 },
                 false,
+                Some(web_session),
             )
             .await?;
         Ok(())
@@ -759,6 +767,7 @@ impl NativeOAuth {
             .map_err(unavailable)?;
         sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE (grantor_id=? OR actor_id=?) AND revoked_sec IS NULL").bind(now).bind(&id).bind(&id).execute(&mut *t).await.map_err(unavailable)?;
         Self::revoke_invites(&mut t, Some(&id), now).await?;
+        Self::revoke_web_actor(&mut t, &id, Some(&id), "WEB_LOGIN_DISABLED", now).await?;
         Self::event(&mut t, Some(&id), None, "DISABLE_LOGIN", now).await?;
         t.commit().await.map_err(unavailable)
     }
@@ -794,6 +803,7 @@ impl NativeOAuth {
         // distributed initialization authorization either.
         sqlx::query("UPDATE oauth_web_setup SET ticket_digest=NULL,expires_sec=0 WHERE singleton=1 AND consumed_sec IS NULL")
             .execute(&mut *t).await.map_err(unavailable)?;
+        Self::revoke_web_all(&mut t, None, "WEB_RESTORE_INVALIDATE_ALL", now).await?;
         Self::event(&mut t, None, None, "RESTORE_INVALIDATE_ALL", now).await?;
         t.commit().await.map_err(unavailable)
     }
@@ -1733,3 +1743,6 @@ mod tests {
 
 #[path = "native_admin.rs"]
 mod native_admin;
+
+#[path = "web_jwt.rs"]
+mod web_jwt;
