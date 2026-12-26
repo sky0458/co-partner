@@ -1,5 +1,5 @@
 """Actual production Mac program with a private local wire fixture; NOT the production backend."""
-import base64, contextlib, hashlib, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading, urllib.parse, uuid
+import base64, contextlib, hashlib, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from pathlib import Path
 from native_contract import cmd
 from wire import interactive, run, ROOT
@@ -10,7 +10,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dotnative-") as td,contextlib.ExitStack() as stack:
         root=Path(td).resolve();cid="fixture-"+uuid.uuid4().hex[:8];secret=secrets.token_urlsafe(32);token="cpac_"+secrets.token_urlsafe(32)
         tools=json.loads((ROOT/"docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json").read_text())
-        calls=[];project=str(uuid.uuid4());created={}
+        calls=[];project=str(uuid.uuid4());created={};oversize=[None];release=threading.Event()
         class Fixture(http.server.BaseHTTPRequestHandler):
             def log_message(self,*a):pass   # never log Authorization or form bodies
             def send(self,data,status=200):
@@ -23,6 +23,12 @@ def main():
             def do_POST(self):
                 data=self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path=="/oauth/token":
+                    if oversize[0]:
+                        self.send_response(200);self.send_header("Content-Type","application/json")
+                        if oversize[0]=="declared":self.send_header("Content-Length","1000000")
+                        self.end_headers()
+                        if oversize[0]=="lengthless":self.wfile.write(b" "*16385);self.wfile.flush()
+                        release.wait(15);return
                     if self.headers.get("Authorization")!="Basic "+base64.b64encode((cid+":"+secret).encode()).decode() or urllib.parse.parse_qs(data.decode())!={"grant_type":["client_credentials"],"scope":["co-partner:mcp"],"resource":[origin+"/mcp"]}:return self.send(None,401)
                     return self.send({"access_token":token,"token_type":"Bearer","expires_in":300,"scope":"co-partner:mcp"})
                 if self.path!="/mcp" or self.headers.get("Authorization")!="Bearer "+token:return self.send(None,401)
@@ -62,9 +68,18 @@ def main():
             sink=root/f"result-{idx}"
             applied=cmd(exe,["apply","--intent",plan["intent_sha256"],str(plan["expires_unix"]),"--approval-ref","fixture-explicit-decision","--result",str(sink)],inp,idx!=2)
             assert sink.stat().st_mode&0o777==0o600 and len(calls)==pre+1
-            assert b"confidential-fixture" not in applied.stdout and secret.encode() not in applied.stdout
-            if idx!=2:assert json.loads(sink.read_bytes())["ok"] and json.loads(applied.stdout)["result_saved"]
+            assert b"fixture-explicit-decision" not in applied.stdout and b"confidential-fixture" not in applied.stdout and secret.encode() not in applied.stdout
+            if idx!=2:assert json.loads(sink.read_bytes())["ok"] and json.loads(applied.stdout)["result_saved"] and json.loads(applied.stdout)["approval_ref_sha256"]==hashlib.sha256(b"fixture-explicit-decision").hexdigest()
             else:assert b"FORBIDDEN" in applied.stderr and sink.stat().st_size==0
         assert (root/"result-0").read_bytes()==(root/"result-1").read_bytes()
+        # A too-large declared length must fail on headers; a lengthless body must fail
+        # while receiving, not when the peer eventually closes or 20s times out.
+        for scenario in ("declared","lengthless"):
+            release.clear();oversize[0]=scenario;before=time.monotonic()
+            try:cmd(exe,["verify"],ok=False)
+            finally:release.set()
+            assert time.monotonic()-before<12,scenario
+            time.sleep(.1)
+        oversize[0]=None
         print("PASS: actual macOS CLI, synthetic Keychain credential and TLS wire fixture; distinct from Linux server role checks")
 if __name__=="__main__":main()

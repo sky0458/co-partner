@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 
 /// Discovery must agree with the pinned contract before a name can be dispatched.
@@ -78,7 +79,7 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
                 attempted=true
                 let out=try await call(s,a,value)
                 try privateResult.store(out)
-                try emit(["ok":true,"tool":value.name,"intent_sha256":digest,"approval_ref":approvalRef,"result_saved":true])
+                try emit(["ok":true,"tool":value.name,"intent_sha256":digest,"approval_ref_sha256":SHA256.hash(data:Data(approvalRef.utf8)).map{String(format:"%02x",$0)}.joined(),"result_saved":true])
             } else {
                 guard value.isRead else {throw Fail.denied}
                 try emit(try await call(s,a,value))

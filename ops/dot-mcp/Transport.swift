@@ -64,9 +64,18 @@ func session() -> URLSession {
 }
 func exchange(_ s: URLSession, _ q: URLRequest, max: Int = 4_194_304) async throws -> (Data,HTTPURLResponse) {
     guard let u=q.url, u.scheme=="https", u.host==profileOrigin.host, u.port==profileOrigin.port, u.user==nil, u.password==nil else { throw Fail.invalid }
-    let (d,r)=try await s.data(for:q)
-    guard let h=r as? HTTPURLResponse, d.count <= max else { throw Fail.invalid }
-    return (d,h)
+    let (incoming,r)=try await s.bytes(for:q)
+    guard let h=r as? HTTPURLResponse, h.expectedContentLength <= Int64(max) else {
+        incoming.task.cancel(); throw Fail.invalid
+    }
+    // Bound the bytes as delivered, including decompressed or lengthless streams.
+    // Do not allocate a claimed Content-Length or wait for EOF after reaching the limit.
+    var body=Data()
+    for try await byte in incoming {
+        guard body.count < max else {incoming.task.cancel(); throw Fail.invalid}
+        body.append(byte)
+    }
+    return (body,h)
 }
 func metadata(_ s: URLSession) async throws {
     let (pd,pr)=try await exchange(s, URLRequest(url: URL(string: issuer+"/.well-known/oauth-protected-resource/mcp")!))

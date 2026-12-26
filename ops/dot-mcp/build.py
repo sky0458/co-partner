@@ -23,9 +23,12 @@ def profile(issuer,client):
     if not re.fullmatch(r"https://[a-z0-9.-]+(?::[1-9][0-9]{0,4})?",issuer) or not u.hostname or (u.port and not 0<u.port<=65535) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",client): raise ValueError("invalid profile")
     return (issuer,client,"CoPartner.Dot."+hashlib.sha256((issuer+"\0"+client).encode()).hexdigest())
 
-def legacy(path):
-    """Read exactly three literal constants from the previously inspected local build."""
-    raw=path.read_text()
+def verified_legacy(path, expected):
+    """Hash and parse one immutable read, never a second read of a replaceable path."""
+    source=path.read_bytes()
+    if not re.fullmatch(r"[0-9a-f]{64}",expected) or hashlib.sha256(source).hexdigest()!=expected:
+        raise ValueError("previous source SHA mismatch")
+    raw=source.decode("utf-8")
     values=[]
     for name in ["issuer","clientID","keyService"]:
         found=re.findall(r'^let '+name+r' = "([^"\n]+)"$',raw,re.M)
@@ -52,8 +55,9 @@ def main():
     parser.add_argument("--output",required=True,type=Path)
     args=parser.parse_args()
     if args.legacy_source:
-        if args.issuer or args.client_id or not args.verified_source_sha256 or hashlib.sha256(args.legacy_source.read_bytes()).hexdigest()!=args.verified_source_sha256:parser.error("trusted previous source SHA required; issuer overrides forbidden")
-        p=legacy(args.legacy_source)
+        if args.issuer or args.client_id or not args.verified_source_sha256:parser.error("trusted previous source SHA required; issuer overrides forbidden")
+        try:p=verified_legacy(args.legacy_source,args.verified_source_sha256)
+        except ValueError as e:parser.error(str(e))
     elif args.issuer and args.client_id and not args.verified_source_sha256:p=profile(args.issuer,args.client_id)
     else:parser.error("select exactly one pinned profile")
     if args.output.exists():parser.error("build to a new path, not over the installed binary")

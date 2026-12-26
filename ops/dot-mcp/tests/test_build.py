@@ -1,5 +1,5 @@
 """Build inputs are public, reviewed and bound to one credential origin."""
-import importlib.util, json, tempfile, unittest
+import hashlib, importlib.util, json, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +24,18 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)/"old.swift"
             p.write_text('let issuer = "https://one.invalid:8443"\nlet clientID = "fixture-dot"\nlet keyService = "CoPartner.native-oauth.fixture-dot"\n')
-            self.assertEqual(module.legacy(p),("https://one.invalid:8443","fixture-dot","CoPartner.native-oauth.fixture-dot"))
+            self.assertEqual(module.verified_legacy(p,hashlib.sha256(p.read_bytes()).hexdigest()),("https://one.invalid:8443","fixture-dot","CoPartner.native-oauth.fixture-dot"))
             p.write_text(p.read_text()+'let issuer = "https://other.invalid"\n')
-            with self.assertRaises(ValueError):module.legacy(p)
+            with self.assertRaises(ValueError):module.verified_legacy(p,hashlib.sha256(p.read_bytes()).hexdigest())
+
+    def test_legacy_pin_uses_exactly_one_snapshot(self):
+        good=b'let issuer = "https://one.invalid"\nlet clientID = "fixture-dot"\nlet keyService = "CoPartner.native-oauth.fixture-dot"\n'
+        class ChangingFile:
+            reads=0
+            def read_bytes(self):
+                self.reads+=1
+                return good if self.reads==1 else good.replace(b"one.invalid",b"two.invalid")
+        f=ChangingFile()
+        self.assertEqual(module.verified_legacy(f,hashlib.sha256(good).hexdigest())[0],"https://one.invalid")
+        self.assertEqual(f.reads,1)
+        with self.assertRaises(ValueError):module.verified_legacy(ChangingFile(),"0"*64)
