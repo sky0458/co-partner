@@ -30,7 +30,8 @@ def main():
                     if oversize[0]:
                         self.send_response(200);self.send_header("Content-Type","application/json")
                         if oversize[0]=="declared":self.send_header("Content-Length","1000000")
-                        self.end_headers()
+                        self.end_headers(); self.wfile.flush()
+                        print("headers sent",oversize[0],round(time.time(),3),flush=True)
                         if oversize[0]=="lengthless":self.wfile.write(b" "*16385);self.wfile.flush()
                         release.wait(15);return
                     if self.headers.get("Authorization")!="Basic "+base64.b64encode((cid+":"+secret).encode()).decode() or urllib.parse.parse_qs(data.decode())!={"grant_type":["client_credentials"],"scope":["co-partner:mcp"],"resource":[origin+"/mcp"]}:return self.send(None,401)
@@ -82,7 +83,12 @@ def main():
         anchor=base64.b64encode(run("openssl","x509","-in",ca,"-outform","DER")).decode()
         with binding.open("a") as f:f.write('let fixtureCA = "'+anchor+'"\n')
         exe=root/"copartner-dot";swift=ROOT/"ops/dot-mcp"
-        run("swiftc","-parse-as-library","-O",binding,*sorted(swift.glob("*.swift")),swift/"tests/FixtureTrust.swift","-o",exe)
+        # Instrument only the disposable test executable; no real endpoints or credentials.
+        # POSIX epoch timestamps line up with the fixture phases. No header values are logged.
+        tswift=root/"Transport.swift"
+        transport=(swift/"Transport.swift").read_text().replace("guard let r = receipt(dataTask), let http", r'if receipt(dataTask)?.cap == 16384 { fputs("FIXTURE header \\(Date().timeIntervalSince1970) known=\\(response.expectedContentLength >= 0) large=\\(response.expectedContentLength > 16384)\\n", stderr) }; guard let r = receipt(dataTask), let http').replace("guard let r = receipt(dataTask) else { return }",r'if receipt(dataTask)?.cap == 16384 { fputs("FIXTURE chunk \\(Date().timeIntervalSince1970) large=\\(data.count > 16384)\\n", stderr) }; guard let r = receipt(dataTask) else { return }')
+        tswift.write_text(transport)
+        run("swiftc","-parse-as-library","-O",binding,*[p for p in sorted(swift.glob("*.swift")) if p.name!="Transport.swift"],tswift,swift/"tests/FixtureTrust.swift","-o",exe)
         # This isolated test adds exactly one fixture anchor, never a system trust
         # setting. Test credential storage is in a synthetic ephemeral keychain only.
         kc=root/"fixture.keychain-db";password=secrets.token_hex(24)
@@ -131,13 +137,18 @@ def main():
         assert (root/"result-0").read_bytes()==(root/"result-1").read_bytes()
         # A too-large declared length must fail on headers; a lengthless body must fail
         # while receiving, not when the peer eventually closes or 20s times out.
+        timings={}
         for scenario in ("declared","lengthless"):
             print("oversize "+scenario+" response test",flush=True)
             release.clear();oversize[0]=scenario;before=time.monotonic()
-            try:cmd(exe,["verify"],ok=False)
+            try:
+                probe=cmd(exe,["verify"],ok=False)
+                print(*(l for l in probe.stderr.decode().splitlines() if l.startswith("FIXTURE ")),sep="\n",flush=True)
             finally:release.set()
-            assert time.monotonic()-before<12,scenario
+            timings[scenario]=time.monotonic()-before
             time.sleep(.1)
+        print("bounded outcomes (s)",timings,flush=True)
+        assert all(t<12 for t in timings.values()),timings
         oversize[0]=None
         print("PASS: actual macOS CLI, synthetic Keychain credential and TLS wire fixture; distinct from Linux server role checks")
 if __name__=="__main__":main()
