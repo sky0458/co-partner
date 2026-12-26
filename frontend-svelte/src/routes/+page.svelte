@@ -388,7 +388,10 @@
     return () => clearTimeout(timer);
   });
   $effect(() => {
-    if (!ready) return;
+    if (!ready || manageOpen || nav !== "tasks") {
+      tasks = initial();
+      return;
+    }
     return desk.observe(
       {
         topic: "tasks",
@@ -413,13 +416,23 @@
   });
   $effect(() => {
     if (!ready) return;
-    return desk.observe(
-      { topic: "projects", limit: 100 },
-      (v) => (projects = v),
+    return desk.observe({ topic: "projects", limit: 100 }, (v) =>
+      untrack(() => {
+        projects = v;
+        // The sidebar is present on every authenticated screen, even when its
+        // task table is not. Clear local identity on authoritative sign-out.
+        if (v.state === "signedOut" && logged) {
+          logged = false;
+          resetIdentityScope();
+        }
+      }),
     );
   });
   $effect(() => {
-    if (!ready) return;
+    if (!ready || manageOpen || nav !== "tasks") {
+      agents = initial();
+      return;
+    }
     const selected = project;
     return desk.observe(
       { topic: "agents", project: selected || undefined, limit: 100 },
@@ -446,7 +459,7 @@
   $effect(() => {
     const selected = agent,
       scope = project;
-    if (!ready || !selected) return;
+    if (!ready || !selected || manageOpen || nav !== "tasks") return;
     return desk.observe(
       {
         topic: "agents",
@@ -470,7 +483,10 @@
     );
   });
   $effect(() => {
-    if (!ready || nav === "tasks") return;
+    if (!ready || manageOpen || nav === "tasks" || historyProject) {
+      catalog = initial();
+      return;
+    }
     return desk.observe(
       { topic: nav, limit: 24, page: catalogPage },
       (v) => (catalog = v),
@@ -558,7 +574,9 @@
     body = initial();
     bodyPage = next;
   }
-  const current = $derived(nav === "tasks" ? tasks : catalog);
+  const current = $derived(
+    manageOpen || historyProject ? projects : nav === "tasks" ? tasks : catalog,
+  );
   const hasObservationError = $derived(
     [
       tasks,
