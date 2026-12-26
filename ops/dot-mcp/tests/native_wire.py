@@ -11,19 +11,22 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dotnative-") as td,contextlib.ExitStack() as stack:
         root=Path(td).resolve();cid="fixture-"+uuid.uuid4().hex[:8];secret=secrets.token_urlsafe(32);token="cpac_"+secrets.token_urlsafe(32)
         tools=json.loads((ROOT/"docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json").read_text())
-        calls=[];project=str(uuid.uuid4());created={};oversize=[None];release=threading.Event()
+        metadata_reads=[];calls=[];project=str(uuid.uuid4());created={};oversize=[None];release=threading.Event()
         class Fixture(http.server.BaseHTTPRequestHandler):
             def log_message(self,*a):pass   # never log Authorization or form bodies
             def send(self,data,status=200):
                 encoded=b"" if data is None else json.dumps(data).encode()
                 self.send_response(status);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(encoded)));self.end_headers();self.wfile.write(encoded)
             def do_GET(self):
+                metadata_reads.append(self.path)
+                print("fixture GET metadata",flush=True)
                 if self.path=="/.well-known/oauth-protected-resource/mcp":return self.send({"resource":origin+"/mcp","authorization_servers":[origin]})
                 if self.path=="/.well-known/oauth-authorization-server":return self.send({"issuer":origin,"token_endpoint":origin+"/oauth/token","grant_types_supported":["client_credentials"],"token_endpoint_auth_methods_supported":["client_secret_basic"]})
                 return self.send(None,404)
             def do_POST(self):
                 data=self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path=="/oauth/token":
+                    print("fixture token POST",flush=True)
                     if oversize[0]:
                         self.send_response(200);self.send_header("Content-Type","application/json")
                         if oversize[0]=="declared":self.send_header("Content-Length","1000000")
@@ -33,7 +36,7 @@ def main():
                     if self.headers.get("Authorization")!="Basic "+base64.b64encode((cid+":"+secret).encode()).decode() or urllib.parse.parse_qs(data.decode())!={"grant_type":["client_credentials"],"scope":["co-partner:mcp"],"resource":[origin+"/mcp"]}:return self.send(None,401)
                     return self.send({"access_token":token,"token_type":"Bearer","expires_in":300,"scope":"co-partner:mcp"})
                 if self.path!="/mcp" or self.headers.get("Authorization")!="Bearer "+token:return self.send(None,401)
-                m=json.loads(data);method=m["method"];p=m.get("params",{})
+                m=json.loads(data);method=m["method"];p=m.get("params",{});print("fixture RPC "+method,flush=True)
                 if method=="notifications/initialized":return self.send(None,202)
                 if method=="initialize":result={"protocolVersion":"2025-11-25","serverInfo":{"name":"co-partner","version":"test"},"capabilities":{}}
                 elif method=="tools/list":result={"tools":tools}
@@ -55,17 +58,21 @@ def main():
                 sock,addr=super().get_request();sock.settimeout(5)
                 return tls.wrap_socket(sock,server_side=True,do_handshake_on_connect=False),addr
         server=TLSFixture(("127.0.0.1",0),Fixture);origin=f"https://127.0.0.1:{server.server_port}"
-        cert=root/"cert.pem";priv=root/"key.pem";conf=root/"openssl.cnf"
-        conf.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=127.0.0.1\n[ext]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n")
-        run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-config",conf,"-keyout",priv,"-out",cert)
+        ca=root/"ca.pem";cakey=root/"ca-key.pem";cert=root/"server.pem";priv=root/"server-key.pem";csr=root/"server.csr"
+        root_cfg=root/"root.cnf";root_cfg.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Disposable MCP test root\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
+        run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-sha256","-config",root_cfg,"-keyout",cakey,"-out",ca)
+        run("openssl","req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=127.0.0.1","-keyout",priv,"-out",csr)
+        leaf_ext=root/"leaf.cnf";leaf_ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
+        run("openssl","x509","-req","-in",csr,"-CA",ca,"-CAkey",cakey,"-CAcreateserial","-days","1","-sha256","-extfile",leaf_ext,"-out",cert)
+        run("openssl","verify","-purpose","sslserver","-CAfile",ca,cert)
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,priv)
         threading.Thread(target=server.serve_forever,daemon=True).start();stack.callback(server.server_close);stack.callback(server.shutdown)
         print("fixture endpoint ready; production client must reject its private CA",flush=True)
         prod=root/"release-client";run(sys.executable,ROOT/"ops/dot-mcp/build.py","--issuer",origin,"--client-id",cid,"--output",prod)
-        cmd(prod,["metadata"],ok=False);assert not calls
+        cmd(prod,["metadata"],ok=False);assert not metadata_reads and not calls
         print("system trust refusal PASS; compiling isolated test profile",flush=True)
         binding=root/"Profile.swift";generate(binding,profile(origin,cid))
-        anchor=base64.b64encode(run("openssl","x509","-in",cert,"-outform","DER")).decode()
+        anchor=base64.b64encode(run("openssl","x509","-in",ca,"-outform","DER")).decode()
         with binding.open("a") as f:f.write('let fixtureCA = "'+anchor+'"\n')
         exe=root/"copartner-dot";swift=ROOT/"ops/dot-mcp"
         run("swiftc","-parse-as-library","-O",binding,*sorted(swift.glob("*.swift")),swift/"tests/FixtureTrust.swift","-o",exe)
@@ -77,6 +84,8 @@ def main():
         run("security","list-keychains","-d","user","-s",kc)
         run("security","unlock-keychain","-p",password,kc)
         print("private fixture keychain ready; testing visible command entry",flush=True)
+        cmd(exe,["metadata"]);assert len(metadata_reads)==2
+        print("test client normal private CA, leaf and host verification PASS",flush=True)
         interactive(exe,["enroll"],os.environ.copy(),None,secret,"仅存Mac Keychain）：")
         stack.callback(lambda:subprocess.run(["security","delete-generic-password","-a",cid,"-s","CoPartner.Dot."+hashlib.sha256((origin+"\0"+cid).encode()).hexdigest()],capture_output=True))
         print("fixture enroll PASS",flush=True)

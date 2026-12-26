@@ -4,9 +4,10 @@ import Foundation
 import Security
 
 extension NoRedirect {
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+    @objc func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition,URLCredential?)->Void) {
         let space=challenge.protectionSpace
+        var trustError:CFError?
         guard space.authenticationMethod==NSURLAuthenticationMethodServerTrust,
               space.host=="127.0.0.1", space.host==profileOrigin.host, space.port==profileOrigin.port,
               let trust=space.serverTrust, let raw=Data(base64Encoded:fixtureCA),
@@ -14,8 +15,8 @@ extension NoRedirect {
               SecTrustSetPolicies(trust,SecPolicyCreateSSL(true,space.host as CFString))==errSecSuccess,
               SecTrustSetAnchorCertificates(trust,[cert] as CFArray)==errSecSuccess,
               SecTrustSetAnchorCertificatesOnly(trust,true)==errSecSuccess,
-              SecTrustEvaluateWithError(trust,nil)
-        else { completionHandler(.cancelAuthenticationChallenge,nil);return }
+              SecTrustEvaluateWithError(trust,&trustError)
+        else { let code=trustError.map{CFErrorGetCode($0)} ?? 0; fputs("fixture TLS challenge declined (code \(code)).\n",stderr);completionHandler(.cancelAuthenticationChallenge,nil);return }
         completionHandler(.useCredential,URLCredential(trust:trust))
     }
 }
