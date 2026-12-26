@@ -4,19 +4,18 @@ import base64, hashlib, json, os, re, selectors, socket, socketserver, ssl, subp
 from pathlib import Path
 from datetime import datetime, timezone
 from mcp_stdio_smoke import Client, OWNER, ADMIN, REVIEWER2, key as command_key
-import jwt
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from playwright.sync_api import sync_playwright
-from mcp_http_smoke import b64int
+from web_admin_e2e import browser_login
 
 ISSUER = "https://isolated-human-review.example.invalid"
 
 
 def exercise(
-    binary, db, repository, checkout, records, project, requirement, sha, root
+    binary, db, repository, checkout, records, project, requirement, sha, root, users, review_port
 ):
     root = Path(root)
+    OWNER,ADMIN,REVIEWER2=(users[n]["id"] for n in ("owner","admin","reviewer2"))
 
     class Forward(socketserver.BaseRequestHandler):
         def handle(self):
@@ -39,46 +38,8 @@ def exercise(
     class Proxy(socketserver.ThreadingTCPServer):
         daemon_threads = True
 
-    proxy = Proxy(("127.0.0.1", 0), Forward)
+    proxy = Proxy(("127.0.0.1", review_port), Forward)
     site = "https://localhost:" + str(proxy.server_address[1])
-    rs = site + "/mcp"
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public = key.public_key().public_numbers()
-    jwks = root / "fixture-jwks"
-    jwks.write_text(
-        json.dumps(
-            {
-                "keys": [
-                    {
-                        "kty": "RSA",
-                        "use": "sig",
-                        "alg": "RS256",
-                        "kid": "qa",
-                        "e": b64int(public.e),
-                        "n": b64int(public.n),
-                    }
-                ]
-            }
-        )
-    )
-    jwks.chmod(0o600)
-
-    def fixture_token(sub):
-        now = int(time.time())
-        return jwt.encode(
-            {
-                "iss": ISSUER,
-                "aud": rs,
-                "sub": sub,
-                "scope": "co-partner:mcp",
-                "iat": now,
-                "exp": now + 300,
-            },
-            key,
-            algorithm="RS256",
-            headers={"kid": "qa", "typ": "at+jwt"},
-        )
-
     crt = root / "fixture.crt"
     pem = root / "fixture.key"
     subprocess.run(
@@ -119,9 +80,7 @@ def exercise(
         **os.environ,
         "CO_PARTNER_HTTP_ENABLED": "1",
         "CO_PARTNER_HTTP_BIND": "127.0.0.1:0",
-        "CO_PARTNER_OAUTH_ISSUER": ISSUER,
-        "CO_PARTNER_OAUTH_RESOURCE": rs,
-        "CO_PARTNER_OAUTH_JWKS_FILE": str(jwks),
+        "CO_PARTNER_ORIGIN": site,
         "CO_PARTNER_TRUSTED_GIT_URL": repository,
         "CO_PARTNER_TRUSTED_GIT_CHECKOUT": str(checkout),
         "CO_PARTNER_TRUSTED_EVIDENCE_ROOT": str(records),
@@ -145,10 +104,11 @@ def exercise(
             page = browser.new_page()
             page.set_default_timeout(15000)
             page.goto(site)
+            page.get_by_label("登录名").wait_for()
 
             def open_review():
-                page.get_by_label("访问令牌").fill(fixture_token("reviewer2"))
-                page.get_by_role("button", name="连接", exact=True).click()
+                if page.get_by_label("登录名").is_visible():
+                    browser_login(page,"reviewer2",users["reviewer2"]["password"])
                 page.get_by_placeholder("标题或外部引用").fill("wire-report")
                 page.locator("tr").filter(has_text=requirement[:8]).get_by_role(
                     "button", name="需求", exact=True

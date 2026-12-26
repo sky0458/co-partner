@@ -74,8 +74,9 @@
       (v) => (projects = v),
     );
   });
+  const projectId = $derived(project?.id);
   $effect(() => {
-    const key = project?.id;
+    const key = projectId;
     page = 0;
     selected = null;
     detail = initial();
@@ -86,7 +87,9 @@
   $effect(() => {
     const value = keyword;
     const timer = setTimeout(() => {
-      search = value.trim();
+      const next = value.trim();
+      if (search === next) return;
+      search = next;
       page = 0;
       selected = null;
       detail = initial();
@@ -94,7 +97,7 @@
     return () => clearTimeout(timer);
   });
   $effect(() => {
-    const id = project?.id;
+    const id = projectId;
     if (mode !== "browse" || !id) return;
     tasks = initial();
     return desk.observe(
@@ -110,7 +113,7 @@
     );
   });
   $effect(() => {
-    const id = project?.id,
+    const id = projectId,
       task = selected;
     detail = initial();
     if (mode !== "browse" || !id || !task) return;

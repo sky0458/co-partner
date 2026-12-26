@@ -35,9 +35,8 @@ function checkSession(s: WebSession): WebSession {
     throw Error("会话状态无效，请重新登录。");
   return s;
 }
-export async function getWebStatus(): Promise<WebStatus | null> {
+export async function getWebStatus(): Promise<WebStatus> {
   const r = await fetch("/ui/web/status", localRequest);
-  if (r.status === 404) return null;
   if (!r.ok) throw Error("无法确认登录状态，请重试。");
   const x = await r.json();
   if (x.authenticated === true)
@@ -46,7 +45,12 @@ export async function getWebStatus(): Promise<WebStatus | null> {
     return { authenticated: false, csrf: x.csrf };
   throw Error("服务未返回有效登录状态。");
 }
-export async function signInWeb(login: string, password: string, csrf: string) {
+export async function signInWeb(login: string, password: string) {
+  // Synchronize with the browser's current challenge just before the single
+  // credential-bearing POST (an old tab can remain open past the cookie TTL).
+  const status = await getWebStatus();
+  if (status.authenticated) throw Error("登录状态已在其他标签页更新，请刷新。");
+  const csrf = status.csrf;
   const r = await fetch("/ui/web/login", {
     ...localRequest,
     method: "POST",

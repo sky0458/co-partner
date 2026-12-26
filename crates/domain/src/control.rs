@@ -1,7 +1,7 @@
 //! Durable project and requirement invariants. No SQLx, HTTP, MCP or external I/O.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use co_partner_contracts::native_oauth::*;
+use co_partner_contracts::identity::*;
 use co_partner_contracts::v1::{records::*, *};
 use co_partner_infrastructure::{
     ControlStore, ControlTransaction, SummaryFacts, TrustedDelivery, TrustedEvidence, TrustedGit,
@@ -27,9 +27,8 @@ const UPDATE: &str = "co_partner_requirement_update";
 #[derive(Clone)]
 pub struct ControlDomain {
     store: Arc<dyn ControlStore>,
-    #[cfg(unix)]
-    oauth: Option<Arc<co_partner_infrastructure::OAuthProvider>>,
-    native_oauth: Option<Arc<co_partner_infrastructure::NativeOAuth>>,
+
+    identity: Option<Arc<co_partner_infrastructure::LocalIdentityStore>>,
     git: Option<Arc<dyn TrustedGit>>,
     evidence_manager: Option<Arc<dyn TrustedEvidence>>,
     delivery_manager: Option<Arc<dyn TrustedDelivery>>,
@@ -101,12 +100,13 @@ impl ControlDomain {
                 | Topic::ManageUsers
                 | Topic::ManageClients
                 | Topic::ManageInvites
-                | Topic::ManageGrants
+                | Topic::ManageKeys
+                | Topic::ManageClientInvitations
         ) {
             if q.project.is_some() || q.requirement.is_some() {
                 return Err(invalid("management_query"));
             }
-            let p = self.native_oauth.as_ref().ok_or_else(not_found)?;
+            let p = self.identity.as_ref().ok_or_else(not_found)?;
             let sid = actor.web_session_id.as_deref().ok_or_else(|| {
                 error(
                     ErrorCode::AuthenticationRequired,
@@ -230,21 +230,15 @@ impl ControlDomain {
             evidence_manager: None,
             delivery_manager: None,
             resource_manager: None,
-            #[cfg(unix)]
-            oauth: None,
-            native_oauth: None,
+
+            identity: None,
             scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
             reaper_position: Arc::new(Mutex::new(None)),
         }
     }
 
-    #[cfg(unix)]
-    pub fn with_oauth(mut self, p: Arc<co_partner_infrastructure::OAuthProvider>) -> Self {
-        self.oauth = Some(p);
-        self
-    }
-    pub fn with_native_oauth(mut self, p: Arc<co_partner_infrastructure::NativeOAuth>) -> Self {
-        self.native_oauth = Some(p);
+    pub fn with_identity(mut self, p: Arc<co_partner_infrastructure::LocalIdentityStore>) -> Self {
+        self.identity = Some(p);
         self
     }
     pub async fn web_login(
@@ -252,117 +246,80 @@ impl ControlDomain {
         login: &str,
         password: String,
         prior: Option<&str>,
-    ) -> OAuthResult<co_partner_contracts::web_session::WebLoginResult> {
-        self.native_oauth
+    ) -> IdentityResult<co_partner_contracts::web_session::WebLoginResult> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_login(login, password, prior)
             .await
     }
     pub async fn web_validate(
         &self,
         raw: &str,
-    ) -> OAuthResult<co_partner_contracts::web_session::WebSessionInfo> {
-        self.native_oauth
+    ) -> IdentityResult<co_partner_contracts::web_session::WebSessionInfo> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_validate(raw)
             .await
     }
-    pub async fn web_revoke(&self, raw: &str, sid: &str) -> OAuthResult<bool> {
-        self.native_oauth
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> IdentityResult<bool> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_revoke(raw, sid)
             .await
     }
-    pub async fn web_rotate(&self, raw: &str, password: String) -> OAuthResult<()> {
-        self.native_oauth
+    pub async fn web_rotate(&self, raw: &str, password: String) -> IdentityResult<()> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_rotate(raw, password)
             .await
     }
-    pub fn native_oauth_enabled(&self) -> bool {
-        self.native_oauth.is_some()
+    pub fn identity_enabled(&self) -> bool {
+        self.identity.is_some()
     }
-    pub fn federated_profile(&self) -> Option<FederatedProfile> {
-        if let Some(p) = self.native_oauth.as_ref() {
-            return Some(p.profile().clone());
-        }
-        #[cfg(unix)]
-        {
-            self.oauth.as_ref().map(|v| v.profile().clone())
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+    pub fn site_profile(&self) -> Option<SiteProfile> {
+        self.identity.as_ref().map(|s| s.profile().clone())
     }
-    pub async fn federated_auth(&self, token: &str) -> ControlResult<(AuthContext, i64)> {
-        let denied = || {
-            error(
-                ErrorCode::AuthenticationRequired,
-                "OAuth authorization is inactive, unavailable, or unregistered.",
-            )
-        };
-        if let Some(p) = self.native_oauth.as_ref() {
-            let x = p.validate(token).await.map_err(|_| denied())?;
-            return Ok((
-                AuthContext {
-                    principal_id: x.principal_id,
-                    global_admin: x.global_admin,
-                    request_id: new_id(),
-                    web_session_id: None,
-                },
-                x.expires_at,
-            ));
-        }
-        #[cfg(unix)]
-        {
-            let s = self
-                .oauth
-                .as_ref()
-                .ok_or_else(denied)?
-                .validate(token)
-                .await
-                .map_err(|_| denied())?;
-            let mut tx = self.store.begin_read().await?;
-            let p = tx
-                .principal_by_subject(&s.issuer, &s.subject)
-                .await?
-                .filter(|p| p.enabled && p.kind == s.kind)
-                .ok_or_else(denied)?;
-            tx.commit().await?;
-            Ok((
-                AuthContext {
-                    principal_id: p.id,
-                    request_id: new_id(),
-                    global_admin: s.independently_enrolled_admin && p.kind == "HUMAN",
-                    web_session_id: None,
-                },
-                s.expires_at,
-            ))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = token;
-            Err(denied())
-        }
-    }
-    pub async fn issue_web_setup(&self) -> OAuthResult<String> {
-        self.native_oauth
+    pub async fn key_auth(&self, raw: &str) -> IdentityResult<KeyIdentity> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::AccessDenied)?
+            .verify_key(raw)
+            .await
+    }
+    pub async fn register_access_client(
+        &self,
+        r: ClientRegistration,
+    ) -> IdentityResult<serde_json::Value> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::AccessDenied)?
+            .register_access_client(r)
+            .await
+    }
+    pub async fn first_access_key(&self, r: FirstKeyRequest) -> IdentityResult<serde_json::Value> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::AccessDenied)?
+            .first_access_key(r)
+            .await
+    }
+    pub async fn issue_web_setup(&self) -> IdentityResult<String> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .issue_web_setup()
             .await
     }
     pub async fn web_setup_status(
         &self,
-    ) -> OAuthResult<co_partner_contracts::web_admin::SetupStatus> {
-        self.native_oauth
+    ) -> IdentityResult<co_partner_contracts::web_admin::SetupStatus> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_setup_status()
             .await
     }
@@ -370,17 +327,17 @@ impl ControlDomain {
         &self,
         input: co_partner_contracts::web_admin::WebEnrollment,
         setup: bool,
-    ) -> OAuthResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
-        self.native_oauth
+    ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .web_enroll(input, setup)
             .await
     }
-    pub async fn workbench_identity(&self, token: &str) -> OAuthResult<String> {
-        self.native_oauth
+    pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .workbench_identity(token)
             .await
     }
@@ -388,148 +345,100 @@ impl ControlDomain {
         &self,
         token: &str,
         cmd: co_partner_contracts::web_admin::IdentityEnvelope,
-    ) -> OAuthResult<Value> {
-        self.native_oauth
+    ) -> IdentityResult<Value> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .identity_mutate(token, cmd)
             .await
     }
-    pub async fn oauth_initialize(&self) -> OAuthResult<()> {
-        self.native_oauth
+    pub async fn identity_initialize(&self) -> IdentityResult<()> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .initialize()
             .await
     }
-    pub async fn oauth_owner_preview(&self, id: &str) -> OAuthResult<OwnerBinding> {
-        self.native_oauth
+    pub async fn identity_owner_preview(&self, id: &str) -> IdentityResult<OwnerBinding> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .owner_preview(id)
             .await
     }
-    pub async fn oauth_enroll(
+    pub async fn identity_enroll(
         &self,
         input: LocalNativeAccount,
-    ) -> OAuthResult<NativeEnrollmentReceipt> {
-        self.native_oauth
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .enroll(input)
             .await
     }
-    pub async fn oauth_account_checkpoint(
+    pub async fn identity_account_checkpoint(
         &self,
         login: &str,
-    ) -> OAuthResult<NativeCredentialCheckpoint> {
-        self.native_oauth
+    ) -> IdentityResult<NativeCredentialCheckpoint> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .account_checkpoint(login)
             .await
     }
-    pub async fn oauth_account_preview(
+    pub async fn identity_account_preview(
         &self,
         login: &str,
         recover: bool,
-    ) -> OAuthResult<NativeAccountPreview> {
-        self.native_oauth
+    ) -> IdentityResult<NativeAccountPreview> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .account_preview(login, recover)
             .await
     }
-    pub async fn oauth_rotate_local(
+    pub async fn identity_rotate_local(
         &self,
         input: LocalPasswordChange,
-    ) -> OAuthResult<NativeEnrollmentReceipt> {
-        self.native_oauth
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .rotate_local(input)
             .await
     }
-    pub async fn oauth_change_authenticated(
+    pub async fn identity_change_authenticated(
         &self,
         actor: &AuthContext,
         current: String,
         new: String,
-    ) -> OAuthResult<()> {
-        self.native_oauth
+    ) -> IdentityResult<()> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .change_authenticated(
                 &actor.principal_id,
                 actor
                     .web_session_id
                     .as_deref()
-                    .ok_or(OAuthError::AccessDenied)?,
+                    .ok_or(IdentityError::AccessDenied)?,
                 current,
                 new,
             )
             .await
     }
-    pub async fn oauth_register_client(
-        &self,
-        input: LocalNativeClient,
-    ) -> OAuthResult<Option<String>> {
-        self.native_oauth
+    pub async fn identity_restore_lock(&self) -> IdentityResult<()> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .register_client(input)
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .restore_lock()
             .await
     }
-    pub async fn oauth_reset_grants(&self) -> OAuthResult<()> {
-        self.native_oauth
+    pub async fn identity_disable_login(&self, login: &str) -> IdentityResult<()> {
+        self.identity
             .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .reset_grants()
-            .await
-    }
-    pub async fn oauth_begin(&self, input: AuthorizationRequest) -> OAuthResult<AuthorizationPage> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .begin_authorization(input)
-            .await
-    }
-    pub async fn oauth_decide(
-        &self,
-        input: AuthorizationDecision,
-    ) -> OAuthResult<AuthorizationRedirect> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .decide(input)
-            .await
-    }
-    pub async fn oauth_token(&self, input: TokenRequest) -> OAuthResult<TokenReply> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .token(input)
-            .await
-    }
-    pub async fn oauth_revoke(&self, client: ClientAuthentication, token: &str) -> OAuthResult<()> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .revoke(client, token)
-            .await
-    }
-    pub async fn oauth_disable_login(&self, login: &str) -> OAuthResult<()> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
+            .ok_or(IdentityError::TemporarilyUnavailable)?
             .disable_login(login)
-            .await
-    }
-    pub async fn oauth_disable_client(&self, id: &str) -> OAuthResult<()> {
-        self.native_oauth
-            .as_ref()
-            .ok_or(OAuthError::TemporarilyUnavailable)?
-            .disable_client(id)
             .await
     }
     fn validate_repository_base(
@@ -613,13 +522,12 @@ impl ControlDomain {
     }
 
     async fn native_owner_required(&self, tx: &mut dyn ControlTransaction) -> ControlResult<bool> {
-        Ok(self.native_oauth.as_ref().is_some_and(|n| n.native_only())
-            || tx.web_native_initialized().await?)
+        Ok(self.identity.is_some() || tx.web_native_initialized().await?)
     }
 
     // A concurrently demoted native administrator cannot use a previously
     // authenticated admin flag to cross a later serialized domain write.
-    // Legacy/federated issuers retain their existing independent authority path.
+    // A missing account is never authority in an initialized deployment.
     async fn current_global_admin(
         &self,
         tx: &mut dyn ControlTransaction,
@@ -628,13 +536,11 @@ impl ControlDomain {
         if !actor.global_admin {
             return Ok(false);
         }
-        if let Some(native) = self.native_oauth.as_ref() {
-            if let Some(current) = tx
+        if let Some(native) = self.identity.as_ref() {
+            return Ok(tx
                 .native_admin_current(&actor.principal_id, &native.profile().issuer)
                 .await?
-            {
-                return Ok(current);
-            }
+                == Some(true));
         }
         Ok(true)
     }
@@ -1012,7 +918,7 @@ impl ControlDomain {
             .ok_or_else(|| {
                 error(
                     ErrorCode::AuthenticationRequired,
-                    "Unknown or disabled OAuth subject.",
+                    "Unknown or disabled principal.",
                 )
             })?;
         let actor = AuthContext {

@@ -1212,7 +1212,7 @@ impl ControlTransaction for SqliteControlTransaction {
         admin: bool,
         now: i64,
     ) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_jwt_sessions s JOIN oauth_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE s.id=? AND s.principal_id=? AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND (p.issuer=(SELECT issuer FROM oauth_configuration WHERE singleton=1) OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM oauth_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL))) AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.is_admin=? AND s.revoked_sec IS NULL AND s.created_sec<=? AND s.expires_sec>?)").bind(sid).bind(principal).bind(admin).bind(now).bind(now).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_jwt_sessions s JOIN identity_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE s.id=? AND s.principal_id=? AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND (p.issuer=(SELECT issuer FROM identity_configuration WHERE singleton=1) OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM identity_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL))) AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.is_admin=? AND s.revoked_sec IS NULL AND s.created_sec<=? AND s.expires_sec>?)").bind(sid).bind(principal).bind(admin).bind(now).bind(now).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn revoke_web_sessions(
         &mut self,
@@ -1494,7 +1494,7 @@ impl ControlTransaction for SqliteControlTransaction {
         principal: &str,
         issuer: &str,
     ) -> ControlResult<Option<bool>> {
-        let state:Option<Option<bool>>=sqlx::query_scalar("SELECT CASE WHEN p.issuer=? THEN EXISTS(SELECT 1 FROM oauth_accounts a WHERE a.principal_id=p.id AND a.enabled=1 AND a.is_admin=1 AND a.restore_locked=0) ELSE NULL END FROM principals p WHERE p.id=? AND p.kind='HUMAN' AND p.enabled=1").bind(issuer).bind(principal).fetch_optional(&mut *self.tx).await.map_err(storage)?;
+        let state:Option<Option<bool>>=sqlx::query_scalar("SELECT CASE WHEN p.issuer=? THEN EXISTS(SELECT 1 FROM identity_accounts a WHERE a.principal_id=p.id AND a.enabled=1 AND a.is_admin=1 AND a.restore_locked=0) ELSE NULL END FROM principals p WHERE p.id=? AND p.kind='HUMAN' AND p.enabled=1").bind(issuer).bind(principal).fetch_optional(&mut *self.tx).await.map_err(storage)?;
         Ok(state.flatten())
     }
 
@@ -1503,27 +1503,22 @@ impl ControlTransaction for SqliteControlTransaction {
         administrator: &str,
         target: &str,
     ) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN') AND EXISTS(SELECT 1 FROM principals p WHERE p.id=? AND p.kind IN ('HUMAN','EXECUTOR') AND p.enabled=1) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM project_members n JOIN principals u ON u.id=n.principal_id JOIN oauth_accounts oa ON oa.principal_id=u.id AND oa.enabled=1 AND oa.restore_locked=0 WHERE n.project_id=m.project_id AND n.role='OWNER' AND n.revoked_at_ms IS NULL AND u.enabled=1 AND u.kind='HUMAN' AND u.id<>?)) AND NOT EXISTS(SELECT 1 FROM oauth_accounts a WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND NOT EXISTS(SELECT 1 FROM oauth_accounts n JOIN principals p ON p.id=n.principal_id WHERE n.is_admin=1 AND n.enabled=1 AND n.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND n.principal_id<>?))").bind(administrator).bind(target).bind(target).bind(target).bind(target).bind(target).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN') AND EXISTS(SELECT 1 FROM principals p WHERE p.id=? AND p.kind IN ('HUMAN','EXECUTOR') AND p.enabled=1) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM project_members n JOIN principals u ON u.id=n.principal_id JOIN identity_accounts oa ON oa.principal_id=u.id AND oa.enabled=1 AND oa.restore_locked=0 WHERE n.project_id=m.project_id AND n.role='OWNER' AND n.revoked_at_ms IS NULL AND u.enabled=1 AND u.kind='HUMAN' AND u.id<>?)) AND NOT EXISTS(SELECT 1 FROM identity_accounts a WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND NOT EXISTS(SELECT 1 FROM identity_accounts n JOIN principals p ON p.id=n.principal_id WHERE n.is_admin=1 AND n.enabled=1 AND n.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND n.principal_id<>?))").bind(administrator).bind(target).bind(target).bind(target).bind(target).bind(target).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn web_principal_disable(&mut self, target: &str, now: i64) -> ControlResult<bool> {
         let n=sqlx::query("UPDATE principals SET enabled=0 WHERE id=? AND enabled=1 AND kind IN ('HUMAN','EXECUTOR')").bind(target).execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
         if n != 1 {
             return Ok(false);
         }
-        sqlx::query("UPDATE oauth_accounts SET enabled=0 WHERE principal_id=?")
+        sqlx::query("UPDATE identity_accounts SET enabled=0 WHERE principal_id=?")
             .bind(target)
             .execute(&mut *self.tx)
             .await
             .map_err(storage)?;
-        sqlx::query("UPDATE oauth_clients SET enabled=0 WHERE actor_id=? OR grantor_id=?")
-            .bind(target)
-            .bind(target)
-            .execute(&mut *self.tx)
-            .await
-            .map_err(storage)?;
-        sqlx::query("UPDATE oauth_grants SET revoked_sec=? WHERE revoked_sec IS NULL AND (actor_id=? OR grantor_id=?)").bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
-        sqlx::query("DELETE FROM oauth_pending WHERE client_id IN (SELECT client_id FROM oauth_clients WHERE actor_id=? OR grantor_id=?)").bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
-        sqlx::query("UPDATE oauth_web_invites SET revoked_sec=? WHERE invited_by=? AND revoked_sec IS NULL AND consumed_sec IS NULL").bind(now/1000).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE mcp_clients SET revoked_sec=?,receipt_digest=NULL,receipt_expires_sec=NULL WHERE invitation_id IN(SELECT id FROM mcp_invitations WHERE actor_id=? OR grantor_id=?) AND revoked_sec IS NULL")
+        .bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE mcp_invitations SET revoked_sec=? WHERE (actor_id=? OR grantor_id=?) AND revoked_sec IS NULL").bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE identity_web_invites SET revoked_sec=? WHERE invited_by=? AND revoked_sec IS NULL AND consumed_sec IS NULL").bind(now/1000).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(true)
     }
     async fn web_project_rename(
@@ -1607,7 +1602,7 @@ impl ControlTransaction for SqliteControlTransaction {
             .map_err(storage)
     }
     async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
-        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM oauth_admin_events)+(SELECT count(*) FROM historical_import_batches)+(SELECT count(*) FROM historical_archive_events)+(SELECT count(*) FROM web_jwt_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM identity_admin_events)+(SELECT count(*) FROM historical_import_batches)+(SELECT count(*) FROM historical_archive_events)+(SELECT count(*) FROM web_jwt_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn observe(
         &mut self,
@@ -1941,16 +1936,18 @@ impl ControlTransaction for SqliteControlTransaction {
         Ok(sqlx::query("UPDATE executor_profiles SET engine=?,model_label=?,capabilities_json=?,enabled=?,revision=?,updated_at_ms=? WHERE principal_id=? AND revision=?").bind(&r.engine).bind(&r.model_label).bind(&r.capabilities_json).bind(r.enabled).bind(r.revision).bind(r.updated_at_ms).bind(&r.principal_id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn web_native_initialized(&mut self) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT consumed_sec IS NOT NULL FROM oauth_web_setup WHERE singleton=1")
-            .fetch_one(&mut *self.tx)
-            .await
-            .map_err(storage)
+        sqlx::query_scalar(
+            "SELECT consumed_sec IS NOT NULL FROM identity_web_setup WHERE singleton=1",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)
     }
     async fn native_login_active(&mut self, principal: &str) -> ControlResult<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN oauth_accounts a ON a.principal_id=p.id WHERE p.id=? AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN identity_accounts a ON a.principal_id=p.id WHERE p.id=? AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn count_enabled_native_owners(&mut self, project: &str) -> ControlResult<i64> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id JOIN oauth_accounts a ON a.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id JOIN identity_accounts a ON a.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64> {
         sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN'").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)

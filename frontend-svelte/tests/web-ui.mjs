@@ -310,9 +310,8 @@ try {
       .getAttribute("aria-selected"),
     "true",
   );
-  await p.getByRole("tab", { name: "OAuth 客户端" }).click();
-  await p.getByLabel("独立客户端 ID").fill("synthetic-client");
-  const picker = p.getByRole("combobox", { name: "代理主体" });
+  await p.getByRole("tab", { name: "接入邀请" }).click();
+  const picker = p.getByRole("combobox", { name: "选择已有代理" });
   await picker.click();
   await p.getByRole("option", { name: /Synthetic directory 0/ }).waitFor();
   await picker.press("PageDown");
@@ -321,16 +320,11 @@ try {
   await p.getByRole("option", { name: /Fixture Agent/ }).waitFor();
   await picker.press("ArrowDown");
   await picker.press("Enter");
-  const grantor = p.getByRole("combobox", { name: /授权真人/ });
-  await grantor.fill("Fixture Owner");
-  await p.getByRole("option", { name: /Fixture Owner/ }).click();
-  await p
-    .getByLabel("实际客户端登记的精确回调 URI")
-    .fill("https://example.invalid/oauth/callback");
-  await p.getByRole("button", { name: "登记客户端", exact: true }).click();
+  await p.getByRole("button", { name: "生成邀请链接", exact: true }).click();
   await p.getByText(/操作已提交/).waitFor();
   assert.equal(savedClient.actor_id, actor);
-  assert.equal(savedClient.grantor_id, principal);
+  assert.equal(savedClient.read_only, true);
+  assert.equal(savedClient.action, "inviteClient");
   assert(
     queries.some(
       (q) => q.status === "ENABLED_EXECUTOR" && q.keyword === "Fixture Agent",
@@ -402,7 +396,7 @@ try {
   assert(!requests.some((r) => r.url.includes("/oauth")));
   assert.deepEqual(failures, []);
   console.log(
-    "PASS synthetic Chromium: native login + HttpOnly, refresh, management keyboard tabs, OAuth identity and human search/selection/pagination, explicit history preview and commit, ordinary historical project and evidence, current JWT revocation and cross-tab logout.",
+    "PASS synthetic Chromium: native login + HttpOnly, refresh, management keyboard tabs, client invitation and actor search/selection/pagination, explicit history preview and commit, ordinary historical project and evidence, current JWT revocation and cross-tab logout.",
   );
 } finally {
   await browser?.close();

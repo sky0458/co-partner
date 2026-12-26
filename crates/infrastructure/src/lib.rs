@@ -43,13 +43,12 @@ pub use github_manager::{
 mod resource_manager;
 pub use resource_manager::TrustedResourceManager;
 
-#[cfg(unix)]
-mod oauth_provider;
-#[cfg(unix)]
-pub use oauth_provider::OAuthProvider;
-
 #[cfg(target_os = "linux")]
 pub use git_manager::LocalGitRegistry;
 
-mod native_oauth;
-pub use native_oauth::NativeOAuth;
+mod identity;
+mod password_workers;
+pub use identity::LocalIdentityStore;
+
+#[cfg(unix)]
+mod private_file;

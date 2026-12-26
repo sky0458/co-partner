@@ -8,6 +8,7 @@ export class ReviewFailure extends Error {
 export type Row = { id: string; [key: string]: any };
 export type Meta = {
   admin?: boolean;
+  selectedProjectAvailable?: boolean;
   total?: number;
   attention?: number;
   claimability?: string;
@@ -40,7 +41,8 @@ export type Query = {
     | "manageUsers"
     | "manageClients"
     | "manageInvites"
-    | "manageGrants"
+    | "manageClientInvitations"
+    | "manageKeys"
     | "manageProject"
     | "manageMembers"
     | "manageRequirements"
@@ -246,14 +248,12 @@ export class LiveDesk {
     this.logout();
     if (wasWeb) this.onWebSessionLost?.();
   }
-  private token = "";
   private webCsrf = "";
   private get authenticated() {
-    return !!(this.webCsrf || this.token);
+    return !!this.webCsrf;
   }
   private authHeaders(): Record<string, string> {
     if (this.webCsrf) return { "X-CP-CSRF": this.webCsrf };
-    if (this.token) return { Authorization: "Bearer " + this.token };
     throw new Error("请先登录");
   }
   async web(action: "logout" | "revoke" | "rotate", body: object) {
@@ -429,14 +429,6 @@ export class LiveDesk {
       this.tell(s);
     }
   }
-  login(token: string) {
-    this.logout();
-    this.token = token.trim();
-    if (this.token) {
-      for (const s of this.slots.values()) this.out(s, initial());
-      void this.connect(this.epoch);
-    }
-  }
   loginWeb(csrf: string) {
     this.logout();
     if (!csrf) return;
@@ -466,7 +458,6 @@ export class LiveDesk {
       }
     }
     this.webCsrf = "";
-    this.token = "";
     this.epoch++;
     this.backoff = 0;
     clearTimeout(this.timer);

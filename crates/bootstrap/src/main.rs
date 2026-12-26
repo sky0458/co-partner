@@ -31,36 +31,18 @@ async fn start() -> Result<(), String> {
         .await
         .map_err(|_| "Trusted resource registry generation rejected.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
-    if let Some(raw) = std::env::var_os("CO_PARTNER_NATIVE_OAUTH_ORIGIN") {
+    if let Some(raw) = std::env::var_os("CO_PARTNER_ORIGIN") {
         let origin = raw
             .into_string()
             .map_err(|_| "Invalid native origin encoding.")?;
-        if std::env::var_os("CO_PARTNER_FEDERATED_PROFILE").is_some() {
-            return Err(
-                "Native and external compatibility profiles are mutually exclusive.".into(),
-            );
-        }
-        let native_only = match std::env::var("CO_PARTNER_NATIVE_ONLY").as_deref() {
-            Ok("1") => true,
-            Ok("0") | Err(std::env::VarError::NotPresent) => false,
-            _ => return Err("Invalid native-only mode.".into()),
-        };
-        domain = domain.with_native_oauth(Arc::new(
-            co_partner_infrastructure::NativeOAuth::connect(
+        domain = domain.with_identity(Arc::new(
+            co_partner_infrastructure::LocalIdentityStore::connect(
                 repository.clone(),
                 &origin,
-                invocation.native_oauth_bootstrap,
+                invocation.identity_bootstrap,
             )
             .await
-            .map_err(|_| "Native OAuth origin/init rejected.")?
-            .with_native_only(native_only),
-        ));
-    }
-    #[cfg(unix)]
-    if let Some(file) = std::env::var_os("CO_PARTNER_FEDERATED_PROFILE") {
-        domain = domain.with_oauth(Arc::new(
-            co_partner_infrastructure::OAuthProvider::load(std::path::Path::new(&file))
-                .map_err(|_| "Invalid trusted OAuth federation profile.")?,
+            .map_err(|_| "Local identity origin/init rejected.")?,
         ));
     }
     if let Some((url, checkout)) = invocation.trusted_git.as_ref() {

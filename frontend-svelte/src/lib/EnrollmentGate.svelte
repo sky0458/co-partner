@@ -16,7 +16,7 @@
     notice = "";
     busy = true;
     try {
-      const s = await signInWeb(login.trim(), password, csrf);
+      const s = await signInWeb(login.trim(), password);
       onSession(s);
     } catch (e) {
       notice = e instanceof Error ? e.message : "登录失败";

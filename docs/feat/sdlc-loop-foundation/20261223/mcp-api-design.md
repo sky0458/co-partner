@@ -10,11 +10,11 @@ Co-Partner 是需求、计划、执行、验证、独立审查与交付的持久
 
 ## 2. MCP 协议与通用约定
 
-- 以官方 MCP 标准 Streamable HTTP 单端点 `/mcp` 为主要部署方式；支持初始化与版本/能力协商、tools/list、tools/call、标准 JSON-RPC 错误；本机 stdio 作为可选 transport。协议和 rmcp 版本在实施时依据 SDK 实际互操作测试锁定，不硬编码尚不兼容的版本。
+- 以官方 MCP 标准 Streamable HTTP 单端点 `/mcp` 为主要部署方式；支持初始化与版本/能力协商、tools/list、tools/call、标准 JSON-RPC 错误；生产构建不开放本地 stdio；仅隔离资格测试构建包含该 fixture。协议和 rmcp 版本在实施时依据 SDK 实际互操作测试锁定，不硬编码尚不兼容的版本。
 - 所有工具前缀统一 `co_partner_`，下文表格省略此前缀；例如 `co_partner_requirement_create`。业务 API v1 独立于 MCP 协议版本。tools/list 返回稳定的名称、description、inputSchema、outputSchema 与保守的 readOnlyHint/destructiveHint/idempotentHint；annotation 不是授权依据。
 - 采用封闭 JSON Object schema（additionalProperties: false），显式 required、枚举、长度、数量限制、格式；Rust serde 类型与 JSON Schema 从同一契约实现，schema snapshot 作为 CI 门禁。输出统一 structuredContent，兼顾旧客户端提供其 JSON 文本；不依赖 MCP Tasks 扩展。暂不提供 prompts/resources：工具查询即能满足首版，后续增加只读资源 URI 不改变现有工具。长时任务由业务 execution 持久化。
 - JSON-RPC id、MCP session id、业务 idempotency_key 与 execution_id 完全不同。调用被取消、HTTP 断开或 MCP 会话结束，不等于撤销已提交业务事务或停止外部执行。
-- HTTP 生产认证遵循 MCP Authorization 及 OAuth/OIDC 实际部署支持；使用受信任 issuer、audience、expiry 和 scope 校验。OAuth 客户端可发现授权服务器元数据；服务在部署前完成真实客户端互操作。stdio 仅从安全环境注入身份凭证；本地测试也不能使用客户端可伪造的 actor_id。服务端解析身份、项目授权、角色。不得传递用户 OAuth token 给第三方执行器。
+- MCP 机器对接只有一种：HTTPS 下以 Authorization: Bearer 传递已登记客户端的访问密钥。不接收浏览器 JWT、Basic 或旧机器令牌。身份和角色由服务端关联；详见[接入与切换指南](../../../access-keys.zh-CN.md)。
 - 请求体默认 1 MiB，单个需求正文 256 KiB，单项说明 64 KiB，验收标准最多 100 条，每条最多 4 KiB；Plan 最多 100 个节点，最多 1,000 条边，证据 URL/路径与报告摘要有上限。大日志/附件只保存元数据和授权受控的引用/摘要，不开放任意文件读写。
 - UUID 由服务器生成，API 使用规范小写 UUID 字符串；用户可给 external_ref（项目内唯一，非全局身份）。正整数 revision/version/fence/seq 在 JSON 使用规范十进制字符串，避免 JS 53 位整数精度损失；DB 使用有符号 64 位整数，溢出拒绝。时间为服务端 RFC3339 UTC（毫秒），数据库为 UTC epoch milliseconds。
 - 所有项目内工具显式 project_id；所有写指令必须携带 idempotency_key（UUID 或 16–128 字符随机值）。改现有聚合传 expected_revision（表中 R）；claim 用原子选取与 fence；heartbeat/report/review_submit 用 E（执行证明）而非 aggregate revision；不能用任意 set_status。每次新的业务意图用新 key；网络重试原 key + 原参数。修改已确认 key 的参数返回 IDEMPOTENCY_CONFLICT。

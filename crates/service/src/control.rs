@@ -1,5 +1,5 @@
 //! Application use-case entry points, delegating behavior to Domain only.
-use co_partner_contracts::native_oauth::*;
+use co_partner_contracts::identity::*;
 use co_partner_contracts::v1::*;
 use co_partner_domain::ControlDomain;
 
@@ -60,47 +60,47 @@ impl ControlService {
         login: &str,
         password: String,
         prior: Option<&str>,
-    ) -> OAuthResult<co_partner_contracts::web_session::WebLoginResult> {
+    ) -> IdentityResult<co_partner_contracts::web_session::WebLoginResult> {
         self.domain.web_login(login, password, prior).await
     }
     pub async fn web_validate(
         &self,
         raw: &str,
-    ) -> OAuthResult<co_partner_contracts::web_session::WebSessionInfo> {
+    ) -> IdentityResult<co_partner_contracts::web_session::WebSessionInfo> {
         self.domain.web_validate(raw).await
     }
-    pub async fn web_revoke(&self, raw: &str, sid: &str) -> OAuthResult<bool> {
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> IdentityResult<bool> {
         self.domain.web_revoke(raw, sid).await
     }
-    pub async fn web_rotate(&self, raw: &str, password: String) -> OAuthResult<()> {
+    pub async fn web_rotate(&self, raw: &str, password: String) -> IdentityResult<()> {
         self.domain.web_rotate(raw, password).await
     }
-    pub fn native_oauth_enabled(&self) -> bool {
-        self.domain.native_oauth_enabled()
+    pub fn identity_enabled(&self) -> bool {
+        self.domain.identity_enabled()
     }
-    pub async fn issue_web_setup(&self) -> OAuthResult<String> {
+    pub async fn issue_web_setup(&self) -> IdentityResult<String> {
         self.domain.issue_web_setup().await
     }
     pub async fn web_setup_status(
         &self,
-    ) -> OAuthResult<co_partner_contracts::web_admin::SetupStatus> {
+    ) -> IdentityResult<co_partner_contracts::web_admin::SetupStatus> {
         self.domain.web_setup_status().await
     }
     pub async fn web_enroll(
         &self,
         input: co_partner_contracts::web_admin::WebEnrollment,
         setup: bool,
-    ) -> OAuthResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+    ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
         self.domain.web_enroll(input, setup).await
     }
-    pub async fn workbench_identity(&self, token: &str) -> OAuthResult<String> {
+    pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {
         self.domain.workbench_identity(token).await
     }
     pub async fn identity_mutate(
         &self,
         token: &str,
         cmd: co_partner_contracts::web_admin::IdentityEnvelope,
-    ) -> OAuthResult<serde_json::Value> {
+    ) -> IdentityResult<serde_json::Value> {
         self.domain.identity_mutate(token, cmd).await
     }
     pub async fn history_preview(
@@ -165,76 +165,52 @@ impl ControlService {
             EvidenceAttest(v) => result!(evidence_attest, v),
         }
     }
-    pub async fn oauth_initialize(&self) -> OAuthResult<()> {
-        self.domain.oauth_initialize().await
+    pub async fn identity_initialize(&self) -> IdentityResult<()> {
+        self.domain.identity_initialize().await
     }
-    pub async fn oauth_owner_preview(&self, id: &str) -> OAuthResult<OwnerBinding> {
-        self.domain.oauth_owner_preview(id).await
+    pub async fn identity_owner_preview(&self, id: &str) -> IdentityResult<OwnerBinding> {
+        self.domain.identity_owner_preview(id).await
     }
-    pub async fn oauth_enroll(
+    pub async fn identity_enroll(
         &self,
         input: LocalNativeAccount,
-    ) -> OAuthResult<NativeEnrollmentReceipt> {
-        self.domain.oauth_enroll(input).await
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.domain.identity_enroll(input).await
     }
-    pub async fn oauth_account_checkpoint(
+    pub async fn identity_account_checkpoint(
         &self,
         login: &str,
-    ) -> OAuthResult<NativeCredentialCheckpoint> {
-        self.domain.oauth_account_checkpoint(login).await
+    ) -> IdentityResult<NativeCredentialCheckpoint> {
+        self.domain.identity_account_checkpoint(login).await
     }
-    pub async fn oauth_account_preview(
+    pub async fn identity_account_preview(
         &self,
         login: &str,
         recover: bool,
-    ) -> OAuthResult<NativeAccountPreview> {
-        self.domain.oauth_account_preview(login, recover).await
+    ) -> IdentityResult<NativeAccountPreview> {
+        self.domain.identity_account_preview(login, recover).await
     }
-    pub async fn oauth_rotate_local(
+    pub async fn identity_rotate_local(
         &self,
         input: LocalPasswordChange,
-    ) -> OAuthResult<NativeEnrollmentReceipt> {
-        self.domain.oauth_rotate_local(input).await
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.domain.identity_rotate_local(input).await
     }
-    pub async fn oauth_change_authenticated(
+    pub async fn identity_change_authenticated(
         &self,
         actor: &AuthContext,
         current: String,
         new: String,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         self.domain
-            .oauth_change_authenticated(actor, current, new)
+            .identity_change_authenticated(actor, current, new)
             .await
     }
-    pub async fn oauth_register_client(
-        &self,
-        input: LocalNativeClient,
-    ) -> OAuthResult<Option<String>> {
-        self.domain.oauth_register_client(input).await
+    pub async fn identity_restore_lock(&self) -> IdentityResult<()> {
+        self.domain.identity_restore_lock().await
     }
-    pub async fn oauth_reset_grants(&self) -> OAuthResult<()> {
-        self.domain.oauth_reset_grants().await
-    }
-    pub async fn oauth_begin(&self, input: AuthorizationRequest) -> OAuthResult<AuthorizationPage> {
-        self.domain.oauth_begin(input).await
-    }
-    pub async fn oauth_decide(
-        &self,
-        input: AuthorizationDecision,
-    ) -> OAuthResult<AuthorizationRedirect> {
-        self.domain.oauth_decide(input).await
-    }
-    pub async fn oauth_token(&self, input: TokenRequest) -> OAuthResult<TokenReply> {
-        self.domain.oauth_token(input).await
-    }
-    pub async fn oauth_revoke(&self, client: ClientAuthentication, token: &str) -> OAuthResult<()> {
-        self.domain.oauth_revoke(client, token).await
-    }
-    pub async fn oauth_disable_login(&self, login: &str) -> OAuthResult<()> {
-        self.domain.oauth_disable_login(login).await
-    }
-    pub async fn oauth_disable_client(&self, id: &str) -> OAuthResult<()> {
-        self.domain.oauth_disable_client(id).await
+    pub async fn identity_disable_login(&self, login: &str) -> IdentityResult<()> {
+        self.domain.identity_disable_login(login).await
     }
     pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
         self.domain.provision_local_human(human).await
@@ -259,11 +235,20 @@ impl ControlService {
     pub async fn reap_expired(&self) -> ControlResult<(usize, usize)> {
         self.domain.reap_expired().await
     }
-    pub fn federated_profile(&self) -> Option<FederatedProfile> {
-        self.domain.federated_profile()
+    pub async fn key_auth(&self, raw: &str) -> IdentityResult<KeyIdentity> {
+        self.domain.key_auth(raw).await
     }
-    pub async fn federated_auth(&self, token: &str) -> ControlResult<(AuthContext, i64)> {
-        self.domain.federated_auth(token).await
+    pub async fn register_access_client(
+        &self,
+        r: ClientRegistration,
+    ) -> IdentityResult<serde_json::Value> {
+        self.domain.register_access_client(r).await
+    }
+    pub async fn first_access_key(&self, r: FirstKeyRequest) -> IdentityResult<serde_json::Value> {
+        self.domain.first_access_key(r).await
+    }
+    pub fn site_profile(&self) -> Option<SiteProfile> {
+        self.domain.site_profile()
     }
     pub async fn authenticate_remote_subject(
         &self,

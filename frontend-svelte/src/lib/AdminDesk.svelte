@@ -23,7 +23,8 @@
     | "users"
     | "invites"
     | "clients"
-    | "grants"
+    | "keys"
+    | "clientInvites"
     | "reconcile"
     | "decisions"
     | "sessions"
@@ -123,12 +124,21 @@
     caps = $state("develop"),
     profileRevision = $state<string | null>(null),
     profileEnabled = $state(true);
-  let clientId = $state(""),
-    clientActor = $state(""),
-    grantor = $state(""),
+  let clientActor = $state(""),
     rotatePassword = $state(""),
-    clientType = $state("PUBLIC"),
-    redirect = $state("");
+    readOnly = $state(true),
+    keyName = $state(""),
+    validity = $state("90"),
+    forClient = $state("");
+  // A confirmed command may arrive before the next WebSocket snapshot. Never
+  // re-enable actions on the superseded public ID in this interval.
+  let retiredKeys = $state<Record<string, "revoked" | "deleted">>({});
+  const expiry = () =>
+    validity === "never"
+      ? null
+      : Math.floor(Date.now() / 1000) + Number(validity) * 86400;
+  const moment = (v: number | null) =>
+    v ? new Date(v * 1000).toLocaleString() : "—";
   const labels: Record<Tab, string> = {
     history: "历史补录",
     sessions: "Web 会话",
@@ -137,8 +147,9 @@
     requirements: "需求",
     users: "用户与代理",
     invites: "邀请",
-    clients: "OAuth 客户端",
-    grants: "授权会话",
+    clients: "接入客户端",
+    clientInvites: "接入邀请",
+    keys: "访问密钥",
     reconcile: "停止对账",
     decisions: "待决策",
   };
@@ -173,7 +184,8 @@
       users: "manageUsers",
       invites: "manageInvites",
       clients: "manageClients",
-      grants: "manageGrants",
+      keys: "manageKeys",
+      clientInvites: "manageClientInvitations",
       reconcile: "manageReconcile",
       decisions: "manageDecisions",
     };
@@ -236,7 +248,8 @@
     detail = initial();
     rotatePassword = "";
     clientActor = "";
-    grantor = "";
+    forClient = "";
+    keyName = "";
     tab = t;
     page = 0;
     notice = "";
@@ -320,15 +333,30 @@
     try {
       const v = await desk.manage(kind, pending!.body);
       pending = null;
+      if (
+        kind === "identity" &&
+        ["rotateKey", "revokeKey", "deleteKey"].includes(action) &&
+        typeof input.id === "string"
+      )
+        retiredKeys = {
+          ...retiredKeys,
+          [input.id]: action === "deleteKey" ? "deleted" : "revoked",
+        };
       notice = v.secretAlreadyShown
         ? "操作已完成。一次性秘密此前已显示，丢失时请撤销并重新登记。"
         : "操作已提交，以下列表通过实时连接回读。";
       if (v.invitation_code)
         secret = { label: "本人登记邀请（24小时）", value: v.invitation_code };
-      if (v.client_secret)
+      if (v.access_key)
         secret = {
-          label: "客户端秘密（仅本次显示）",
-          value: v.client_secret,
+          label: "访问密钥 · 只显示一次",
+          value: v.access_key,
+          client: true,
+        };
+      if (v.invitation_url)
+        secret = {
+          label: "单次邀请链接 · 15 分钟内有效",
+          value: v.invitation_url,
           client: true,
         };
       if (action === "projectCreate") chooseProject(v.project.id);
@@ -361,10 +389,10 @@
     if (!receipt?.client) return;
     try {
       await navigator.clipboard.writeText(receipt.value);
-      if (secret === receipt) notice = "客户端密钥已复制";
+      if (secret === receipt) notice = "已复制";
     } catch {
       if (secret === receipt)
-        notice = "未能访问剪贴板，请手动复制当前仅本次显示的密钥。";
+        notice = "未能访问剪贴板，请手动复制当前仅本次显示的内容。";
     }
   }
   function business(action: string, input: Record<string, unknown>) {
@@ -521,7 +549,8 @@
     "users",
     "invites",
     "clients",
-    "grants",
+    "clientInvites",
+    "keys",
     "history",
   ];
   let tabs = $derived([
@@ -635,7 +664,7 @@
           <p>只显示一次，请私下安全保存或交付给目标本人，禁止公开。</p>
           <output class="secret-output">{secret.value}</output>
           {#if secret.client}<button type="button" onclick={copyClientSecret}
-              >复制客户端密钥</button
+              >复制</button
             >{/if}
           <button onclick={() => (secret = null)}>我已保存</button>
         </div>{/if}
@@ -1055,7 +1084,7 @@
                   disabled={busy}
                   onclick={() =>
                     confirmAction(
-                      "永久停用该主体，撤销相关 OAuth 授权和有效执行资格，历史保留？",
+                      "永久停用该主体？相关登录或客户端访问及执行资格将失效，历史记录保留。",
                       () =>
                         business("principalDisable", {
                           principal_id: row.id,
@@ -1067,8 +1096,8 @@
                     onclick={() =>
                       confirmAction(
                         row.admin
-                          ? "撤销该真人的全局管理员资格？其旧个人OAuth授权将撤销。"
-                          : "授予该真人全局管理员资格？本人须重新明确授权管理员scope。",
+                          ? "撤销该用户的全局管理员资格？其网页登录会话和发出但未使用的邀请将失效。"
+                          : "授予该用户全局管理员资格？该用户需重新登录，现有项目角色不会改变。",
                         () =>
                           identity("setAdministrator", {
                             id: row.id,
@@ -1135,66 +1164,168 @@
                 >{/if}
             </article>{/each}
         </div>
-      {:else if tab === "clients" && admin}
+      {:else if tab === "clientInvites" && admin}
         <form
           class="admin-form"
           onsubmit={(e) => {
             e.preventDefault();
-            if (!clientActor) return;
-            identity("registerClient", {
-              client_id: clientId,
-              grantor_id: clientType === "SERVICE" ? null : grantor || null,
-              actor_id: clientActor,
-              client_type: clientType,
-              redirect_uri: clientType === "SERVICE" ? null : redirect,
-            });
+            if (clientActor)
+              identity("inviteClient", {
+                actor_id: clientActor,
+                read_only: readOnly,
+              });
           }}
         >
-          <label>独立客户端 ID<input bind:value={clientId} required /></label>
           <PrincipalPicker
             {desk}
             kind="EXECUTOR"
-            label="代理主体"
+            label="选择已有代理"
             bind:value={clientActor}
           />
           <label
-            >客户端类型<select bind:value={clientType}
-              ><option>PUBLIC</option><option>CONFIDENTIAL</option><option
-                >SERVICE</option
+            >权限上限<select bind:value={readOnly}
+              ><option value={true}>只读</option><option value={false}
+                >沿用该代理现有项目权限</option
               ></select
             ></label
-          >{#if clientType !== "SERVICE"}<PrincipalPicker
-              {desk}
-              kind="HUMAN"
-              label="授权真人（可选）"
-              bind:value={grantor}
-            /><label
-              >实际客户端登记的精确回调 URI<input
-                bind:value={redirect}
-                required
-              /></label
-            >{/if}
+          >
           <p>
-            PUBLIC/CONFIDENTIAL 登录时由实际本人同意；SERVICE
-            仅已注册独立执行器身份。不会继承管理员或 OWNER 权限。
+            链接仅可登记一个客户端，15
+            分钟后过期。打开预览不会消耗邀请；完成登记后即失效。
           </p>
           <Button type="submit" disabled={busy || !clientActor}
-            >登记客户端</Button
+            >生成邀请链接</Button
           >
         </form>
         <div class="admin-list">
           {#each list.rows as row (row.id)}<article>
-              <b>{row.label} · {row.type}</b><small
-                >{row.redirect ?? "机器凭据"} · {row.enabled
-                  ? "启用"
-                  : "撤销"}</small
-              >{#if row.enabled && row.type !== "WORKBENCH"}<button
+              <b>{row.label}</b><small
+                >{row.readOnly ? "只读" : "代理已有权限"} · {row.consumed
+                  ? "已登记"
+                  : row.revoked
+                    ? "已撤销"
+                    : "有效期至 " + moment(row.expires)}</small
+              >{#if !row.consumed && !row.revoked && row.expires > Date.now() / 1000}<button
+                  disabled={busy}
                   onclick={() =>
-                    confirmAction(
-                      "撤销这个客户端及其全部授权？更新回调需登记新的客户端 ID。",
-                      () => identity("disableClient", { id: row.id }),
+                    confirmAction("撤销这个尚未使用的邀请？", () =>
+                      identity("revokeClientInvitation", { id: row.id }),
+                    )}>撤销邀请</button
+                >{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "clients" && admin}
+        <button type="button" onclick={() => switchTab("clientInvites")}
+          >邀请客户端</button
+        >
+        <div class="admin-list">
+          {#each list.rows as row (row.id)}<article>
+              <b>{row.label}</b><small
+                >{row.actorLabel} · {row.version || "未注明版本"} · {row.readOnly
+                  ? "只读"
+                  : "代理已有权限"} · {row.enabled ? "已登记" : "已撤销"}</small
+              >
+              {#if row.enabled}<button
+                  onclick={() => {
+                    forClient = row.id;
+                    keyName = "";
+                  }}>新增密钥</button
+                ><button
+                  disabled={busy}
+                  onclick={() =>
+                    confirmAction("撤销该客户端？其全部密钥将立即失效。", () =>
+                      identity("disableClient", { id: row.id }),
                     )}>撤销客户端</button
                 >{/if}
+              {#if forClient === row.id && row.enabled}<form
+                  class="admin-form"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    identity("createKey", {
+                      client_id: row.id,
+                      label: keyName.trim(),
+                      expires_sec: expiry(),
+                    });
+                    forClient = "";
+                  }}
+                >
+                  <label
+                    >密钥名称<input
+                      bind:value={keyName}
+                      maxlength="96"
+                      placeholder="例如：Muse 工作台"
+                      required
+                    /></label
+                  >
+                  <label
+                    >有效期<select bind:value={validity}
+                      ><option value="30">30 天</option><option value="90"
+                        >90 天</option
+                      ><option value="365">1 年</option><option value="never"
+                        >长期有效</option
+                      ></select
+                    ></label
+                  >
+                  <button type="submit" disabled={busy || !keyName.trim()}
+                    >生成</button
+                  ><button type="button" onclick={() => (forClient = "")}
+                    >取消</button
+                  >
+                </form>{/if}
+            </article>{/each}
+        </div>
+      {:else if tab === "keys" && admin}
+        <div class="admin-list">
+          {#each list.rows.filter((r) => retiredKeys[r.id] !== "deleted") as row (row.id)}<article
+              data-key-id={row.id}
+            >
+              <b>{row.label}</b><small
+                >{row.clientLabel} · ID {row.id.slice(0, 8)} · {row.revoked ||
+                retiredKeys[row.id] === "revoked"
+                  ? "已废弃"
+                  : row.expires && row.expires <= Date.now() / 1000
+                    ? "已到期"
+                    : "有效"} · 到期：{row.expires
+                  ? moment(row.expires)
+                  : "长期"} · 最后使用：{moment(row.lastUsed)}</small
+              >
+              {#if !row.revoked && !retiredKeys[row.id]}<button
+                  disabled={busy ||
+                    (row.expires && row.expires <= Date.now() / 1000)}
+                  onclick={() =>
+                    confirmAction(
+                      "立即轮换？旧密钥将失效，新密钥只显示一次。",
+                      () =>
+                        identity("rotateKey", {
+                          client_id: row.clientId,
+                          id: row.id,
+                          label: row.label,
+                          expires_sec: row.expires,
+                        }),
+                    )}>轮换密钥</button
+                >
+                <button
+                  disabled={busy}
+                  onclick={() =>
+                    confirmAction("废弃该密钥？以后不能恢复。", () =>
+                      identity("revokeKey", {
+                        client_id: row.clientId,
+                        id: row.id,
+                      }),
+                    )}>废弃</button
+                >{/if}
+              <button
+                disabled={busy}
+                onclick={() =>
+                  confirmAction(
+                    "永久删除此密钥？访问将失效，审计记录保留。",
+                    () =>
+                      identity("deleteKey", {
+                        client_id: row.clientId,
+                        id: row.id,
+                      }),
+                  )}>删除</button
+              >
             </article>{/each}
         </div>
       {:else if tab === "history" && admin}<HistoryDesk
@@ -1252,22 +1383,6 @@
               ><button type="submit" disabled={busy}>轮换 Web 签名密钥</button>
             </form>
           </details>{/if}
-      {:else if tab === "grants" && admin}
-        <div class="admin-list">
-          {#each list.rows as row (row.id)}<article>
-              <b>{row.label}</b><small
-                >{row.actor} · {row.scope} · {row.revoked
-                  ? "已撤销"
-                  : "授权记录"}</small
-              >{#if !row.revoked}<button
-                  onclick={() =>
-                    confirmAction(
-                      "撤销该独立授权家族？该会话的访问及续期立即失效。",
-                      () => identity("revokeGrant", { id: row.id }),
-                    )}>撤销授权</button
-                >{/if}
-            </article>{/each}
-        </div>
       {/if}
       {#if tab !== "projects" && tab !== "history"}<footer
           class="admin-actions"

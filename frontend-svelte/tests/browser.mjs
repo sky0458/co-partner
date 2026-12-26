@@ -3,7 +3,7 @@ import { createServer } from "node:https";
 import http from "node:http";
 import net from "node:net";
 import { readFileSync } from "node:fs";
-import { chromium } from "@playwright/test";
+import { chromium, request } from "@playwright/test";
 const cfg = JSON.parse(readFileSync(0, "utf8"));
 const proxy = createServer(
   { key: readFileSync(cfg.key), cert: readFileSync(cfg.cert) },
@@ -67,6 +67,95 @@ try {
   const context = await b.newContext({
     viewport: { width: 1360, height: 860 },
   });
+  // A browser profile can have one current HttpOnly login, never a machine key.
+  // Independent authenticated profiles model different humans; separate real API
+  // sessions issue keys and apply role changes without replacing a UI cookie.
+  async function apiLogin(who) {
+    const http = await request.newContext({ baseURL: cfg.origin });
+    const st = await (await http.get("/ui/web/status")).json();
+    const { login, password } = cfg.users[who];
+    const r = await http.post("/ui/web/login", {
+      headers: { Origin: cfg.origin, "X-CP-CSRF": st.csrf },
+      data: { login, password, csrf: st.csrf },
+    });
+    assert.equal(r.status(), 200);
+    return {
+      http,
+      headers: {
+        Origin: cfg.origin,
+        "X-CP-CSRF": (await r.json()).session.csrf,
+      },
+    };
+  }
+  const api = {};
+  for (const who of ["admin", "owner", "stress"])
+    api[who] = await apiLogin(who);
+  const keys = {};
+  for (const [who, actor_id] of Object.entries(cfg.actors)) {
+    const { http, headers } = api.admin;
+    const i = await http.post("/ui/manage/identity", {
+      headers,
+      data: {
+        operation_id: crypto.randomUUID(),
+        command: { action: "inviteClient", actor_id, read_only: false },
+      },
+    });
+    assert.equal(i.status(), 200);
+    const invite = new URL((await i.json()).invitation_url).hash.slice(
+      "#invite=".length,
+    );
+    const r = await http.post("/api/clients/register", {
+      data: {
+        invitation: invite,
+        name: "browser-qualification-" + who,
+        version: "test",
+      },
+    });
+    assert.equal(r.status(), 201);
+    keys[who] = (await r.json()).key.access_key;
+  }
+  async function enter(p, who) {
+    const u = cfg.users[who];
+    await p.getByLabel("登录名", { exact: true }).fill(u.login);
+    await p.getByLabel("密码", { exact: true }).fill(u.password);
+    const [loginResult] = await Promise.all([
+      p.waitForResponse(
+        (r) =>
+          new URL(r.url()).pathname === "/ui/web/login" &&
+          r.request().method() === "POST",
+      ),
+      p.getByRole("button", { name: "登录", exact: true }).click(),
+    ]);
+    assert.equal(
+      loginResult.status(),
+      200,
+      "real Web login failed for isolated " + who,
+    );
+  }
+  async function separate() {
+    return await (
+      await b.newContext({ viewport: { width: 1360, height: 860 } })
+    ).newPage();
+  }
+  function session(p, attempt = crypto.randomUUID(), method = "POST") {
+    return p.evaluate(
+      async ({ attempt, method }) => {
+        const st = await (await fetch("/ui/web/status")).json();
+        const r = await fetch("/ui/session", {
+          method,
+          headers: {
+            "X-CP-CSRF": st.session?.csrf || st.csrf,
+            "X-Co-Partner-Attempt": attempt,
+          },
+        });
+        return {
+          status: r.status,
+          data: r.status === 201 ? await r.json() : null,
+        };
+      },
+      { attempt, method },
+    );
+  }
   const page = await context.newPage();
   page.setDefaultTimeout(6500);
   await page.addInitScript(() => {
@@ -104,8 +193,7 @@ try {
     });
   });
   await page.goto(cfg.origin);
-  await page.getByLabel("访问令牌").fill(cfg.owner);
-  await page.getByRole("button", { name: "连接", exact: true }).click();
+  await enter(page, cfg.owner);
   await page.getByRole("button", { name: "Visible A", exact: true }).waitFor();
   assert.equal(
     await page.getByText("Other workspace", { exact: true }).count(),
@@ -142,9 +230,18 @@ try {
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   // New business record comes in through the existing authenticated HTTP MCP boundary, never the UI socket.
   async function ownerRpc(name, args, authToken = cfg.owner, rpcPage = page) {
+    if (name === "co_partner_project_member_set") {
+      const { http, headers } = api[authToken];
+      const r = await http.post("/ui/manage/business", {
+        headers,
+        data: { action: "memberSet", input: args },
+      });
+      assert.equal(r.status(), 200);
+      return await r.json();
+    }
     const r = await rpcPage.request.post(cfg.origin + "/mcp", {
       headers: {
-        Authorization: "Bearer " + authToken,
+        Authorization: "Bearer " + keys[authToken],
         Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2025-11-25",
       },
@@ -255,146 +352,102 @@ try {
   );
   await page.keyboard.press("Escape");
 
-  // Both tabs intentionally share the same Chromium cookie jar. Each uses its own login;
-  // hold the older exchange across logout and a new login without weakening real TLS.
-  const tab = await page.context().newPage();
+  // A shared profile cannot hold two simultaneous Web logins. A cross-tab logout
+  // revokes the old session; a delayed outgoing WS proof cannot restore it.
+  const tab = await separate();
   tab.setDefaultTimeout(6500);
-  await tab.addInitScript(() => {
-    const actual = window.fetch;
-    let hold = true;
-    window.fetch = async (input, init) => {
-      const result = await actual(input, init);
-      if (hold && input === "/ui/session" && init?.method === "POST") {
-        hold = false;
-        window.__firstExchange = true;
-        await new Promise((resolve) => {
-          window.__releaseFirstExchange = resolve;
-        });
-      }
-      return result;
-    };
-  });
   await tab.goto(cfg.origin);
-  await tab.getByLabel("访问令牌").fill(cfg.owner);
-  await tab.getByRole("button", { name: "连接", exact: true }).click();
-  await tab.waitForFunction(() => window.__firstExchange === true);
-  await tab.getByRole("button", { name: "退出", exact: true }).click();
-  await tab.getByLabel("访问令牌").fill(cfg.other);
-  await tab.getByRole("button", { name: "连接", exact: true }).click();
-  await tab
+  await tab.addInitScript(() => {});
+  await enter(tab, cfg.owner);
+  await tab.getByRole("button", { name: "Visible A", exact: true }).waitFor();
+  const sibling = await tab.context().newPage();
+  await sibling.goto(cfg.origin);
+  await sibling
+    .getByRole("button", { name: "Visible A", exact: true })
+    .waitFor();
+  const retired = await session(tab);
+  assert.equal(retired.status, 201);
+  await sibling.getByRole("button", { name: "退出", exact: true }).click();
+  await enter(sibling, cfg.other);
+  await sibling
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
-  await tab.evaluate(() => window.__releaseFirstExchange());
-  await tab.waitForTimeout(150);
-  assert.equal(await tab.getByText("Visible A", { exact: true }).count(), 0);
+  async function dial(p, ticket) {
+    return p.evaluate(DIAL, ticket);
+  }
+  const DIAL = ({ attempt, proof }) =>
+    new Promise((resolve, reject) => {
+      const u = new URL("/observe", location.href);
+      u.protocol = "wss:";
+      const s = new WebSocket(u, [
+        "co-partner.observe.v1",
+        "cp-attempt." + attempt,
+        "cp-proof." + proof,
+      ]);
+      const timeout = setTimeout(() => {
+        s.close();
+        reject(Error("ticket test timeout"));
+      }, 4000);
+      s.onopen = () => {
+        if (s.protocol !== "co-partner.observe.v1") {
+          clearTimeout(timeout);
+          s.close();
+          reject(Error("proof echoed"));
+          return;
+        }
+        s.send(
+          JSON.stringify({
+            op: "subscribe",
+            id: "scope",
+            request: "scope",
+            query: { topic: "projects", limit: 100 },
+          }),
+        );
+      };
+      s.onmessage = (ev) => {
+        const f = JSON.parse(ev.data);
+        if (f.type !== "snapshot") return;
+        clearTimeout(timeout);
+        resolve(f.rows.map((r) => r.label));
+        s.close();
+      };
+      s.onclose = () => {
+        clearTimeout(timeout);
+        resolve(null);
+      };
+    });
+  assert.equal(await dial(sibling, retired.data), null);
+  assert.equal(
+    await sibling.getByText("Visible A", { exact: true }).count(),
+    0,
+  );
   assert.equal(
     await page.getByText("Other workspace", { exact: true }).count(),
     0,
   );
-  await tab.close();
-
-  // Real browser WS connections from two separately minted attempts in the same context:
-  // await both POSTs before connecting either. This exercises interleaving, expiry bindings,
-  // successful upgrade protocol selection, and reusing a consumed or cancelled proof.
-  const proofResult = await page.evaluate(
-    async ({ owner, other }) => {
-      const mint = async (
-        token,
-        attempt = crypto.randomUUID(),
-        method = "POST",
-      ) => {
-        const response = await fetch("/ui/session", {
-          method,
-          headers: {
-            Authorization: "Bearer " + token,
-            "X-Co-Partner-Attempt": attempt,
-          },
-          cache: "no-store",
-        });
-        return {
-          status: response.status,
-          data: response.status === 201 ? await response.json() : null,
-        };
-      };
-      const dial = (attempt, proof) =>
-        new Promise((resolve, reject) => {
-          const u = new URL("/observe", location.href);
-          u.protocol = "wss:";
-          const s = new WebSocket(u, [
-            "co-partner.observe.v1",
-            "cp-attempt." + attempt,
-            "cp-proof." + proof,
-          ]);
-          const timeout = setTimeout(() => {
-            s.close();
-            reject(Error("ticket test timeout"));
-          }, 4000);
-          s.onopen = () => {
-            if (s.protocol !== "co-partner.observe.v1") {
-              clearTimeout(timeout);
-              s.close();
-              reject(Error("proof echoed"));
-              return;
-            }
-            s.send(
-              JSON.stringify({
-                op: "subscribe",
-                id: "scope",
-                request: "scope",
-                query: { topic: "projects", limit: 100 },
-              }),
-            );
-          };
-          s.onmessage = (ev) => {
-            const f = JSON.parse(ev.data);
-            if (f.type !== "snapshot") return;
-            clearTimeout(timeout);
-            resolve(f.rows.map((r) => r.label));
-            s.close();
-          };
-          s.onclose = () => {
-            clearTimeout(timeout);
-            resolve(null);
-          };
-        });
-      const [a, b] = await Promise.all([mint(owner), mint(other)]);
-      if (a.status !== 201 || b.status !== 201)
-        throw Error("attempt tickets not minted");
-      const pair = await Promise.all([
-        dial(a.data.attempt, a.data.proof),
-        dial(b.data.attempt, b.data.proof),
-      ]);
-      const replay = await dial(a.data.attempt, a.data.proof);
-      const c = await mint(owner);
-      const d = await mint(other);
-      const mismatch = await dial(c.data.attempt, d.data.proof);
-      const cancelled = await mint(owner, c.data.attempt, "DELETE");
-      const cancelledDial = await dial(c.data.attempt, c.data.proof);
-      const early = crypto.randomUUID();
-      await mint(owner, early, "DELETE");
-      const tooLate = await mint(owner, early);
-      return {
-        pair,
-        replay,
-        mismatch,
-        cancelled: cancelled.status,
-        cancelledDial,
-        tooLate: tooLate.status,
-      };
-    },
-    { owner: cfg.owner, other: cfg.other },
+  const [a, z] = await Promise.all([session(page), session(sibling)]);
+  assert.equal(a.status, 201);
+  assert.equal(z.status, 201);
+  assert.deepEqual(
+    await Promise.all([dial(page, a.data), dial(sibling, z.data)]),
+    [["observer-visible"], ["observer-private"]],
   );
-  assert.deepEqual(proofResult.pair, [
-    ["observer-visible"],
-    ["observer-private"],
-  ]);
-  assert.equal(proofResult.replay, null);
-  assert.equal(proofResult.mismatch, null);
-  assert.equal(proofResult.cancelled, 204);
-  assert.equal(proofResult.cancelledDial, null);
-  assert.equal(proofResult.tooLate, 409);
+  assert.equal(await dial(page, a.data), null);
+  const c = await session(page),
+    d = await session(sibling);
+  assert.equal(
+    await dial(page, { attempt: c.data.attempt, proof: d.data.proof }),
+    null,
+  );
+  assert.equal((await session(sibling, c.data.attempt, "DELETE")).status, 403);
+  assert.equal((await session(page, c.data.attempt, "DELETE")).status, 204);
+  assert.equal(await dial(page, c.data), null);
+  const early = crypto.randomUUID();
+  await session(page, early, "DELETE");
+  assert.equal((await session(page, early)).status, 409);
+  await tab.context().close();
   console.log(
-    "Two shared-context tabs, delayed old exchange, concurrent tickets, replay, nonce mismatch and cancellation verified.",
+    "Two real HttpOnly JWT profiles, shared-profile logout and stale proof, parallel WS, replay, nonce mismatch, cross-user denial and cancellation verified.",
   );
   // A legal 100-criterion requirement with maximum-size control-heavy text must
   // remain readable under the frame cap, not reconnect or truncate its evidence.
@@ -442,7 +495,8 @@ try {
       const r = await fetch("/ui/session", {
         method: "POST",
         headers: {
-          Authorization: "Bearer " + owner,
+          "X-CP-CSRF": (await (await fetch("/ui/web/status")).json()).session
+            .csrf,
           "X-Co-Partner-Attempt": attempt,
         },
       });
@@ -609,8 +663,7 @@ try {
   await page.getByRole("button", { name: "关闭详情" }).click();
   assert.ok(await page.locator("nav.bottom").isVisible());
   await page.getByRole("button", { name: "退出", exact: true }).click();
-  await page.getByLabel("访问令牌").fill(cfg.other);
-  await page.getByRole("button", { name: "连接", exact: true }).click();
+  await enter(page, cfg.other);
   await page
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
@@ -660,7 +713,18 @@ try {
   await page
     .getByRole("button", { name: "Visible A", exact: true })
     .waitFor({ state: "hidden" });
-  // Release the original fixture's socket before testing the same reader in a separate tab.
+  // Removing any human project role revokes all current Web JWTs, including
+  // this tab. Independent re-login must restore only the remaining project.
+  await page.getByLabel("登录名", { exact: true }).waitFor();
+  assert.equal(
+    (await (await page.request.get(cfg.origin + "/ui/web/status")).json())
+      .authenticated,
+    false,
+  );
+  await enter(page, cfg.other);
+  await page
+    .getByRole("button", { name: "Other workspace", exact: true })
+    .waitFor();
   await page.getByRole("button", { name: "退出", exact: true }).click();
   // Real authenticated wide directory and task fixtures. Inspect physical frames independently
   // while exercising the production Svelte client; no partial view is accepted as success.
@@ -732,13 +796,12 @@ try {
       },
     };
   }
-  const wide = await context.newPage();
+  const wide = await separate();
   wide.setDefaultTimeout(10000);
   const wideWire = observeWide(wide);
   async function login(p, token) {
     await p.goto(cfg.origin);
-    await p.getByLabel("访问令牌").fill(token);
-    await p.getByRole("button", { name: "连接", exact: true }).click();
+    await enter(p, token);
   }
   async function waitTasks(p, n) {
     try {
@@ -851,7 +914,13 @@ try {
         .locator(".directory-card strong")
         .first()
         .textContent();
-      await p.getByRole("button", { name: "下一页", exact: true }).click();
+      await p
+        .locator("section.panel")
+        .filter({
+          has: p.getByRole("heading", { name: name + "目录", exact: true }),
+        })
+        .getByRole("button", { name: "下一页", exact: true })
+        .click();
       await p.waitForFunction((old) => {
         const el = document.querySelector(".directory-card strong");
         return !!el && el.textContent !== old;
@@ -910,7 +979,7 @@ try {
 
   // Grant and revoke an entire wide project; the observer must deliver a complete
   // fragmented delta and remove it without stale pieces surviving authorization changes.
-  const reader = await context.newPage();
+  const reader = await separate();
   reader.setDefaultTimeout(10000);
   const readerWire = observeWide(reader);
   await login(reader, cfg.other);
@@ -967,15 +1036,16 @@ try {
 
   // Bounded shared cache: several genuine sockets retain wide pages until the service
   // returns a scoped LIMIT_EXCEEDED, keeps the socket, and recovers space on unsubscribe.
-  const budget = await wide.evaluate(
-    async ({ stressToken, other, project, firstProject }) => {
+  for (const p of [wide, reader])
+    await p.evaluate(() => {
       const sockets = [];
       const open = async (token) => {
         const attempt = crypto.randomUUID();
         const r = await fetch("/ui/session", {
           method: "POST",
           headers: {
-            Authorization: "Bearer " + token,
+            "X-CP-CSRF": (await (await fetch("/ui/web/status")).json()).session
+              .csrf,
             "X-Co-Partner-Attempt": attempt,
           },
         });
@@ -993,7 +1063,7 @@ try {
           ws.onerror = no;
         });
         sockets.push(ws);
-        return ws;
+        return sockets.length - 1;
       };
       const get = (ws, id, query) =>
         new Promise((resolve, reject) => {
@@ -1026,72 +1096,110 @@ try {
           ws.addEventListener("close", closed);
           ws.send(JSON.stringify({ op: "subscribe", id, request: id, query }));
         });
-      let result = null,
-        filled = 0,
-        recovery = null;
-      const retained = [];
-      try {
-        const peers = await Promise.all(
-          [stressToken, other, stressToken, other, stressToken, other].map(
-            open,
-          ),
-        );
-        const initial = await Promise.all(
-          peers.map((ws) =>
-            get(ws, "budget0", { topic: "agents", project, limit: 100 }),
-          ),
-        );
-        for (let i = 0; i < initial.length; i++) {
-          if (initial[i] !== "snapshot")
-            throw Error("concurrent wide snapshot failed: " + initial[i]);
-          retained.push({ ws: peers[i], id: "budget0" });
-          filled++;
-        }
-        for (const ws of peers) {
-          if (result) break;
-          for (let j = 1; j < 8; j++) {
-            const id = "budget" + j;
-            const response = await get(ws, id, {
-              topic: "agents",
-              project,
-              limit: 100,
-            });
-            if (response === "snapshot") {
-              retained.push({ ws, id });
-              filled++;
-              continue;
+
+      window.__budget = {
+        open,
+        get: (i, id, q) => get(sockets[i], id, q),
+        state: (i) => sockets[i].readyState,
+        release: (i, id) =>
+          new Promise((resolve, reject) => {
+            const ws = sockets[i];
+            const timer = setTimeout(() => {
+              cleanup();
+              reject(Error("unsubscribe barrier timeout"));
+            }, 6000);
+            function cleanup() {
+              clearTimeout(timer);
+              ws.removeEventListener("message", accept);
             }
-            result = response;
-            if (ws.readyState !== WebSocket.OPEN)
-              throw Error("budget closed connection");
-            const release = retained.shift();
-            if (release) {
-              release.ws.send(
-                JSON.stringify({ op: "unsubscribe", id: release.id }),
-              );
-              await new Promise((r) => setTimeout(r, 100));
+            function accept(e) {
+              if (JSON.parse(e.data).type !== "pong") return;
+              cleanup();
+              resolve();
             }
-            recovery = await get(ws, "recovery", {
-              topic: "projectRef",
-              project: firstProject,
-              limit: 1,
-              page: 0,
-            });
-            break;
+            ws.addEventListener("message", accept);
+            ws.send(JSON.stringify({ op: "unsubscribe", id }));
+            // Frames on a WebSocket are processed in order. A pong after this
+            // unsubscribe proves the shared budget release has been applied.
+            ws.send(JSON.stringify({ op: "ping" }));
+          }),
+        close: () =>
+          Promise.all(
+            sockets.map(
+              (s) =>
+                new Promise((resolve) => {
+                  if (s.readyState === WebSocket.CLOSED) {
+                    resolve();
+                    return;
+                  }
+                  s.addEventListener("close", resolve, { once: true });
+                  s.close();
+                }),
+            ),
+          ),
+      };
+    });
+  const budget = await (async () => {
+    let result = null,
+      filled = 0,
+      recovery = null;
+    const held = [];
+    try {
+      const peers = await Promise.all(
+        [wide, reader, wide, reader, wide, reader].map(async (p) => ({
+          p,
+          i: await p.evaluate(() => window.__budget.open()),
+        })),
+      );
+      const get = (peer, id, query) =>
+        peer.p.evaluate(
+          ({ i, id, query }) => window.__budget.get(i, id, query),
+          { i: peer.i, id, query },
+        );
+      const big = { topic: "agents", project: cfg.stressProject, limit: 100 };
+      const initial = await Promise.all(
+        peers.map((x) => get(x, "budget0", big)),
+      );
+      initial.forEach((r, k) => {
+        assert.equal(r, "snapshot");
+        filled++;
+        held.push([peers[k], "budget0"]);
+      });
+      for (const peer of peers) {
+        if (result) break;
+        for (let j = 1; j < 8; j++) {
+          const id = "budget" + j;
+          const r = await get(peer, id, big);
+          if (r === "snapshot") {
+            filled++;
+            held.push([peer, id]);
+            continue;
           }
+          result = r;
+          assert.equal(
+            await peer.p.evaluate((i) => window.__budget.state(i), peer.i),
+            1,
+          );
+          const [release, sub] = held.shift();
+          await release.p.evaluate(
+            ({ i, id }) => window.__budget.release(i, id),
+            { i: release.i, id: sub },
+          );
+          recovery = await get(peer, "recovery", {
+            topic: "projectRef",
+            project: cfg.stressProject,
+            limit: 1,
+            page: 0,
+          });
+          break;
         }
-        return { result, filled, recovery, simultaneous: 6 };
-      } finally {
-        for (const ws of sockets) ws.close();
       }
-    },
-    {
-      stressToken: cfg.stressToken,
-      other: cfg.other,
-      project: cfg.stressProject,
-      firstProject: cfg.stressProject,
-    },
-  );
+      return { result, filled, recovery, simultaneous: 6 };
+    } finally {
+      for (const p of [wide, reader])
+        await p.evaluate(() => window.__budget.close());
+    }
+  })();
   assert.equal(budget.result, "LIMIT_EXCEEDED");
   assert.equal(budget.recovery, "snapshot");
   await reader
@@ -1110,6 +1218,13 @@ try {
   await reader
     .getByText("Wide logical packet task", { exact: true })
     .waitFor({ state: "hidden" });
+  await reader.getByLabel("登录名", { exact: true }).waitFor();
+  assert.equal(
+    (await (await reader.request.get(cfg.origin + "/ui/web/status")).json())
+      .authenticated,
+    false,
+  );
+  await enter(reader, cfg.other);
   await reader
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
@@ -1168,8 +1283,7 @@ try {
     .click();
   await wide.getByLabel("搜索需求").fill("private prior search");
   await wide.getByRole("button", { name: "退出", exact: true }).click();
-  await wide.getByLabel("访问令牌").fill(cfg.other);
-  await wide.getByRole("button", { name: "连接", exact: true }).click();
+  await enter(wide, cfg.other);
   await wide
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();

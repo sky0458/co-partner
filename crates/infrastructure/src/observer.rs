@@ -111,7 +111,8 @@ impl SqliteControlTransaction {
             | Topic::ManageUsers
             | Topic::ManageClients
             | Topic::ManageInvites
-            | Topic::ManageGrants => return Err(invalid_row()),
+            | Topic::ManageKeys
+            | Topic::ManageClientInvitations => return Err(invalid_row()),
             Topic::Projects | Topic::Agents => {
                 let rel = if q.topic == Topic::Projects {
                     "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2) AND ?3 IS NULL"
@@ -138,16 +139,26 @@ impl SqliteControlTransaction {
                     .fetch_all(&mut *self.tx)
                     .await
                     .map_err(storage)?;
-                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-                    .bind(actor)
-                    .bind(&q.project)
-                    .bind(&q.agent)
-                    .fetch_one(&mut *self.tx)
-                    .await
-                    .map_err(storage)?;
+                // The filtered agent list already subscribes to this project's
+                // authorization. Include its visibility in that same snapshot,
+                // rather than opening a ninth WS subscription just to watch an ID.
+                let (total, available): (i64, Option<bool>) = sqlx::query_as(&format!(
+                    "SELECT (SELECT count(*) FROM ({rel})), CASE WHEN ?4 AND ?2 IS NOT NULL THEN EXISTS(SELECT 1 FROM projects p WHERE p.id=?2 AND p.enabled=1 AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.principal_id=?1 AND m.revoked_at_ms IS NULL)) END"
+                ))
+                .bind(actor)
+                .bind(&q.project)
+                .bind(&q.agent)
+                .bind(q.topic == Topic::Agents)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(storage)?;
+                let mut meta = json!({"total":total});
+                if let Some(available) = available {
+                    meta["selectedProjectAvailable"] = json!(available);
+                }
                 ObservationPage {
                     rows: decode(raw)?,
-                    meta: json!({"total":total}),
+                    meta,
                 }
             }
             Topic::Tasks => {
