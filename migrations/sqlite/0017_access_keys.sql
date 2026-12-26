@@ -6,6 +6,10 @@ DROP TABLE oauth_clients;
 ALTER TABLE oauth_configuration RENAME TO identity_configuration;
 ALTER TABLE oauth_accounts RENAME TO identity_accounts;
 ALTER TABLE oauth_admin_events RENAME TO identity_admin_events;
+-- 字典：密钥事件中的公开 UUID；密钥删除后仍保留审计，不建立密钥外键。
+ALTER TABLE identity_admin_events ADD COLUMN key_id TEXT;
+-- 字典：轮换前密钥的公开 UUID；非轮换事件为空。
+ALTER TABLE identity_admin_events ADD COLUMN previous_key_id TEXT;
 ALTER TABLE oauth_login_rate RENAME TO identity_login_rate;
 ALTER TABLE oauth_account_rate RENAME TO identity_account_rate;
 ALTER TABLE oauth_web_setup RENAME TO identity_web_setup;

@@ -20,7 +20,7 @@ def check(binary):
   try:
    with httpx.Client(limits=httpx.Limits(max_keepalive_connections=0),base_url=origin,verify=tls,trust_env=False,timeout=10) as h:
     ownerpass=secrets.token_urlsafe(25);st=h.get("/ui/setup").json()
-    assert h.post("/ui/setup",headers={"Origin":origin},json={"code":code,"csrf":st["csrf"],"login":"fixtureadmin","display":"Fixture","password":ownerpass}).status_code==200
+    setup=h.post("/ui/setup",headers={"Origin":origin},json={"code":code,"csrf":st["csrf"],"login":"fixtureadmin","display":"Fixture","password":ownerpass});assert setup.status_code==200;administrator=setup.json()["principal_id"]
     headers=web_login(h,"fixtureadmin",ownerpass,origin)
     def admin(command,id=None):
      return h.post("/ui/manage/identity",headers=headers,json={"operation_id":id or str(uuid.uuid4()),"command":command})
@@ -46,18 +46,25 @@ def check(binary):
     assert rpc("Basic Zml4dHVyZTo=")==401 and rpc("Bearer "+headers["Cookie"].split("=",1)[1])==401 and h.post("/oauth/token").status_code==404
     d=register(invite(),True).json()
     def first(cid):return h.post("/api/clients/first-key",json={"client_id":cid,"receipt":d["receipt"]})
-    assert first(cid).status_code==401 and first(d["client_id"]).status_code==201 and first(d["client_id"]).status_code==401
+    assert first(cid).status_code==401
+    deferred=first(d["client_id"]);assert deferred.status_code==201 and first(d["client_id"]).status_code==401
     op=str(uuid.uuid4());cmd={"action":"createKey","client_id":cid,"label":"spare","expires_sec":int(time.time())+120}
     spare=admin(cmd,op).json();again=admin(cmd,op).json();assert "access_key" not in again and again["secretAlreadyShown"]
     assert admin({"action":"deleteKey","client_id":d["client_id"],"id":spare["id"]}).status_code not in (200,201)
+    assert not admin({"action":"rotateKey","client_id":cid,"id":kid,"label":"invalid","expires_sec":0}).is_success and rpc("Bearer "+raw)==200
     rot=admin({"action":"rotateKey","client_id":cid,"id":kid,"label":"rotation","expires_sec":None}).json()
     assert rpc("Bearer "+raw)==401 and rpc("Bearer "+rot["access_key"])==200 and rpc("Bearer "+spare["access_key"])==200
     assert admin({"action":"deleteKey","client_id":cid,"id":spare["id"]}).is_success and rpc("Bearer "+spare["access_key"])==401
-    expired=admin({"action":"createKey","client_id":cid,"label":"short","expires_sec":int(time.time())+3}).json()["access_key"]
+    exp=admin({"action":"createKey","client_id":cid,"label":"short","expires_sec":int(time.time())+3}).json();expired=exp["access_key"]
     time.sleep(3.05);assert rpc("Bearer "+expired)==401
     assert admin({"action":"revokeKey","client_id":cid,"id":rot["id"]}).is_success and rpc("Bearer "+rot["access_key"])==401
     assert admin({"action":"disableClient","id":cid}).is_success and not admin(cmd).is_success
     with sqlite3.connect(db) as c:
+     # Audit rows are durable after deletion, reflect the real authorized actor/client,
+     # contain public identifiers only, and are not duplicated by retries or failed rotation.
+     audit=c.execute("SELECT event_name,principal_id,client_id,key_id,previous_key_id FROM identity_admin_events WHERE event_name LIKE 'MCP_KEY_%'").fetchall()
+     expected=[("MCP_KEY_CREATED",actor,cid,kid,None),("MCP_KEY_CREATED",actor,d["client_id"],deferred.json()["id"],None),("MCP_KEY_CREATED",administrator,cid,spare["id"],None),("MCP_KEY_ROTATED",administrator,cid,rot["id"],kid),("MCP_KEY_DELETED",administrator,cid,spare["id"],None),("MCP_KEY_CREATED",administrator,cid,exp["id"],None),("MCP_KEY_REVOKED",administrator,cid,rot["id"],None)]
+     assert set(audit)==set(expected) and len(audit)==len(expected), audit
      assert not any(v in "\n".join(c.iterdump()) for v in [raw,ticket,rot["access_key"],code,spare["access_key"],d["receipt"]]);assert c.execute('pragma integrity_check').fetchone()==('ok',)
     print("PASS: real HTTPS + MCP SDK initialize, 41 tools, project_list, denied write; 5-way registration race, grant bounds, one-shot scoped receipt, expiry, rotation/deletion/revocation, no old auth, no stored secret",flush=True)
   finally:bridge.shutdown();bridge.server_close();p.terminate();p.wait(timeout=10)

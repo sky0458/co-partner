@@ -355,6 +355,9 @@ for _suffix in ("accounts","configuration","admin_events","login_rate","account_
 TABLE.update({"mcp_invitations":"机器登记邀请：授权者绑定接入主体及权限上限，单次领取。","mcp_clients":"已登记客户端：所属邀请及独立停用状态。","mcp_access_keys":"客户端访问密钥：仅存高熵随机密钥摘要，不可导出。"})
 INDEX.update({"uq_identity_pending_invite_login":"每个真人登录名最多一个待领取邀请","ix_mcp_invitation_time":"分页查询最近邀请","ix_mcp_keys_client":"按客户端列出访问密钥"})
 def meaning(name, field):
+    if name == "identity_admin_events":
+        details = {"key_id":"密钥变更后的公开UUID（撤销或删除时指被操作的密钥）；不含秘密或摘要。", "previous_key_id":"轮换前密钥的公开UUID；非轮换事件为空。", "client_id":"事件所涉及客户端的公开标识符；密钥事件记录已登记客户端，不以密钥ID冒充。", "principal_id":"实际通过认证的管理员或邀请/回执绑定的执行主体UUID；非身份事件可为空。"}
+        if field in details: return details[field]
     if name.startswith("mcp_"):
         m={"id":"服务端生成的公开标识符，不是授权凭据。","client_id":"密钥所属的已登记客户端。","digest":"随机秘密的单向摘要；不保存明文。","actor_id":"管理员指定的现有执行者。","grantor_id":"签发邀请的人类管理员。","read_only":"为1时禁止此客户端执行写入工具。","name":"客户端展示名称。","version":"客户端自行声明的版本，不参与鉴权。","invitation_id":"完成登记时消费的唯一邀请。","receipt_digest":"仅限领取首个密钥的短时回执摘要。","receipt_expires_sec":"领取回执失效的UTC秒数。","last_used_sec":"最后一次使用的UTC秒数，精度为一分钟。","label":"用户指定的密钥名称。"}
         if field in m:return m[field]

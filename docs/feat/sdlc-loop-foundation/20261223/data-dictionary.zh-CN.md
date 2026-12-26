@@ -1958,11 +1958,13 @@ CREATE TABLE "identity_configuration" (
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
 | `id` | TEXT | 否 | — | 1 | 本地身份 UUID；服务端生成规范小写字符串。 |
-| `principal_id` | TEXT | 是 | — | — | 认证主体 UUID，来自受信任注册而非请求自称。 |
-| `client_id` | TEXT | 是 | — | — | 预登记OAuth客户端唯一标识。 |
+| `principal_id` | TEXT | 是 | — | — | 实际通过认证的管理员或邀请/回执绑定的执行主体UUID；非身份事件可为空。 |
+| `client_id` | TEXT | 是 | — | — | 事件所涉及客户端的公开标识符；密钥事件记录已登记客户端，不以密钥ID冒充。 |
 | `event_name` | TEXT | 否 | — | — | 仅记录明确操作类型。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `credential_checkpoint` | TEXT | 是 | — | — | 非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。 |
+| `key_id` | TEXT | 是 | — | — | 密钥变更后的公开UUID（撤销或删除时指被操作的密钥）；不含秘密或摘要。 |
+| `previous_key_id` | TEXT | 是 | — | — | 轮换前密钥的公开UUID；非轮换事件为空。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -1978,7 +1980,7 @@ CREATE TABLE "identity_admin_events" (
     event_name TEXT NOT NULL,
     -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     created_at_ms INTEGER NOT NULL
-, credential_checkpoint TEXT) STRICT;
+, credential_checkpoint TEXT, key_id TEXT, previous_key_id TEXT) STRICT;
 ```
 
 **索引：**

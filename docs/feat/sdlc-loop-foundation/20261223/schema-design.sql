@@ -1277,6 +1277,8 @@ DROP TABLE oauth_clients;
 ALTER TABLE oauth_configuration RENAME TO identity_configuration;
 ALTER TABLE oauth_accounts RENAME TO identity_accounts;
 ALTER TABLE oauth_admin_events RENAME TO identity_admin_events;
+ALTER TABLE identity_admin_events ADD COLUMN key_id TEXT;
+ALTER TABLE identity_admin_events ADD COLUMN previous_key_id TEXT;
 ALTER TABLE oauth_login_rate RENAME TO identity_login_rate;
 ALTER TABLE oauth_account_rate RENAME TO identity_account_rate;
 ALTER TABLE oauth_web_setup RENAME TO identity_web_setup;

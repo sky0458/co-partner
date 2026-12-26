@@ -50,7 +50,8 @@ impl LocalIdentityStore {
             result["receipt"] = json!(raw);
             result["receipt_expires_sec"] = json!(now + 300)
         } else {
-            result["key"] = Self::create_key(&mut t, &cid, "Initial key", None, now).await?
+            result["key"] =
+                Self::create_key(&mut t, &actor, &cid, "Initial key", None, None, now).await?
         }
         Self::event(
             &mut t,
@@ -74,15 +75,22 @@ impl LocalIdentityStore {
         if changed != 1 {
             return Err(E::AccessDenied);
         }
-        let out = Self::create_key(&mut t, &r.client_id, "Initial key", None, now).await?;
+        // The secret receipt authenticates only this registered client. Record its
+        // invitation-bound executor, never a principal supplied by the caller.
+        let actor: String = sqlx::query_scalar("SELECT i.actor_id FROM mcp_clients c JOIN mcp_invitations i ON i.id=c.invitation_id WHERE c.id=?")
+            .bind(&r.client_id).fetch_one(&mut *t).await.map_err(unavailable)?;
+        let out =
+            Self::create_key(&mut t, &actor, &r.client_id, "Initial key", None, None, now).await?;
         t.commit().await.map_err(unavailable)?;
         Ok(out)
     }
     pub(super) async fn create_key(
         t: &mut Tx<'_>,
+        operator: &str,
         cid: &str,
         label: &str,
         expires: Option<i64>,
+        previous_id: Option<&str>,
         now: i64,
     ) -> IdentityResult<Value> {
         if !principal_id(cid)
@@ -97,8 +105,36 @@ impl LocalIdentityStore {
         if count != 1 {
             return Err(E::AccessDenied);
         }
-        Self::event(t, None, Some(cid), "MCP_KEY_CREATED", now).await?;
+        Self::key_event(
+            t,
+            operator,
+            cid,
+            &id,
+            previous_id,
+            if previous_id.is_some() {
+                "MCP_KEY_ROTATED"
+            } else {
+                "MCP_KEY_CREATED"
+            },
+            now,
+        )
+        .await?;
         Ok(json!({"id":id,"client_id":cid,"access_key":secret,"expires_sec":expires}))
+    }
+    /// Public identifiers only; audit remains meaningful even after a key is deleted.
+    /// This participates in the same transaction as the actual credential change.
+    pub(super) async fn key_event(
+        t: &mut Tx<'_>,
+        operator: &str,
+        cid: &str,
+        id: &str,
+        previous_id: Option<&str>,
+        event: &str,
+        now: i64,
+    ) -> IdentityResult<()> {
+        sqlx::query("INSERT INTO identity_admin_events(id,principal_id,client_id,event_name,created_at_ms,key_id,previous_key_id) VALUES(?,?,?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string()).bind(operator).bind(cid).bind(event).bind(now*1000).bind(id).bind(previous_id).execute(&mut **t).await.map_err(unavailable)?;
+        Ok(())
     }
     pub(super) async fn revoke_key(
         t: &mut Tx<'_>,

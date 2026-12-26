@@ -380,7 +380,18 @@ impl LocalIdentityStore {
                 client_id,
                 label,
                 expires_sec,
-            } => Self::create_key(&mut t, &client_id, &label, expires_sec, now).await?,
+            } => {
+                Self::create_key(
+                    &mut t,
+                    &administrator,
+                    &client_id,
+                    &label,
+                    expires_sec,
+                    None,
+                    now,
+                )
+                .await?
+            }
             IdentityMutation::RotateKey {
                 client_id,
                 id,
@@ -388,22 +399,25 @@ impl LocalIdentityStore {
                 expires_sec,
             } => {
                 Self::revoke_key(&mut t, &client_id, &id, now).await?;
-                Self::event(
+                Self::create_key(
                     &mut t,
-                    Some(&administrator),
+                    &administrator,
+                    &client_id,
+                    &label,
+                    expires_sec,
                     Some(&id),
-                    "MCP_KEY_ROTATED",
                     now,
                 )
-                .await?;
-                Self::create_key(&mut t, &client_id, &label, expires_sec, now).await?
+                .await?
             }
             IdentityMutation::RevokeKey { client_id, id } => {
                 Self::revoke_key(&mut t, &client_id, &id, now).await?;
-                Self::event(
+                Self::key_event(
                     &mut t,
-                    Some(&administrator),
-                    Some(&id),
+                    &administrator,
+                    &client_id,
+                    &id,
+                    None,
                     "MCP_KEY_REVOKED",
                     now,
                 )
@@ -421,10 +435,12 @@ impl LocalIdentityStore {
                 if n != 1 {
                     return Err(E::InvalidRequest);
                 }
-                Self::event(
+                Self::key_event(
                     &mut t,
-                    Some(&administrator),
-                    Some(&id),
+                    &administrator,
+                    &client_id,
+                    &id,
+                    None,
                     "MCP_KEY_DELETED",
                     now,
                 )
