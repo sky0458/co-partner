@@ -1102,8 +1102,41 @@ try {
         get: (i, id, q) => get(sockets[i], id, q),
         state: (i) => sockets[i].readyState,
         release: (i, id) =>
-          sockets[i].send(JSON.stringify({ op: "unsubscribe", id })),
-        close: () => sockets.forEach((s) => s.close()),
+          new Promise((resolve, reject) => {
+            const ws = sockets[i];
+            const timer = setTimeout(() => {
+              cleanup();
+              reject(Error("unsubscribe barrier timeout"));
+            }, 6000);
+            function cleanup() {
+              clearTimeout(timer);
+              ws.removeEventListener("message", accept);
+            }
+            function accept(e) {
+              if (JSON.parse(e.data).type !== "pong") return;
+              cleanup();
+              resolve();
+            }
+            ws.addEventListener("message", accept);
+            ws.send(JSON.stringify({ op: "unsubscribe", id }));
+            // Frames on a WebSocket are processed in order. A pong after this
+            // unsubscribe proves the shared budget release has been applied.
+            ws.send(JSON.stringify({ op: "ping" }));
+          }),
+        close: () =>
+          Promise.all(
+            sockets.map(
+              (s) =>
+                new Promise((resolve) => {
+                  if (s.readyState === WebSocket.CLOSED) {
+                    resolve();
+                    return;
+                  }
+                  s.addEventListener("close", resolve, { once: true });
+                  s.close();
+                }),
+            ),
+          ),
       };
     });
   const budget = await (async () => {
@@ -1152,7 +1185,6 @@ try {
             ({ i, id }) => window.__budget.release(i, id),
             { i: release.i, id: sub },
           );
-          await new Promise((r) => setTimeout(r, 100));
           recovery = await get(peer, "recovery", {
             topic: "projectRef",
             project: cfg.stressProject,
