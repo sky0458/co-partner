@@ -144,9 +144,17 @@ def main(old,new):
                 assert reloaded.value.status==200 and reloaded.value.json()=={"alreadyImported":True,"receipt":receipt}
                 page.get_by_text("此批次已提交，未重复写入。",exact=True).wait_for(timeout=15000)
                 assert page.get_by_role("button",name="确认并提交历史补录").count()==0
+                # Hold the component's initial search debounce until after selection.
+                # Releasing the actual callback (not sleeping) must not clear the first detail.
+                page.evaluate("""() => {const real=window.setTimeout;let held;
+                  window.setTimeout=function(cb,ms,...args){if(ms===220 && !held){held=()=>cb(...args);return 0}
+                    return real.call(window,cb,ms,...args)};
+                  window.releaseHistoryDebounce=()=>{window.setTimeout=real;if(!held)throw Error("no history debounce captured");held()};}""")
                 page.get_by_title("Metadata Fixture · 历史记录").click(timeout=15000)
                 page.get_by_role("button",name="Verified old external task",exact=True).click(timeout=15000)
                 page.get_by_text("synthetic independently inspected artifact",exact=True).wait_for(timeout=15000)
+                page.evaluate("() => window.releaseHistoryDebounce()")
+                page.get_by_role("button",name="归档历史任务",exact=True).wait_for(timeout=5000)
                 page.get_by_label("归档/恢复理由").fill("synthetic archived fact preserved")
                 page.once("dialog",lambda d:d.accept())
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-archive") as archived:

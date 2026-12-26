@@ -5,17 +5,19 @@ from pathlib import Path
 import threading
 import argparse, base64, hashlib, json, os, re, socket, sqlite3, subprocess, tempfile, time, uuid
 from mcp_stdio_smoke import Client, OWNER, ADMIN, STRANGER, EXECUTOR, key, policy
-from mcp_http_smoke import b64int
+from qualification_accounts import actors
 
 STRESS_OWNER = "00000000-0000-4000-8000-00000000fabc"
-import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
+
+
 from cryptography.hazmat.primitives import serialization
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("binary")
+    global ADMIN,OWNER,STRANGER,STRESS_OWNER
+    p.add_argument("binary",help="Default production binary for the network entry")
+    p.add_argument("--fixture-binary",required=True,help="Same commit, stdio-enabled binary for isolated DB fixture setup")
     p.add_argument("--performance", action="store_true")
     p.add_argument(
         "--screenshots",
@@ -24,10 +26,10 @@ def main():
     )
     a = p.parse_args()
     root = Path(__file__).resolve().parents[1]
-    binary = str(Path(a.binary).resolve())
+    production = str(Path(a.binary).resolve())
+    binary = str(Path(a.fixture_binary).resolve())
     if a.screenshots:
         a.screenshots.mkdir(parents=True, exist_ok=True)
-    issuer = "https://local-test.invalid"
     with tempfile.TemporaryDirectory(prefix="co-observe-") as temp:
         t = Path(temp)
         db = str(t / "test.db")
@@ -35,57 +37,10 @@ def main():
             l.bind(("127.0.0.1", 0))
             outer = l.getsockname()[1]
         origin = f"https://localhost:{outer}"
-        resource = origin + "/mcp"
-        authkey = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        public = authkey.public_key().public_numbers()
-        jwks = t / "public.json"
-        jwks.write_text(
-            json.dumps(
-                {
-                    "keys": [
-                        {
-                            "kid": "fixture-key",
-                            "kty": "RSA",
-                            "alg": "RS256",
-                            "use": "sig",
-                            "n": b64int(public.n),
-                            "e": b64int(public.e),
-                        }
-                    ]
-                }
-            )
-        )
-        jwks.chmod(0o600)
-
-        def token(sub):
-            now = int(time.time())
-            return jwt.encode(
-                {
-                    "iss": issuer,
-                    "aud": resource,
-                    "sub": sub,
-                    "iat": now,
-                    "exp": now + 300,
-                    "scope": "co-partner:mcp",
-                },
-                authkey,
-                algorithm="RS256",
-                headers={"kid": "fixture-key", "typ": "at+jwt"},
-            )
-
-        env = {**os.environ, "CO_PARTNER_LOCAL_OPERATOR": "1"}
-        for id_, sub in (
-            (ADMIN, "admin"),
-            (OWNER, "owner"),
-            (STRANGER, "stranger"),
-            (STRESS_OWNER, "stress"),
-        ):
-            subprocess.run(
-                [binary, "provision-human", db, id_, issuer, sub, sub],
-                env=env,
-                check=True,
-                capture_output=True,
-            )
+        issuer = origin
+        users=actors(production,db,origin,["admin","owner","stranger","stress"])
+        ADMIN,OWNER,STRANGER,STRESS_OWNER=[u["id"] for u in users.values()]
+        env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1"}
         subprocess.run(
             [
                 binary,
@@ -197,7 +152,7 @@ def main():
                         "principal_id": EXECUTOR,
                         "idempotency_key": key(501),
                         "expected_revision": "1",
-                        "roles": ["DEVELOPER"],
+                        "roles": ["DEVELOPER","EDITOR"],
                         "enabled": True,
                         "reason": "Isolated browser acceptance",
                     },
@@ -456,7 +411,7 @@ def main():
                                 "principal_id": pid,
                                 "idempotency_key": key(12000 + i),
                                 "expected_revision": revision,
-                                "roles": ["DEVELOPER"],
+                                "roles": ["DEVELOPER","EDITOR"] if i==0 else ["DEVELOPER"],
                                 "enabled": True,
                                 "reason": "Isolated fixture",
                             },
@@ -549,13 +504,11 @@ def main():
                 **env,
                 "CO_PARTNER_HTTP_ENABLED": "1",
                 "CO_PARTNER_HTTP_BIND": "127.0.0.1:0",
-                "CO_PARTNER_OAUTH_ISSUER": issuer,
-                "CO_PARTNER_OAUTH_RESOURCE": resource,
-                "CO_PARTNER_OAUTH_JWKS_FILE": str(jwks),
+                "CO_PARTNER_ORIGIN": origin,
                 "CO_PARTNER_WORKBENCH_ASSETS": str(root / "frontend-svelte/build"),
             }
             server = subprocess.Popen(
-                [binary, "serve-http", db],
+                [production, "serve-http", db],
                 env=settings,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -581,12 +534,14 @@ def main():
                     "key": str(sp),
                     "cert": str(cert),
                     "spki": spki,
-                    "owner": token("owner"),
-                    "other": token("stranger"),
+                    "owner":"owner",
+                    "users": users,
+                    "actors":{"owner":EXECUTOR,"stress":wide_agent_ids[0]},
+                    "other":"stranger",
                     "project": first,
                     "otherPrincipal": STRANGER,
                     "otherProject": second,
-                    "stressToken": token("stress"),
+                    "stressToken":"stress",
                     "stressProject": stress_main,
                     "stressProjects": stress_projects,
                     "stressAgents": wide_agent_ids,

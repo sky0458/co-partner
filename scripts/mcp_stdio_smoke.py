@@ -106,6 +106,7 @@ def policy():
     }
 
 def main():
+    global ADMIN,OWNER,STRANGER,VERIFIER,REVIEWER2
     parser=argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--delivery-caps",action="store_true",help="Isolated real DELIVER policy revocation and legal regrant")
@@ -131,12 +132,20 @@ def main():
         db=str(Path(temp)/"mcp-test.db")
         env=os.environ.copy()
         env["CO_PARTNER_LOCAL_OPERATOR"]="1"
-        for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger"),(VERIFIER,"verifier")]:
-            subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
+        if args.human_browser:
+            from qualification_accounts import actors
+            from web_admin_e2e import port
+            review_port=port()
+            users=actors(binary,db,"https://localhost:"+str(review_port),["admin","owner","stranger","verifier","reviewer2"])
+            ADMIN,OWNER,STRANGER,VERIFIER,REVIEWER2=[x["id"] for x in users.values()]
+        else:
+            for ident,name in [(ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger"),(VERIFIER,"verifier")]:
+                subprocess.run([binary,"provision-human",db,ident,"local-test-issuer",name,name],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,EXECUTOR,"local-test-issuer","worker","worker"],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,VALIDATOR,"local-test-issuer","validator","validator"],env=env,check=True,capture_output=True)
         subprocess.run([binary,"provision-executor",db,FIXER,"local-test-issuer","fixer","fixer"],env=env,check=True,capture_output=True)
-        subprocess.run([binary,"provision-human" if args.human_browser else "provision-executor",db,REVIEWER2,"https://isolated-human-review.example.invalid" if args.human_browser else "local-test-issuer","reviewer2","reviewer2"],env=env,check=True,capture_output=True)
+        if not args.human_browser:
+            subprocess.run([binary,"provision-executor",db,REVIEWER2,"local-test-issuer","reviewer2","reviewer2"],env=env,check=True,capture_output=True)
         registration={"idempotency_key":key(1),"slug":"wire-probe","name":"协议实测",
             "repository_url":"https://github.com/example/test","target_ref":"refs/heads/main",
             "owner_principal_id":OWNER,"policy":policy()}
@@ -524,7 +533,7 @@ def main():
             assert repeat["ok"] and not repeat["result"]["claimed"]
         if args.human_browser:
             from human_review_browser import exercise
-            receipt=exercise(binary,db,registration["repository_url"],repo,trusted_records,project,third["result"]["requirement"]["id"],fixed_candidate,temp)
+            receipt=exercise(binary,db,registration["repository_url"],repo,trusted_records,project,third["result"]["requirement"]["id"],fixed_candidate,temp,users,review_port)
             with Client(binary,db,OWNER,evidence_root=trusted_records) as owner:
                 facts=owner.tool("co_partner_review_list",{"project_id":project,"work_item_id":receipt["work_item_id"],"target_sha":fixed_candidate})
                 assert facts["ok"],facts.get("error")

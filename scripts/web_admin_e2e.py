@@ -255,11 +255,12 @@ def main(binary):
                     row=page.locator("article").filter(has_text="Muse Fixture");row.get_by_role("button",name="新增密钥").click();row.get_by_label("密钥名称").fill("Spare Fixture")
                     extra=mutation("identity",lambda:row.get_by_role("button",name="生成",exact=True).click());assert auth(extra["access_key"])==200
                     page.get_by_role("tab",name="访问密钥",exact=True).click()
-                    row=page.locator("article").filter(has_text="Spare Fixture")
+                    row=page.locator(f'article[data-key-id="{extra["id"]}"]')
                     page.once("dialog",lambda d:d.accept());rot=mutation("identity",lambda:row.get_by_role("button",name="轮换密钥").click());assert auth(extra["access_key"])==401 and auth(rot["access_key"])==200 and auth(ck)==200
-                    live=page.locator("article").filter(has_text="Spare Fixture").filter(has=page.get_by_role("button",name="废弃",exact=True))
+                    assert not row.get_by_role("button",name="废弃",exact=True).is_visible(),"retired key must not remain actionable"
+                    live=page.locator(f'article[data-key-id="{rot["id"]}"]')
                     page.once("dialog",lambda d:d.accept());mutation("identity",lambda:live.get_by_role("button",name="废弃",exact=True).click());assert auth(rot["access_key"])==401
-                    page.once("dialog",lambda d:d.accept());mutation("identity",lambda:row.first.get_by_role("button",name="删除",exact=True).click())
+                    page.once("dialog",lambda d:d.accept());mutation("identity",lambda:live.get_by_role("button",name="删除",exact=True).click())
                     replay_id=str(uuid.uuid4());act={"action":"createKey","client_id":cid,"label":"Idempotent"}
                     v=admin(act,replay_id).json();assert v["access_key"] and admin(act,replay_id).json().get("secretAlreadyShown") is True
                     assert "access_key" not in admin(act,replay_id).json()

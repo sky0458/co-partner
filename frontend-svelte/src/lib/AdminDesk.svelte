@@ -130,6 +130,9 @@
     keyName = $state(""),
     validity = $state("90"),
     forClient = $state("");
+  // A confirmed command may arrive before the next WebSocket snapshot. Never
+  // re-enable actions on the superseded public ID in this interval.
+  let retiredKeys = $state<Record<string, "revoked" | "deleted">>({});
   const expiry = () =>
     validity === "never"
       ? null
@@ -330,6 +333,15 @@
     try {
       const v = await desk.manage(kind, pending!.body);
       pending = null;
+      if (
+        kind === "identity" &&
+        ["rotateKey", "revokeKey", "deleteKey"].includes(action) &&
+        typeof input.id === "string"
+      )
+        retiredKeys = {
+          ...retiredKeys,
+          [input.id]: action === "deleteKey" ? "deleted" : "revoked",
+        };
       notice = v.secretAlreadyShown
         ? "操作已完成。一次性秘密此前已显示，丢失时请撤销并重新登记。"
         : "操作已提交，以下列表通过实时连接回读。";
@@ -1264,9 +1276,12 @@
         </div>
       {:else if tab === "keys" && admin}
         <div class="admin-list">
-          {#each list.rows as row (row.id)}<article>
+          {#each list.rows.filter((r) => retiredKeys[r.id] !== "deleted") as row (row.id)}<article
+              data-key-id={row.id}
+            >
               <b>{row.label}</b><small
-                >{row.clientLabel} · {row.revoked
+                >{row.clientLabel} · ID {row.id.slice(0, 8)} · {row.revoked ||
+                retiredKeys[row.id] === "revoked"
                   ? "已废弃"
                   : row.expires && row.expires <= Date.now() / 1000
                     ? "已到期"
@@ -1274,7 +1289,7 @@
                   ? moment(row.expires)
                   : "长期"} · 最后使用：{moment(row.lastUsed)}</small
               >
-              {#if !row.revoked}<button
+              {#if !row.revoked && !retiredKeys[row.id]}<button
                   disabled={busy ||
                     (row.expires && row.expires <= Date.now() / 1000)}
                   onclick={() =>
