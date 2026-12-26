@@ -5,6 +5,8 @@ import Darwin
 let profileOrigin = URL(string: issuer)!
 let resource = issuer + "/mcp"
 let protocolVersion = "2025-11-25"
+enum EnrollmentInput: Error { case terminal, confirmation, invitation, cancelled, alreadyRegistered, noRegistration }
+enum RegistrationResponse: Error { case denied(Int, String?) }
 enum Fail: Error { case enrollmentUnconfirmed, invalid, keychain(OSStatus), http(Int), denied, unsupported, rejected(String) }
 typealias Obj = [String: Any]
 
@@ -104,38 +106,48 @@ func validOpaque(_ data:Data,_ prefix:String)->Bool {
     data.count == 47 && data.starts(with:Data(prefix.utf8)) && data.dropFirst(4).allSatisfy { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }
 }
 func exactClient(_ text:String)->Bool { UUID(uuidString:text)?.uuidString.lowercased()==text && text.utf8.count==36 }
-func hiddenLine(_ prompt:String) throws -> Data {
+// readpassphrase sets terminal mode before printing the prompt and restores it on return.
+private func terminalLine(_ prompt:String, publicInput:Bool = false) throws -> Data {
     var bytes=[CChar](repeating:0,count:513)
     defer {bytes.withUnsafeMutableBytes{ p in if let b=p.baseAddress {_=memset_s(b,p.count,0,p.count)} }}
-    guard readpassphrase(prompt,&bytes,bytes.count,RPP_REQUIRE_TTY) != nil else {throw Fail.denied}
+    guard readpassphrase(prompt,&bytes,bytes.count,RPP_REQUIRE_TTY | (publicInput ? RPP_ECHO_ON : 0)) != nil else {throw EnrollmentInput.cancelled}
     return Data(bytes.prefix(strnlen(bytes,bytes.count)).map{UInt8(bitPattern:$0)})
 }
 func enroll(_ rebind:Bool) async throws {
-    guard isatty(STDIN_FILENO)==1,isatty(STDERR_FILENO)==1 else {throw Fail.denied}
+    guard isatty(STDIN_FILENO)==1,isatty(STDERR_FILENO)==1 else {throw EnrollmentInput.terminal}
     let prior=try registeredClient()
-    guard rebind == (prior != nil) else {fputs("已有登记请用 re-enroll；首次安装使用 enroll。未更改原条目。\n",stderr);throw Fail.denied}
-    let confirm=prior.map{"REPLACE "+$0} ?? "REGISTER"
-    fputs("请在管理员页面确认：这是一条专门发给「小O」的新邀请。此步骤将消耗邀请。\n",stderr)
-    guard (try hiddenLine("确认请输入 "+confirm+"（不回显）："))==Data(confirm.utf8) else {throw Fail.denied}
-    var ticket=try hiddenLine("粘贴专属小O的完整邀请链接（不回显，勿粘贴访问密钥）：")
+    guard rebind == (prior != nil) else {throw prior == nil ? EnrollmentInput.noRegistration : EnrollmentInput.alreadyRegistered}
+    let verb=prior == nil ? "REGISTER" : "REPLACE"
+    let confirm=prior.map{verb+" "+$0} ?? verb
+    fputs("仅使用发给「小O」的邀请。提交邀请才会完成登记；Ctrl-C 可取消。\n",stderr)
+    let typed=try terminalLine("1/2 确认指令（可见；此处不要粘贴邀请）。请输入 "+confirm+" 并回车：",publicInput:true)
+    let words=String(decoding:typed,as:UTF8.self).split{ $0 == " " || $0 == "\t" }
+    guard typed.count < 512,typed.allSatisfy({ $0 < 128 }),
+          words.count == (prior == nil ? 1 : 2),words.first?.uppercased()==verb,
+          prior == nil || words.last.map(String.init)==prior else {throw EnrollmentInput.confirmation}
+    var ticket=try terminalLine("2/2 粘贴专属小O的完整邀请链接并回车（为保护邀请，不回显）：")
     defer {ticket.resetBytes(in:0..<ticket.count)}
     let prefix=Data((issuer+"/connect#invite=").utf8)
-    guard ticket.starts(with:prefix) else {throw Fail.invalid}
+    guard ticket.starts(with:prefix) else {throw EnrollmentInput.invitation}
     var raw=Data(ticket.dropFirst(prefix.count)); defer {raw.resetBytes(in:0..<raw.count)}
-    guard validOpaque(raw,"cpi_") else {throw Fail.invalid}
+    guard validOpaque(raw,"cpi_") else {throw EnrollmentInput.invitation}
     let s=session();defer{s.invalidateAndCancel()}
     var q=URLRequest(url:URL(string:issuer+"/api/clients/register")!)
     q.httpMethod="POST";q.setValue("application/json",forHTTPHeaderField:"Content-Type");q.setValue(issuer,forHTTPHeaderField:"Origin")
     q.httpBody=try JSONSerialization.data(withJSONObject:["invitation":String(decoding:raw,as:UTF8.self),"name":"小O Dot","version":"3"])
     do {
     let (bytes,res)=try await exchange(s,q,max:16_384,startBudget:.seconds(8))
-    guard res.statusCode==201 else {throw Fail.http(res.statusCode)}
+    guard res.statusCode==201 else {
+        let id=res.value(forHTTPHeaderField:"X-Request-ID")
+        throw RegistrationResponse.denied(res.statusCode,id.flatMap{UUID(uuidString:$0)?.uuidString})
+    }
     let out=try json(bytes)
     guard out["mcp_url"] as? String==resource,let id=out["client_id"] as? String,exactClient(id),id != prior,let key=out["key"] as? Obj,key["client_id"] as? String==id,let kid=key["id"] as? String,exactClient(kid),let secret=key["access_key"] as? String,validSecret(Data(secret.utf8)) else {throw Fail.invalid}
     fputs("服务端登记号："+id+"。若此后验证或保存失败，请在管理工作台撤销这条登记后，用新邀请重试。\n",stderr)
     _=try await discover(s,secret)
     try persistCredential(id,Data(secret.utf8),replacing:prior)
-    } catch {throw Fail.enrollmentUnconfirmed}
+    } catch let refused as RegistrationResponse {throw refused}
+    catch {throw Fail.enrollmentUnconfirmed}
     print("已校验 MCP，登记号与凭据已共同存入本机钥匙串。未变更项目权限；重新登记后请按需撤销旧登记。")
 }
 func session() -> URLSession {

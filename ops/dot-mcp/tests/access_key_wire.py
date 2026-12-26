@@ -82,21 +82,35 @@ def main():
                 result=child.wait(timeout=5)
                 assert (result==0)==ok,(cmd,result,'prompt-count',pos)
                 if cmd=='re-enroll' and not ok and pos==2:assert '邀请可能已消耗'.encode() in buf and '不要自动重试'.encode() in buf and b'Rejected before mutation' not in buf
+                if pos:
+                    # The public response is actually echoed by the PTY, not just printed in its prompt.
+                    if answers[0][1] != '\x03': assert answers[0][1].encode()+b'\r\n' in buf
                 assert all(k.encode() not in buf for k in list(validkeys))
+                assert raw.encode() not in buf
+                if any(a.endswith('#invite=cpi_'+'a'*43) for _,a in answers):
+                    assert b'HTTP 401' in buf and b'Rejected before mutation' not in buf
+                if cmd=='enroll' and not ok and pos<=1 and answers and answers[0][1]!='\x03':
+                    assert '登记请求未发送'.encode() in buf
                 assert all(not a.startswith('https:') or a.encode() not in buf for _,a in answers)
             finally:
                 if child.poll() is None:child.kill();child.wait()
                 os.close(master)
         def en(cmd,confirm,link,ok=True):
-            tty(cmd,[('（不回显）：',confirm),('勿粘贴访问密钥）：',link)],ok)
+            tty(cmd,[('并回车：',confirm),('不回显）：',link)],ok)
         def cli(args,data=b'',ok=True):
             p=subprocess.run([exe]+args,input=data,capture_output=True,timeout=25)
             assert (p.returncode==0)==ok,(args[0],p.stderr.decode()[:250])
             assert raw.encode() not in p.stdout+p.stderr
             return json.loads(p.stdout) if ok else None
         ident,link=ticket('ok')
+        tty('enroll',[('并回车：','NOT_REGISTER')],False);assert not calls
+        tty('enroll',[('并回车：','')],False);assert not calls
+        tty('enroll',[('并回车：','\x03')],False);assert not calls
         en('enroll','REGISTER',raw,False);assert not calls
-        en('enroll','REGISTER',link);assert calls==['register','initialize','notifications/initialized','tools/list'];calls.clear()
+        en('enroll','REGISTER',origin+'/connect#invite=cpi_'+'a'*43,False)
+        assert calls==['register'];calls.clear()
+        en('enroll','  register  ',link);assert calls==['register','initialize','notifications/initialized','tools/list'];calls.clear()
+        tty('enroll',[],False);assert not calls
         assert cli(['verify'])=={'initialize':'PASS','tools':41,'read_only':16,'project_list':'PASS','visible_projects':1,'registered_client_id':ident,'automatic_execution':False}
         assert calls==['initialize','notifications/initialized','tools/list','tools/call','co_partner_project_list']
         for mode in ['mismatch','denied']:

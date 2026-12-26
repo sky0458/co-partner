@@ -84,6 +84,22 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
                 guard value.isRead else {throw Fail.denied}
                 try emit(try await call(s,a,value))
             }
+        } catch let reason as EnrollmentInput {
+            let message:String
+            switch reason {
+            case .terminal: message="请在交互式终端运行 enroll 或 re-enroll。"
+            case .confirmation: message="确认指令不匹配。首次登记输入 REGISTER；替换登记须输入提示中的 REPLACE 和原登记号。"
+            case .invitation: message="邀请格式不正确。请粘贴管理台复制的完整邀请链接，不是访问密钥。"
+            case .cancelled: message="输入已取消。"
+            case .alreadyRegistered: message="小O已登记。用 verify 检查连接；仅在需要替换时用 re-enroll。"
+            case .noRegistration: message="尚未登记，请用 enroll 首次接入。"
+            }
+            fputs(message+" 登记请求未发送，本机凭据未更改。\n",stderr);exit(1)
+        } catch RegistrationResponse.denied(let status,let requestID) {
+            let hint = status==401 ? "请核对邀请是否已过期、用过或撤销。" : status==403 ? "请核对来源和权限。" : "请核对管理台的本次登记记录。"
+            let trace = requestID.map { " 请求编号：" + $0 } ?? ""
+            let summary = "服务端未确认登记（HTTP \(status)）。\(hint)\(trace) 本机凭据未更改，不自动重试。\n"
+            fputs(summary,stderr);exit(1)
         } catch Fail.enrollmentUnconfirmed {fputs("登记请求已发起，邀请可能已消耗；此次未更新本机凭据。请先在管理工作台核对并撤销孤立登记，再生成新邀请。不要自动重试。\n",stderr);exit(1)}
         catch Fail.keychain(let code) {fputs("Keychain status \(code); no credentials printed.\n",stderr);exit(1)}
         catch Fail.rejected(let code) {fputs("Co-Partner rejected this call: \(code).\n",stderr);exit(1)}
