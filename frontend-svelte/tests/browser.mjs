@@ -914,7 +914,13 @@ try {
         .locator(".directory-card strong")
         .first()
         .textContent();
-      await p.getByRole("button", { name: "下一页", exact: true }).click();
+      await p
+        .locator("section.panel")
+        .filter({
+          has: p.getByRole("heading", { name: name + "目录", exact: true }),
+        })
+        .getByRole("button", { name: "下一页", exact: true })
+        .click();
       await p.waitForFunction((old) => {
         const el = document.querySelector(".directory-card strong");
         return !!el && el.textContent !== old;
