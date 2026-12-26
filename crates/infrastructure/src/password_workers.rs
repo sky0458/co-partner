@@ -51,14 +51,15 @@ impl PasswordWorkers {
                 if result.is_closed() {
                     return;
                 }
-                let value = work();
+                let value =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| ());
                 // A running job owns the slot even if the caller cancels. Its
                 // Zeroizing inputs have been dropped before admitting another job.
                 drop(permit);
                 let _ = result.send(value);
             }))
             .map_err(|_| ())?;
-        receive.await.map_err(|_| ())
+        receive.await.map_err(|_| ())?
     }
 }
 #[cfg(test)]
@@ -71,7 +72,7 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(pool.run(|| std::thread::current().id()).await.unwrap(), id);
         }
-        assert!(pool.run(|| -> () { panic!("test failure") }).await.is_err());
+        assert!(pool.run::<()>(|| panic!("test failure")).await.is_err());
         assert_eq!(pool.run(|| std::thread::current().id()).await.unwrap(), id);
     }
     #[tokio::test]
