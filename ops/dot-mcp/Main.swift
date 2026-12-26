@@ -1,0 +1,99 @@
+import Foundation
+import CryptoKit
+import Darwin
+
+/// Discovery must agree with the pinned contract before a name can be dispatched.
+/// In particular a write cannot masquerade as a read using an annotation alone.
+func discover(_ s:URLSession,_ access:String) async throws -> [Obj] {
+    let i=try await rpc(s,access,1,"initialize",["protocolVersion":protocolVersion,"capabilities":[:],"clientInfo":["name":"co-partner-dot-manual","version":"3"]])
+    guard i["protocolVersion"] as? String==protocolVersion,
+          (i["serverInfo"] as? Obj)?["name"] as? String=="co-partner" else {throw Fail.invalid}
+    _=try await rpc(s,access,nil,"notifications/initialized")
+    let list=try await rpc(s,access,2,"tools/list")
+    guard let all=list["tools"] as? [Obj], list["nextCursor"]==nil,
+          all.count==approvedCatalog.count, Set(all.compactMap{$0["name"] as? String})==Set(approvedCatalog.keys) else {throw Fail.invalid}
+    for tool in all {
+        guard let n=tool["name"] as? String, let p=approvedCatalog[n],
+              let a=tool["annotations"] as? Obj, let read=a["readOnlyHint"] as? Bool,
+              let risk=a["destructiveHint"] as? Bool, read == (p["read"] as? Bool),
+              risk == (p["destructive"] as? Bool), a["idempotentHint"] as? Bool==true,
+              let schema=tool["inputSchema"] as? Obj, let props=schema["properties"] as? Obj,
+              Set(props.keys)==Set(p["properties"] as? [String] ?? []),
+              Set(schema["required"] as? [String] ?? [])==Set(p["required"] as? [String] ?? []),
+              tool["outputSchema"] is Obj else {throw Fail.invalid}
+    }
+    return all
+}
+
+func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Obj {
+    let result=try await rpc(s,access,3,"tools/call",["name":intent.name,"arguments":intent.arguments])
+    guard let err=result["isError"] as? Bool, let out=result["structuredContent"] as? Obj, let ok=out["ok"] as? Bool,
+          ok != err else {throw Fail.invalid}
+    if err {
+        let raw=(out["error"] as? Obj)?["code"] as? String ?? ""
+        // Never surface server text, user content, credentials or the response body as diagnostics.
+        let safe=["FORBIDDEN","INVALID_ARGUMENT","NOT_FOUND","ALREADY_EXISTS","REVISION_CONFLICT","IDEMPOTENCY_CONFLICT","LIMIT_EXCEEDED","AUTHENTICATION_REQUIRED","INVALID_TRANSITION","PROJECT_DISABLED","REVIEW_INDEPENDENCE_REQUIRED","LEASE_EXPIRED","EXECUTION_REVOKED","STALE_FENCE","EVIDENCE_REQUIRED","RECONCILIATION_REQUIRED","SERVICE_UNAVAILABLE","DB_BUSY"]
+        throw Fail.rejected(safe.contains(raw) ? raw : "SERVER_REJECTED")
+    }
+    return out
+}
+
+@main struct Main {
+    static func main() async {
+        var attempted=false
+        do {
+            let args=Array(CommandLine.arguments.dropFirst())
+            if args==["enroll"] || args==["re-enroll"] {try await enroll(args[0]=="re-enroll");return}
+            if args==["self-test"] {
+                let sample=Data(#"{"name":"co_partner_project_list","arguments":{}}"#.utf8)
+                let check=try CallIntent(sample)
+                guard check.isRead, approvedCatalog.count==41, validSecret(Data(("cpk_"+String(repeating:"A",count:43)).utf8)), !validSecret(Data(repeating:65,count:43)),
+                      (try? check.preview(now:0,registration:"00000000-0000-4000-8000-000000000000")) == nil else {throw Fail.invalid}
+                print("PASS: local pinned profile, catalog and manual read/write boundary; no network or credentials");return
+            }
+            let now={ Int(Date().timeIntervalSince1970) }
+            var intent:CallIntent?, sink:PrivateResult?, expiration=0, digest="", approvalRef=""
+            if args==["plan"] {
+                let v=try CallIntent(inputBytes()); guard !v.isRead,let id=try registeredClient() else {throw Fail.denied};try emit(try v.preview(now:now(),registration:id));return
+            } else if args==["read"] {
+                let value=try CallIntent(inputBytes()); guard value.isRead else {throw Fail.denied}; intent=value
+            } else if args.count==8 && args[0]=="apply" && args[1]=="--intent" && args[4]=="--approval-ref" && args[6]=="--result" {
+                guard let end=Int(args[3]), (8...128).contains(args[5].utf8.count), args[5].utf8.allSatisfy({(65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45,46,58,95].contains($0)}) else {throw Fail.invalid}
+                let value=try CallIntent(inputBytes()); guard !value.isRead,let id=try registeredClient() else {throw Fail.denied};try value.verifyBinding(expires:end,digest:args[2],now:now(),registration:id)
+                expiration=end;digest=args[2];approvalRef=args[5];intent=value;sink=try PrivateResult(path:args[7])
+            } else if ![["tools"],["verify"]].contains(args) {throw Fail.unsupported}
+            let s=session();defer{s.invalidateAndCancel()}
+            var (boundID,data)=try loadCredential(); defer{data.resetBytes(in:0..<data.count)}
+            let a=String(decoding:data,as:UTF8.self), all=try await discover(s,a)
+            if args==["tools"] {try emit(all);return}
+            if args==["verify"] {
+                let probe=try CallIntent(Data(#"{"name":"co_partner_project_list","arguments":{}}"#.utf8))
+                let p=try await call(s,a,probe)
+                guard let items=(p["result"] as? Obj)?["items"] as? [Obj] else {throw Fail.invalid}
+                try emit(["initialize":"PASS","tools":all.count,"read_only":approvedCatalog.values.filter{$0["read"] as? Bool==true}.count,"project_list":"PASS","visible_projects":items.count,"registered_client_id":boundID,"automatic_execution":false]);return
+            }
+            guard let value=intent else {throw Fail.invalid}
+            if let privateResult=sink {
+                try value.verifyBinding(expires:expiration,digest:digest,now:now(),registration:boundID)
+                try privateResult.verifyReservation()
+                attempted=true
+                let out=try await call(s,a,value)
+                try privateResult.store(out)
+                try emit(["ok":true,"tool":value.name,"intent_sha256":digest,"approval_ref_sha256":SHA256.hash(data:Data(approvalRef.utf8)).map{String(format:"%02x",$0)}.joined(),"result_saved":true])
+            } else {
+                guard value.isRead else {throw Fail.denied}
+                try emit(try await call(s,a,value))
+            }
+        } catch Fail.enrollmentUnconfirmed {fputs("登记请求已发起，邀请可能已消耗；此次未更新本机凭据。请先在管理工作台核对并撤销孤立登记，再生成新邀请。不要自动重试。\n",stderr);exit(1)}
+        catch Fail.keychain(let code) {fputs("Keychain status \(code); no credentials printed.\n",stderr);exit(1)}
+        catch Fail.rejected(let code) {fputs("Co-Partner rejected this call: \(code).\n",stderr);exit(1)}
+        catch let limit as WireBoundary { fputs("Transport stopped: \(limit.rawValue).\n",stderr); failure(attempted) }
+        catch Fail.http(let code) {fputs("HTTP \(code).\n",stderr);failure(attempted)}
+        catch {failure(attempted)}
+    }
+    static func failure(_ attempted:Bool)->Never {
+        fputs(attempted ? "Write outcome unconfirmed. Inspect project/audit; keep identical idempotency key. No automatic retry.\n" : "Rejected before mutation. Verify command, request, profile and approval.\n",stderr)
+        exit(1)
+    }
+}
+
