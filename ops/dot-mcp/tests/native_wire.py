@@ -110,6 +110,11 @@ def main():
         assert json.loads(cmd(exe,["verify"]).stdout)=={"initialize":"PASS","tools":41,"read_only":16,"project_list":"PASS","visible_projects":1,"automatic_execution":False}
         assert len(json.loads(cmd(exe,["tools"]).stdout))==41;assert calls==["co_partner_project_list"]
         print("fixture OAuth verify and tools/list PASS",flush=True)
+        path_probe=root/"path-probe"
+        run("swiftc","-parse-as-library",binding,swift/"Transport.swift",swift/"CallIntent.swift",swift/"tests/PathProbe.swift","-o",path_probe)
+        inspected=subprocess.run([str(path_probe),str(root/"physical-test")],capture_output=True,text=True,timeout=10)
+        print(inspected.stdout.strip(),flush=True);assert inspected.returncode==0
+
         for idx,name in enumerate(["requirement_create","requirement_create","project_set_enabled"]):
             arg={"project_id":project,"idempotency_key":"fixture-idempotent-001"}
             if name=="requirement_create":arg.update(title="Fixture",body_markdown="confidential-fixture",acceptance_criteria=[{"id":"a","text":"x"}])
