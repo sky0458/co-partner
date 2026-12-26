@@ -189,8 +189,7 @@ async fn web_status(State(d): State<Desk>, h: HeaderMap) -> Response {
     if h.contains_key(header::AUTHORIZATION) || super::external_lane(&h, &d.http).is_err() {
         return auth_response(StatusCode::FORBIDDEN);
     }
-    // A verified explicitly configured non-native host retains the old transport
-    // indication. Never return this fallback for a malformed or foreign Host/Origin.
+    // Only the configured HTTPS authority may issue a Web session challenge.
     if !native_site(&d, &h) {
         return auth_response(StatusCode::NOT_FOUND);
     }
@@ -200,6 +199,14 @@ async fn web_status(State(d): State<Desk>, h: HeaderMap) -> Response {
                 Json(json!({"authenticated":true,"session":v})).into_response(),
             );
         }
+    }
+    // Status is also read by every sibling tab after logout. Reusing the same
+    // valid HttpOnly challenge prevents a status GET from invalidating another
+    // tab's login form; reads do not extend its original ten-minute lifetime.
+    if let Some(csrf) = unique_cookie(&h, LOGIN_CSRF_COOKIE).filter(|v| random_id(v).is_some()) {
+        return management_response(
+            Json(json!({"authenticated":false,"csrf":csrf})).into_response(),
+        );
     }
     let csrf = Uuid::new_v4().to_string();
     let mut r =
@@ -325,6 +332,7 @@ async fn web_logout(
         Ok(true) => {
             let mut r = auth_response(StatusCode::NO_CONTENT);
             cookie(&mut r, WEB_COOKIE, "", 0);
+            cookie(&mut r, LOGIN_CSRF_COOKIE, &Uuid::new_v4().to_string(), 600);
             r
         }
         Ok(false) => auth_response(StatusCode::FORBIDDEN),

@@ -28,6 +28,7 @@ jobs:
           python3 scripts/access_key_schema_test.py
           python3 scripts/access_key_http_test.py target/debug/co-partner
           python3 scripts/web_admin_e2e.py target/debug/co-partner
+          python3 scripts/mcp_http_smoke.py target/debug/co-partner
       - name: Historical stdio fixture transport only, isolated from production build
         run: |
           CARGO_TARGET_DIR="$RUNNER_TEMP/fixture" cargo build --locked -p co-partner-bootstrap --features qualification-fixtures

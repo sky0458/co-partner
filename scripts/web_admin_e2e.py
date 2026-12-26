@@ -19,6 +19,9 @@ def web_login(client,login,password,origin):
         client.cookies.delete("__Host-cp_web_session")
         status=client.get("/ui/web/status");assert status.status_code==200
     csrf=status.json()["csrf"]
+    sibling=client.get("/ui/web/status")
+    assert sibling.status_code==200 and sibling.json()["csrf"]==csrf
+    assert "set-cookie" not in sibling.headers  # neither rotate nor extend validity by reading
     response=client.post("/ui/web/login",json={"login":login,"password":password,"csrf":csrf},headers={"Origin":origin,"X-CP-CSRF":csrf})
     assert response.status_code==200,response.status_code
     return web_headers(response.cookies.get("__Host-cp_web_session"),response.json()["session"]["csrf"],origin)

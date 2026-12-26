@@ -132,19 +132,6 @@ try {
       "real Web login failed for isolated " + who,
     );
   }
-  async function statusWithoutRotatingLoginCsrf(p) {
-    // An anonymous status GET rotates its prelogin cookie. Read the same snapshot
-    // in a separate jar so the genuine browser's displayed login form stays valid.
-    const check = await request.newContext({
-      baseURL: cfg.origin,
-      storageState: await p.context().storageState(),
-    });
-    try {
-      return await (await check.get("/ui/web/status")).json();
-    } finally {
-      await check.dispose();
-    }
-  }
   async function separate() {
     return await (
       await b.newContext({ viewport: { width: 1360, height: 860 } })

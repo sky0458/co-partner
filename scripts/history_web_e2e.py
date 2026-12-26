@@ -86,7 +86,10 @@ def main(old,new):
             for name,values in before.items():
                 if name in removed: assert name not in after;continue
                 target=name.replace("oauth_","identity_",1) if name.startswith("oauth_") else name
-                assert after[target]==values,target
+                # 0017 retains legacy audit rows exactly, adding two nullable
+                # public key-ID columns. No historical ID may be fabricated.
+                expected=[tuple(row)+(None,None) for row in values] if target=="identity_admin_events" else values
+                assert after[target]==expected,target
             assert not any(k.startswith("oauth_") for k in after)
             assert "historical_tasks" in after and "web_jwt_sessions" in after and not after["web_jwt_sessions"]
             def rpc(h,token):return h.post("/mcp",headers={"Authorization":"Bearer "+token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"})
