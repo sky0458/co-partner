@@ -420,23 +420,19 @@
   });
   $effect(() => {
     if (!ready) return;
-    return desk.observe(
-      { topic: "agents", project: project || undefined, limit: 100 },
-      (v) => (agents = v),
-    );
-  });
-  $effect(() => {
     const selected = project;
-    if (!ready || !selected) return;
     return desk.observe(
-      { topic: "projects", project: selected, limit: 1 },
+      { topic: "agents", project: selected || undefined, limit: 100 },
       (v) =>
         untrack(() => {
           if (project !== selected) return;
+          agents = v;
+          // Even off-page selections are checked against the authoritative current
+          // membership. Never infer access from a cached display label.
           if (
-            v.state === "forbidden" ||
-            (v.state === "live" &&
-              !v.rows.some((r) => r.id === selected && r.enabled))
+            selected &&
+            (v.state === "forbidden" ||
+              (v.state === "live" && v.meta.selectedProjectAvailable !== true))
           ) {
             project = "";
             agent = "";

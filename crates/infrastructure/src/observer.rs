@@ -139,16 +139,26 @@ impl SqliteControlTransaction {
                     .fetch_all(&mut *self.tx)
                     .await
                     .map_err(storage)?;
-                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-                    .bind(actor)
-                    .bind(&q.project)
-                    .bind(&q.agent)
-                    .fetch_one(&mut *self.tx)
-                    .await
-                    .map_err(storage)?;
+                // The filtered agent list already subscribes to this project's
+                // authorization. Include its visibility in that same snapshot,
+                // rather than opening a ninth WS subscription just to watch an ID.
+                let (total, available): (i64, Option<bool>) = sqlx::query_as(&format!(
+                    "SELECT (SELECT count(*) FROM ({rel})), CASE WHEN ?4 AND ?2 IS NOT NULL THEN EXISTS(SELECT 1 FROM projects p WHERE p.id=?2 AND p.enabled=1 AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.id AND m.principal_id=?1 AND m.revoked_at_ms IS NULL)) END"
+                ))
+                .bind(actor)
+                .bind(&q.project)
+                .bind(&q.agent)
+                .bind(q.topic == Topic::Agents)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(storage)?;
+                let mut meta = json!({"total":total});
+                if let Some(available) = available {
+                    meta["selectedProjectAvailable"] = json!(available);
+                }
                 ObservationPage {
                     rows: decode(raw)?,
-                    meta: json!({"total":total}),
+                    meta,
                 }
             }
             Topic::Tasks => {

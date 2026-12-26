@@ -8,6 +8,7 @@ export class ReviewFailure extends Error {
 export type Row = { id: string; [key: string]: any };
 export type Meta = {
   admin?: boolean;
+  selectedProjectAvailable?: boolean;
   total?: number;
   attention?: number;
   claimability?: string;
