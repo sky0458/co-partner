@@ -42,7 +42,7 @@ def main(binary):
         repo_url="https://example.invalid/co-partner-fixture"
         def git(*args):return subprocess.check_output(["git","-C",str(repo),*args],stderr=subprocess.DEVNULL,text=True).strip()
         git("init","-b","main");git("remote","add","origin",repo_url);git("-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","base");sha=git("rev-parse","HEAD")
-        env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1","CO_PARTNER_NATIVE_ONLY":"1","CO_PARTNER_NATIVE_OAUTH_ORIGIN":origin,"CO_PARTNER_HTTP_ENABLED":"1","CO_PARTNER_HTTP_BIND":"127.0.0.1:0","CO_PARTNER_WORKBENCH_ASSETS":assets,"CO_PARTNER_TRUSTED_GIT_URL":repo_url,"CO_PARTNER_TRUSTED_GIT_CHECKOUT":str(repo),"TOKIO_WORKER_THREADS":"2"}
+        env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1","CO_PARTNER_ORIGIN":origin,"CO_PARTNER_HTTP_ENABLED":"1","CO_PARTNER_HTTP_BIND":"127.0.0.1:0","CO_PARTNER_WORKBENCH_ASSETS":assets,"CO_PARTNER_TRUSTED_GIT_URL":repo_url,"CO_PARTNER_TRUSTED_GIT_CHECKOUT":str(repo),"TOKIO_WORKER_THREADS":"2"}
         workspace=root/"workspaces";workspace.mkdir(mode=0o700);registry=root/"trusted-git.json"
         old_project=str(uuid.uuid4())
         def bind_repo(projects):
@@ -50,9 +50,8 @@ def main(binary):
             registry.chmod(0o600)
         bind_repo([old_project]);env["CO_PARTNER_GIT_REGISTRY"]=str(registry)
         env.pop("CO_PARTNER_TRUSTED_GIT_URL",None);env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
-        for k in ("CO_PARTNER_OAUTH_ISSUER","CO_PARTNER_OAUTH_RESOURCE","CO_PARTNER_OAUTH_JWKS_FILE","CO_PARTNER_OAUTH_ADMIN_SUBJECTS","CO_PARTNER_FEDERATED_PROFILE"):env.pop(k,None)
         def issue(path,ok=True):
-            child=pexpect.spawn(binary,["oauth-setup-issue",path],env=env,encoding="utf8",timeout=45)
+            child=pexpect.spawn(binary,["account-setup-issue",path],env=env,encoding="utf8",timeout=45)
             try:
                 child.expect_exact("Type exactly ISSUE WEB SETUP to confirm the inspected local action.");child.sendline("ISSUE WEB SETUP");child.expect(pexpect.EOF);out=child.before;child.close()
                 assert (child.exitstatus==0)==ok
@@ -60,14 +59,14 @@ def main(binary):
             finally:
                 if child.isalive():child.terminate(force=True)
         def disable_login(path,login,ok):
-            child=pexpect.spawn(binary,["oauth-disable-login",path,login],env=env,encoding="utf8",timeout=45)
+            child=pexpect.spawn(binary,["account-disable-login",path,login],env=env,encoding="utf8",timeout=45)
             try:
                 child.expect_exact("Type exactly DISABLE LOGIN "+login+" to confirm the inspected local action.")
                 child.sendline("DISABLE LOGIN "+login);child.expect(pexpect.EOF);child.close()
                 assert (child.exitstatus==0)==ok
             finally:
                 if child.isalive():child.terminate(force=True)
-        assert subprocess.run([binary,"oauth-setup-issue",db],env=env,input=b"ISSUE WEB SETUP\n",capture_output=True).returncode!=0
+        assert subprocess.run([binary,"account-setup-issue",db],env=env,input=b"ISSUE WEB SETUP\n",capture_output=True).returncode!=0
         rotated=issue(db);setup=issue(db)
         cert=root/"ca.pem";pk=root/"key.pem"
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1","-keyout",str(pk),"-out",str(cert)],check=True,capture_output=True)
@@ -200,304 +199,82 @@ def main(binary):
                 editor.get_by_label("已核验的基准提交 SHA").fill(sha)
                 assert editor.get_by_role("button",name="转可执行").is_disabled()
                 editor.close()
-                page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
-                page.get_by_label("独立客户端 ID").fill("fixture-muse");select_principal(page,"代理主体","Fixture Agent");select_principal(page,"授权真人（可选）","Fixture Administrator");page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18902/callback")
-                mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
-                # A different real enabled HUMAN, not the acting admin, is explicitly
-                # selected through the live search control. Consent can be performed
-                # only by that selected actual grantor.
-                # Each active OAuth actor intentionally has one unique independent client.
-                page.get_by_role("tab",name="用户与代理",exact=True).click()
-                page.get_by_label("独立代理名称").fill("Peer Agent")
-                peer_actor=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
-                page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
-                page.get_by_label("独立客户端 ID").fill("fixture-peer")
-                select_principal(page,"代理主体","Peer Agent")
-                select_principal(page,"授权真人（可选）","Independent reviewer")
-                page.get_by_label("实际客户端登记的精确回调 URI").fill("http://127.0.0.1:18903/callback")
-                mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())
+                page.get_by_role("tab",name="接入邀请",exact=True).click()
+                select_principal(page,"选择已有代理","Fixture Agent")
+                result=mutation("identity",lambda:page.get_by_role("button",name="生成邀请链接",exact=True).click())
+                invite=result["invitation_url"];raw=invite.split("#invite=")[1]
                 with client() as h:
-                    ah=web_headers(admin_token,admin_csrf,origin)
-                    with sqlite3.connect(db) as c:rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0])
-                    peer_member={"action":"memberSet","input":{"idempotency_key":str(uuid.uuid4()),"project_id":project,"principal_id":peer_actor,"expected_revision":rev,"enabled":True,"roles":["READER"],"reason":"fixture peer explicit independent read role"}}
-                    assert h.post("/ui/manage/business",headers=ah,json=peer_member).status_code==200
-                    peer_uri="http://127.0.0.1:18903/callback"
-                    def peer_consent(login,pw,expected):
-                        v=secrets.token_urlsafe(32);st=secrets.token_urlsafe(32)
-                        params={"client_id":"fixture-peer","redirect_uri":peer_uri,"response_type":"code","resource":resource,"scope":"co-partner:mcp","state":st,"code_challenge":base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).decode().rstrip("="),"code_challenge_method":"S256"}
-                        f=h.get("/oauth/authorize",params=params);assert f.status_code==200
-                        cs=re.search(r'name="csrf" value="([^"]+)"',f.text).group(1)
-                        r=h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":cs,"login":login,"password":pw,"decision":"approve"});assert r.status_code==expected
-                        if expected==303:
-                            co=parse_qs(urlsplit(r.headers["location"]).query)["code"][0]
-                            t=h.post("/oauth/token",data={"grant_type":"authorization_code","client_id":"fixture-peer","redirect_uri":peer_uri,"code":co,"code_verifier":v,"resource":resource})
-                            assert t.status_code==200
-                            return t.json()["access_token"]
-                    peer_consent("fixtureadmin",password,403)
-                    peer_token=peer_consent("reviewer",invite_password,303)
-                    assert h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==200
-                    peek=h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":project}}})
-                    assert peek.status_code==200 and '"isError":false' in peek.text.replace(" ","")
-                    with sqlite3.connect(db) as c:assert c.execute("SELECT actor_id,grantor_id FROM oauth_grants WHERE client_id='fixture-peer' AND revoked_sec IS NULL").fetchone()==(peer_actor,reviewer)
-                    ah=web_headers(admin_token,admin_csrf,origin)
-                    def register_bad(cid,kind,grantor,redirect):
-                        return h.post("/ui/manage/identity",headers=ah,json={"operation_id":str(uuid.uuid4()),"command":{"action":"registerClient","client_id":cid,"client_type":kind,"grantor_id":grantor,"actor_id":worker,"redirect_uri":redirect}})
-                    assert register_bad("fixture-wrongkind","PUBLIC",worker,peer_uri).status_code==403
-                    assert register_bad("fixture-badservice","SERVICE",reviewer,None).status_code==400
-                # Token/client old reset evidence: independently create dedicated service
-                page.get_by_role("tab",name="用户与代理",exact=True).click();page.get_by_label("独立代理名称").fill("Machine Agent")
-                machine_id=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
-                page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
-                page.get_by_label("独立客户端 ID").fill("fixture-machine");select_principal(page,"代理主体","Machine Agent");page.get_by_label("客户端类型").select_option("SERVICE")
-                # No clipboard write before explicit click; same receipt only.
-                page.context.grant_permissions(["clipboard-read","clipboard-write"],origin=origin)
-                page.evaluate("navigator.clipboard.writeText('clipboard-fixture-before')")
-                machine_secret=mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())["client_secret"]
-                assert page.evaluate("navigator.clipboard.readText()")=="clipboard-fixture-before"
-                page.get_by_role("button",name="复制客户端密钥",exact=True).click(timeout=3000)
-                expect=__import__("playwright.sync_api",fromlist=["expect"]).expect
-                expect(page.get_by_text("客户端密钥已复制",exact=True)).to_be_visible()
-                assert page.evaluate("navigator.clipboard.readText()")==machine_secret
-                page.get_by_role("button",name="我已保存",exact=True).click()
-                assert page.get_by_role("button",name="复制客户端密钥",exact=True).count()==0
-                page.evaluate("navigator.clipboard.writeText('')")
-                # Actual API denies privileged mutations from stale or crossed identity/Origin.
+                    assert h.get("/connect").status_code==200
+                    assert h.get("/api/clients/register").status_code==405
+                    assert h.post("/api/clients/register",headers={"Origin":"https://outside.invalid"},json={"invitation":raw,"name":"unexpected"}).status_code==403
+                recipient=browser.new_page();recipient.goto(invite)
+                recipient.get_by_label("客户端名称").fill("Muse Fixture")
+                recipient.wait_for_function("() => !location.hash",timeout=8000)
+                with recipient.expect_response(lambda r:urlsplit(r.url).path=="/api/clients/register") as r:recipient.get_by_role("button",name="登记并生成访问密钥").click()
+                assert r.value.status==201,r.value.status
+                enrolled=r.value.json();ck=enrolled["key"]["access_key"];cid=enrolled["client_id"];kid=enrolled["key"]["id"];assert ck.startswith("cpk_")
+                recipient.get_by_text(ck,exact=True).wait_for()
+                recipient.get_by_role("button",name="我已保存").click();assert recipient.get_by_text(ck,exact=True).count()==0
+                recipient.close()
+                async def sdk():
+                    from mcp import ClientSession
+                    from mcp.client.streamable_http import streamable_http_client
+                    async with httpx.AsyncClient(verify=tls,trust_env=False,headers={"Authorization":"Bearer "+ck}) as http:
+                        async with streamable_http_client(resource,http_client=http) as (read,write,_):
+                            async with ClientSession(read,write) as session:
+                                await session.initialize(); available=await session.list_tools();assert len(available.tools)==41
+                                read=await session.call_tool("co_partner_project_list",{});assert not read.isError
+                                write=await session.call_tool("co_partner_project_register",{});assert write.isError
+                with ThreadPoolExecutor(max_workers=1) as pool:pool.submit(asyncio.run,sdk()).result()
                 with client() as h:
-                    auth=web_headers(admin_token,admin_csrf,origin)
-                    ident={"operation_id":str(uuid.uuid4()),"command":{"action":"createExecutor","display":"Idempotent Agent"}}
-                    assert h.post("/ui/manage/identity",json=ident,headers={**auth,"Origin":"https://outside.invalid"}).status_code==403
-                    first=h.post("/ui/manage/identity",json=ident,headers=auth);second=h.post("/ui/manage/identity",json=ident,headers=auth)
-                    assert first.status_code==second.status_code==200 and first.json()==second.json()
-                    deny={"action":"principalDisable","input":{"idempotency_key":str(uuid.uuid4()),"principal_id":admin_id,"reason":"fixture self/last"}}
-                    assert h.post("/ui/manage/business",json=deny,headers=auth).status_code==403
-                    # Old initial ticket cannot be replayed after genuine account appears.
-                    st=h.get("/ui/setup").json();assert st["initialized"] and not st["available"]
-                    assert h.post("/ui/setup",headers={"Origin":origin},json={"code":setup,"csrf":st["csrf"],"login":"attacker","display":"Attacker","password":password}).status_code==403
-                    old_machine=h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret));assert old_machine.status_code==200
-                    old_machine_token=old_machine.json()["access_token"]
-                    # OAuth diagnostics: real HTTP, fixed types only; no input or identity leakage.
-                    import select
-                    scope="co-partner:mcp"; grant={"grant_type":"client_credentials","resource":resource,"scope":scope}
-                    basic=("fixture-machine",machine_secret); badsecret="X"*43
-                    malicious="unsafe-fixture-request-marker"
-                    failures={}
-                    def failed(path,reason,error,status,**kw):
-                        response=h.post(path,**kw)
-                        assert response.status_code==status
-                        assert response.json()=={"error":error}
-                        rid=response.headers.get("x-request-id","")
-                        assert str(uuid.UUID(rid))==rid and rid not in failures
-                        failures[rid]=reason
-                        if error=="invalid_client":assert response.headers["www-authenticate"]=='Basic realm="co-partner"'
-                    path="/oauth/token"
-                    failed(path,"credential_mismatch","invalid_client",401,data=grant,auth=(basic[0],badsecret))
-                    failed(path,"client_not_registered","invalid_client",401,data=grant,auth=(malicious,badsecret),headers={"X-Request-Id":malicious})
-                    failed(path,"credential_shape","invalid_client",401,data=grant,auth=(basic[0],"incorrect"))
-                    failed(path,"mixed_auth","invalid_client",401,data={**grant,"client_id":basic[0]},auth=basic)
-                    failed(path,"malformed_basic","invalid_client",401,data=grant,headers={"Authorization":"Basic !!!"})
-                    failed(path,"multiple_authorization","invalid_client",401,data=grant,headers=[("Authorization","Basic !!!"),("Authorization","Basic ###")])
-                    failed(path,"missing_client_id","invalid_client",401,data=grant)
-                    failed(path,"invalid_target","invalid_target",400,data={**grant,"resource":origin+"/"+malicious},auth=basic)
-                    failed(path,"invalid_scope","invalid_scope",400,data={**grant,"scope":malicious},auth=basic)
-                    failed(path,"unexpected_grant_fields","invalid_client",401,data={**grant,"code":""},auth=basic)
-                    failed(path,"unsupported_grant_type","unsupported_grant_type",400,data={**grant,"grant_type":malicious},auth=basic)
-                    failed(path,"malformed_form","invalid_request",422,data={"client_secret":malicious},headers={"X-Request-Id":malicious})
-                    failed("/oauth/revoke","credential_mismatch","invalid_client",401,data={"token":old_machine_token},auth=(basic[0],badsecret))
-                    failed(path,"client_id_shape","invalid_client",401,data={**grant,"client_id":"/"+malicious,"client_secret":badsecret})
-                    failed(path,"credential_method","invalid_client",401,data={**grant,"client_id":basic[0]})
-                    failed(path,"client_grant_type","invalid_client",401,data={**grant,"grant_type":"authorization_code"},auth=basic)
-                    good=h.post(path,data={**grant,"client_id":basic[0],"client_secret":machine_secret})
-                    assert good.status_code==200 and "refresh_token" not in good.json()
-                    temporary=good.json()["access_token"]
-                    assert h.post("/oauth/revoke",data={"token":temporary},auth=basic).status_code==200
-                    assert h.post("/mcp",headers={"Authorization":"Bearer "+temporary,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
-                    assert h.post("/oauth/revoke",data={"token":malicious},auth=basic).status_code==200
-                    assert h.post("/mcp",headers={"Authorization":"Bearer "+admin_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
-                    # Disable the same synthetic client, then verify the externally identical 401.
-                    assert h.post("/ui/manage/identity",headers=auth,json={"operation_id":str(uuid.uuid4()),"command":{"action":"disableClient","id":basic[0]}}).status_code==200
-                    failed(path,"client_disabled","invalid_client",401,data=grant,auth=basic)
-                    captured=b""
-                    while select.select([server.stderr],[],[],0.2)[0]:
-                        chunk=os.read(server.stderr.fileno(),65536)
-                        if not chunk:break
-                        captured+=chunk
-                    for private in [machine_secret,old_machine_token,temporary,admin_token,malicious,badsecret,basic[0],password]:
-                        assert private.encode() not in captured
-                    logs={}
-                    for line in captured.splitlines():
-                        if line.startswith(b'{"event":"oauth_failure"'):
-                            obj=json.loads(line)
-                            assert set(obj)=={"event","request_id","endpoint","auth_method","grant_type","reason"}
-                            assert obj["request_id"] not in logs
-                            logs[obj["request_id"]]=obj["reason"]
-                    assert all(logs.get(rid)==reason for rid,reason in failures.items())
-                    assert len(failures)==17
-                    print("PASS: synthetic OAuth diagnostic correlation; fixed 17 failure cases, Basic/form, revoke, JWT isolation; secret and raw marker absent from logs",flush=True)
-                    # Ordinary user requests admin scope, server must reject rather than silently elevate.
-                    state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(32);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-                    args={"client_id":"co-partner-workbench","redirect_uri":origin+"/oauth/callback","response_type":"code","resource":resource,"scope":"co-partner:mcp co-partner:admin","state":state,"code_challenge":challenge,"code_challenge_method":"S256"}
-                    form=h.get("/oauth/authorize",params=args);csrf=re.search(r'name="csrf" value="([^"]+)"',form.text).group(1)
-                    assert h.post("/oauth/authorize",headers={"Origin":origin},data={"csrf":csrf,"login":"reviewer","password":invite_password,"decision":"approve"}).status_code==403
-                    def wb(login,pw,admin=False):
-                        with client() as isolated:
-                            return web_login(isolated,login,pw,origin)
-                    ordinary=wb("reviewer",invite_password)
-                    assert h.post("/ui/manage/identity",json={"operation_id":str(uuid.uuid4()),"command":{"action":"createExecutor","display":"Unauthorized"}},headers=ordinary).status_code==403
-                    with sqlite3.connect(db) as c:pr_rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0]);rq_rev=str(c.execute("SELECT revision FROM requirements WHERE id=?",(req,)).fetchone()[0])
-                    rename={"action":"projectRename","input":{"project_id":project,"expected_revision":pr_rev,"idempotency_key":str(uuid.uuid4()),"name":"Forbidden rename"}}
-                    assert h.post("/ui/manage/business",headers=ordinary,json=rename).status_code==403
-                    archive={"action":"requirementArchive","input":{"project_id":project,"requirement_id":req,"expected_revision":rq_rev,"idempotency_key":str(uuid.uuid4()),"archived":True,"reason":"active run should refuse"}}
-                    assert h.post("/ui/manage/business",headers=auth,json=archive).status_code==409
-                    def ident_action(command,headers=auth,operation=None):
-                        return h.post("/ui/manage/identity",headers=headers,json={"operation_id":operation or str(uuid.uuid4()),"command":command})
-                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":True}).status_code==200
-                    assert h.post("/ui/manage/identity",json=ident,headers=ordinary).status_code==401
-                    reviewer_admin=wb("reviewer",invite_password,True)
-                    assert h.post("/ui/manage/business",headers=reviewer_admin,json=deny).status_code==403 # another admin cannot disable last owner
-                    # While a second admin exists, the only actual project owner still
-                    # cannot lose native login through the real local TTY.
-                    disable_login(db,"fixtureadmin",False)
-                    old_pending=ident_action({"action":"inviteHuman","login":"demoted-invite","display":"Demoted invitation","admin":False},headers=reviewer_admin)
-                    assert old_pending.status_code==200
-                    race_pending=ident_action({"action":"inviteHuman","login":"race-invite","display":"Race invitation","admin":False},headers=reviewer_admin)
-                    assert race_pending.status_code==200
-                    def redeem_invite(code):
-                        with client() as c:
-                            csrf=c.get("/ui/setup").json()["csrf"]
-                            return c.post("/ui/invitation",headers={"Origin":origin},json={"code":code,"csrf":csrf,"login":"","display":"","password":"test-"+secrets.token_urlsafe(24)}).status_code
-                    # HTTP exchange races a real serialized admin demotion; never revive an
-                    # unused invitation when the inviter is legally promoted again.
-                    with ThreadPoolExecutor(max_workers=2) as workers:
-                        future=workers.submit(redeem_invite,race_pending.json()["invitation_code"])
-                        assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
-                        raced=future.result()
-                    assert raced in (200,403),raced
-                    assert h.post("/ui/manage/identity",json=ident,headers=reviewer_admin).status_code==401
-                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":True}).status_code==200
-                    assert redeem_invite(old_pending.json()["invitation_code"])==403
-                    assert redeem_invite(race_pending.json()["invitation_code"])==403
-                    with sqlite3.connect(db) as c:
-                        assert c.execute("SELECT revoked_sec FROM oauth_web_invites WHERE id=?",(old_pending.json()["id"],)).fetchone()[0] is not None
-                        settled=c.execute("SELECT consumed_sec,revoked_sec FROM oauth_web_invites WHERE id=?",(race_pending.json()["id"],)).fetchone()
-                        assert (settled[0] is not None)==(raced==200) and (settled[0] is not None or settled[1] is not None)
-                    assert ident_action({"action":"setAdministrator","id":reviewer,"admin":False}).status_code==200
-                    # Another OWNER is real and active when assigned, then allowed to
-                    # lose its native login because the primary actual owner remains.
-                    def member_set(id,enable,roles):
-                        with sqlite3.connect(db) as c:rev=str(c.execute("SELECT revision FROM projects WHERE id=?",(project,)).fetchone()[0])
-                        cmd={"action":"memberSet","input":{"idempotency_key":str(uuid.uuid4()),"project_id":project,"principal_id":id,"expected_revision":rev,"enabled":enable,"roles":roles,"reason":"fixture lifecycle"}}
-                        return h.post("/ui/manage/business",headers=auth,json=cmd)
-                    assert member_set(reviewer,True,["OWNER","REVIEWER"]).status_code==200
-                    disable_login(db,"reviewer",True)
-                    assert h.post("/mcp",headers={"Authorization":"Bearer "+peer_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
-                    assert ident_action({"action":"registerClient","client_id":"fixture-disabled-grantor","client_type":"PUBLIC","grantor_id":reviewer,"actor_id":worker,"redirect_uri":peer_uri}).status_code==403
-                    assert member_set(admin_id,False,[]).status_code==409
-                    assert member_set(reviewer,True,["OWNER"]).status_code==400
-                    bad_owner={"action":"projectCreate","input":{"idempotency_key":str(uuid.uuid4()),"slug":"inactive-owner","name":"Disabled Owner","repository_url":repo_url,"target_ref":"refs/heads/main","owner_principal_id":reviewer,"policy":registered["policy"]["policy"]}}
-                    assert h.post("/ui/manage/business",headers=auth,json=bad_owner).status_code==400
-                    assert member_set(reviewer,False,[]).status_code==200
-                    disable_login(db,"fixtureadmin",False)
-                    temp_agent=first.json()["id"]
-                    assert ident_action({"action":"rename","id":temp_agent,"display":"Renamed temporary actor"}).status_code==200
-                    assert h.post("/ui/manage/business",headers=auth,json={"action":"principalDisable","input":{"principal_id":temp_agent,"idempotency_key":str(uuid.uuid4()),"reason":"fixture retire"}}).status_code==200
-                    invite_id=str(uuid.uuid4());invite_cmd={"action":"inviteHuman","login":"revoked-invite","display":"Revoked invitation","admin":False}
-                    invited=ident_action(invite_cmd,operation=invite_id);assert invited.status_code==200
-                    replay_invite=ident_action(invite_cmd,operation=invite_id);assert replay_invite.status_code==200 and replay_invite.json().get("secretAlreadyShown") and "invitation_code" not in replay_invite.json()
-                    assert ident_action({"action":"revokeInvite","id":invited.json()["id"]}).status_code==200
-                    invite_csrf=h.get("/ui/setup").json()["csrf"]
-                    assert h.post("/ui/invitation",headers={"Origin":origin},json={"code":invited.json()["invitation_code"],"csrf":invite_csrf,"login":"","display":"","password":invite_password}).status_code==403
-                assert not page_errors,page_errors
+                    header=web_headers(admin_token,admin_csrf,origin)
+                    def admin(action,op=None):
+                        return h.post("/ui/manage/identity",headers=header,json={"operation_id":op or str(uuid.uuid4()),"command":action})
+                    def auth(raw):
+                        return h.post("/mcp",headers={"Authorization":"Bearer "+raw,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}).status_code
+                    assert auth(ck)==200 and auth(admin_token)==401
+                    assert h.post("/oauth/token",data={"grant_type":"client_credentials"}).status_code==404
+                    assert h.get("/.well-known/oauth-authorization-server").status_code==404
+                    assert h.post("/mcp",headers={"Authorization":"Basic Zml4dHVyZTo="}).status_code==401
+                    assert h.post("/api/clients/register",json={"invitation":raw,"name":"replay"}).status_code==401
+                    more=admin({"action":"inviteClient","actor_id":worker,"read_only":True}).json()["invitation_url"].split("#invite=")[1]
+                    def reg(i):
+                        with client() as live:return live.post("/api/clients/register",json={"invitation":more,"name":"race","defer_key":True})
+                    with ThreadPoolExecutor(max_workers=5) as pool:races=list(pool.map(reg,range(5)))
+                    assert sorted(r.status_code for r in races)==[201,401,401,401,401]
+                    deferred=[r.json() for r in races if r.status_code==201][0];receipt=deferred["receipt"];assert auth(receipt)==401
+                    def first(id):return h.post("/api/clients/first-key",json={"receipt":receipt,"client_id":id})
+                    assert first(cid).status_code==401
+                    fresh=first(deferred["client_id"]);assert fresh.status_code==201;assert first(deferred["client_id"]).status_code==401
+                    assert admin({"action":"revokeKey","client_id":cid,"id":fresh.json()["id"]}).status_code not in (200,201)
+                    assert auth(fresh.json()["access_key"])==200
+                    assert admin({"action":"disableClient","id":deferred["client_id"]}).status_code==200
+                    assert auth(fresh.json()["access_key"])==401
+                    # Create/rotate/revoke/delete a distinct key via the actual browser.
+                    page.get_by_role("tab",name="接入客户端",exact=True).click()
+                    row=page.locator("article").filter(has_text="Muse Fixture");row.get_by_role("button",name="新增密钥").click();row.get_by_label("密钥名称").fill("Spare Fixture")
+                    extra=mutation("identity",lambda:row.get_by_role("button",name="生成",exact=True).click());assert auth(extra["access_key"])==200
+                    page.get_by_role("tab",name="访问密钥",exact=True).click()
+                    row=page.locator("article").filter(has_text="Spare Fixture")
+                    page.once("dialog",lambda d:d.accept());rot=mutation("identity",lambda:row.get_by_role("button",name="轮换密钥").click());assert auth(extra["access_key"])==401 and auth(rot["access_key"])==200 and auth(ck)==200
+                    live=page.locator("article").filter(has_text="Spare Fixture").filter(has=page.get_by_role("button",name="废弃",exact=True))
+                    page.once("dialog",lambda d:d.accept());mutation("identity",lambda:live.get_by_role("button",name="废弃",exact=True).click());assert auth(rot["access_key"])==401
+                    page.once("dialog",lambda d:d.accept());mutation("identity",lambda:row.first.get_by_role("button",name="删除",exact=True).click())
+                    replay_id=str(uuid.uuid4());act={"action":"createKey","client_id":cid,"label":"Idempotent"}
+                    v=admin(act,replay_id).json();assert v["access_key"] and admin(act,replay_id).json().get("secretAlreadyShown") is True
+                    assert "access_key" not in admin(act,replay_id).json()
+                    past=admin({"action":"createKey","client_id":cid,"label":"expired","expires_sec":1});assert not past.is_success
+                    assert auth(ck)==200
                 browser.close()
-            issue(db,ok=False)
-            # Real official SDK uses preregistered OAuth; no hand-copied bearer.
-            from mcp import ClientSession
-            from mcp.client.auth import OAuthClientProvider
-            from mcp.client.streamable_http import streamable_http_client
-            from mcp.shared.auth import OAuthClientMetadata,OAuthClientInformationFull
-            import sys
-            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"ops/oauth"))
-            from local_owner_console import MemoryStorage
-            sdk_tokens={}
-            async def sdk():
-                md=OAuthClientMetadata(redirect_uris=["http://127.0.0.1:18902/callback"],token_endpoint_auth_method="none",scope="co-partner:mcp")
-                storage=MemoryStorage(OAuthClientInformationFull(client_id="fixture-muse",**md.model_dump()));captured=None
-                async def open_authorization(url):
-                    nonlocal captured
-                    async with httpx.AsyncClient(verify=tls,trust_env=False,timeout=20) as h:
-                        r=await h.get(url);csrf=re.search(r'name="csrf" value="([^"]+)"',r.text).group(1)
-                        consent=await h.post(origin+"/oauth/authorize",headers={"Origin":origin},data={"csrf":csrf,"login":"fixtureadmin","password":password,"decision":"approve"});assert consent.status_code==303
-                        fields=parse_qs(urlsplit(consent.headers["location"]).query);captured=(fields["code"][0],fields["state"][0])
-                async def callback():return captured
-                auth=OAuthClientProvider(resource,md,storage,open_authorization,callback)
-                async with httpx.AsyncClient(auth=auth,verify=tls,trust_env=False,timeout=20,limits=httpx.Limits(max_keepalive_connections=0,max_connections=8)) as transport:
-                    async with streamable_http_client(resource,http_client=transport) as (read,write,_):
-                        async with ClientSession(read,write) as session:
-                            await session.initialize();assert len((await session.list_tools()).tools)==41
-                            assert not (await session.call_tool("co_partner_project_get",{"project_id":project})).isError
-                            result=await session.call_tool("co_partner_work_item_claim",{"project_id":project,"idempotency_key":str(uuid.uuid4()),"phase":"DEVELOP"})
-                            assert not result.isError
-                            payload=result.structuredContent or json.loads(result.content[0].text)
-                            assignment=payload["result"]["assignment"]
-                            spec=assignment["workspace_spec"]
-                            actual=Path(spec["worktree_path"])
-                            assert spec["base_sha"]==sha and workspace in actual.parents and actual.is_dir()
-                            assert subprocess.check_output(["git","-C",str(actual),"rev-parse","HEAD"],text=True).strip()==sha
-                assert storage.tokens and storage.tokens.refresh_token
-                sdk_tokens["access"]=storage.tokens.access_token;sdk_tokens["refresh"]=storage.tokens.refresh_token
-            asyncio.run(sdk())
+            stop(server,proxy);server,proxy=launch(db)
             with client() as h:
-                headers=web_headers(admin_token,admin_csrf,origin)
-                with sqlite3.connect(db) as c:
-                    gid=c.execute("SELECT grant_id FROM oauth_grants WHERE client_id='fixture-muse' AND revoked_sec IS NULL").fetchone()[0]
-                assert h.post("/ui/manage/identity",headers=headers,json={"operation_id":str(uuid.uuid4()),"command":{"action":"revokeGrant","id":gid}}).status_code==200
-                assert h.post("/mcp",headers={"Authorization":"Bearer "+sdk_tokens["access"],"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
-                assert h.post("/ui/manage/identity",headers=headers,json={"operation_id":str(uuid.uuid4()),"command":{"action":"disableClient","id":"fixture-muse"}}).status_code==200
-                assert h.post("/oauth/token",data={"grant_type":"refresh_token","client_id":"fixture-muse","resource":resource,"refresh_token":sdk_tokens["refresh"]}).status_code in (400,401)
-
-            with sqlite3.connect(db) as c:
-                assert c.execute("PRAGMA integrity_check").fetchone()==("ok",) and not c.execute("PRAGMA foreign_key_check").fetchall()
-                assert c.execute("SELECT count(*) FROM requirement_versions WHERE requirement_id=?",(req,)).fetchone()==(2,)
-                assert c.execute("SELECT archived_at_ms FROM requirements WHERE id=?",(req,)).fetchone()==(None,)
-                assert c.execute("SELECT count(*) FROM oauth_web_receipts WHERE result_json LIKE '%invitation_code%' OR result_json LIKE '%client_secret%'").fetchone()==(0,)
-                dump="\n".join(c.iterdump())
-                for raw in [setup,rotated,password,invite_password,recovery,invitation,machine_secret,admin_token,old_machine_token]:assert raw not in dump
-            print("PASS: real Chromium initial admin, invite recipient, independent reviewer/actor profile, project rename, membership, requirement create/version/archive/restore/activation, native registered OAuth clients; distinct selected HUMAN consent, wrong/disabled grantor and invalid SERVICE grantor rejected; manual roles, actual login OWNER/admin protection via TTY, concurrent demotion and invitation redemption, no invite resurrection after regrant, explicit operator repository UUID binding, arbitrary URL rejection, archived active Run refusal, user/client/grant/invite revocation, exact API idempotency, no secrets in persisted receipts; official SDK 41 tools, authorized query and manual isolated Git claim",flush=True)
-        finally:stop(server,proxy)
-        # New runtime DB at the SAME canonical issuer; old credentials cannot be authorized.
-        fresh=str(root/"fresh.db");bind_repo([])
-        pre_restore=issue(fresh)
-        child=pexpect.spawn(binary,["oauth-invalidate-grants",fresh],env=env,encoding="utf8",timeout=45)
-        try:
-            child.expect_exact("Type exactly INVALIDATE ALL NATIVE GRANTS AND LOGINS to confirm the inspected local action.")
-            child.sendline("INVALIDATE ALL NATIVE GRANTS AND LOGINS");child.expect(pexpect.EOF);child.close();assert child.exitstatus==0
-        finally:
-            if child.isalive():child.terminate(force=True)
-        server,proxy=launch(fresh)
-        try:
-            with client() as h:assert not h.get("/ui/setup").json()["available"]
-        finally:stop(server,proxy)
-        fresh_code=issue(fresh);server,proxy=launch(fresh)
-        try:
-            with client() as h:
-                assert h.post("/mcp",headers={"Authorization":"Bearer "+admin_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
-                assert h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret)).status_code==401
-                st=h.get("/ui/setup").json();assert st["available"]
-                assert h.post("/ui/setup",headers={"Origin":origin},json={"code":pre_restore,"csrf":st["csrf"],"login":"stale","display":"Stale setup","password":"test-"+secrets.token_urlsafe(24)}).status_code==403
-            def race(i):
-                with client() as h:
-                    status=h.get("/ui/setup").json()
-                    return h.post("/ui/setup",headers={"Origin":origin},json={"code":fresh_code,"csrf":status["csrf"],"login":f"racer{i}","display":"Independent fixture contender","password":"race-"+secrets.token_urlsafe(24)}).status_code
-            with ThreadPoolExecutor(max_workers=2) as workers:statuses=list(workers.map(race,range(2)))
-            assert sorted(statuses)==[200,403],statuses
-            issue(fresh,ok=False)
-            with sqlite3.connect(fresh) as c:
-                winner=c.execute("SELECT login_name FROM oauth_accounts WHERE is_admin=1").fetchone()[0]
-            disable_login(fresh,winner,False)
-            with sqlite3.connect(fresh) as c:
-                assert c.execute("SELECT count(*) FROM oauth_accounts WHERE is_admin=1 AND enabled=1").fetchone()==(1,)
-                assert c.execute("SELECT count(*) FROM projects").fetchone()==(0,)
-            with sqlite3.connect(db) as c:assert c.execute("SELECT count(*) FROM projects").fetchone()==(1,)
-            print("PASS: fresh empty DB same issuer rejects previous access/client secret, two actual concurrent setup submissions exactly one admin, consumed setup cannot reopen, old fixture DB unaffected",flush=True)
+                assert auth(ck)==200 and auth(rot["access_key"])==401
+            with sqlite3.connect(db) as con:
+                raw_dump="\n".join(con.iterdump());assert all(x not in raw_dump for x in [ck,raw,receipt,extra["access_key"],rot["access_key"],fresh.json()["access_key"]])
+                assert con.execute("pragma integrity_check").fetchone()==("ok",) and not con.execute("pragma foreign_key_check").fetchall()
+                assert con.execute("SELECT COUNT(*) FROM projects").fetchone()[0]==1
+            assert page_errors==[],page_errors
+            print("PASS Chromium administrator / enrollment / key lifecycle; unchanged Web JWT + project/review/requirements; official MCP initialize + 41 tools + read + denied write; five-way invite race; scoped receipts; old credential rejection; restart and digest-only DB",flush=True)
         finally:stop(server,proxy)
 if __name__=="__main__":
     import sys

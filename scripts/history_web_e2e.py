@@ -32,7 +32,7 @@ def main(old,new):
         spki=subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=subprocess.check_output(["openssl","x509","-in",str(cert),"-pubkey","-noout"]))
         pinned=base64.b64encode(hashlib.sha256(spki).digest()).decode();tls=ssl.create_default_context(cafile=str(cert))
         def launch(binary):
-            p=subprocess.Popen([binary,"serve-http",db],env=env,stderr=subprocess.PIPE,stdout=subprocess.DEVNULL,text=True)
+            p=subprocess.Popen([binary,"serve-http",db],env=(env if binary==old else {**env,"CO_PARTNER_ORIGIN":origin}),stderr=subprocess.PIPE,stdout=subprocess.DEVNULL,text=True)
             line=p.stderr.readline();m=re.search(r"listening at 127\.0\.0\.1:(\d+)",line);assert m,"synthetic service did not start"
             return p,tls_start(int(m.group(1)),apiport,cert,pk)
         def stop(p,proxy):
@@ -82,14 +82,19 @@ def main(old,new):
         server,proxy=launch(new)
         try:
             after=snapshot()
-            for name,values in before.items():assert after[name]==values,name
+            removed={"oauth_clients","oauth_tokens","oauth_pending","oauth_grants"}
+            for name,values in before.items():
+                if name in removed: assert name not in after;continue
+                target=name.replace("oauth_","identity_",1) if name.startswith("oauth_") else name
+                assert after[target]==values,target
+            assert not any(k.startswith("oauth_") for k in after)
             assert "historical_tasks" in after and "web_jwt_sessions" in after and not after["web_jwt_sessions"]
             def rpc(h,token):return h.post("/mcp",headers={"Authorization":"Bearer "+token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"})
             with client() as h:
-                assert rpc(h,old_machine).status_code==200
-                assert rpc(h,old_token["access_token"]).status_code==200
+                assert rpc(h,old_machine).status_code==401
+                assert rpc(h,old_token["access_token"]).status_code==401
                 assert h.post("/ui/manage/identity",headers=ah,json={"operation_id":uid(),"command":{"action":"createExecutor","display":"Old bearer forbidden"}}).status_code==403
-                renewed=h.post("/oauth/token",data={"grant_type":"refresh_token","client_id":"co-partner-workbench","resource":resource,"refresh_token":old_token["refresh_token"]});assert renewed.status_code==200
+                renewed=h.post("/oauth/token",data={"grant_type":"refresh_token","client_id":"co-partner-workbench","resource":resource,"refresh_token":old_token["refresh_token"]});assert renewed.status_code==404
             def task(key,status,title):
                 return {"key":key,"title":title,"external_status":status,"completed_at":"2025-01-01T01:00:00Z" if status=="COMPLETED" else None,"evidence_at":"2025-01-02T01:00:00Z","source":"synthetic independently inspected artifact","source_url":"https://example.invalid/evidence","commit_sha":sha,"ci_url":"https://example.invalid/ci","notes":"Synthetic uncertainty retained; no internal workflow fabricated."}
             meta={"key":"historical-only","name":"Metadata Fixture","repository_url":"https://example.invalid/unbound","owner_principal_id":None,"link":{"mode":"metadata"},"tasks":[task("completed.a","COMPLETED","Verified old external task"),task("candidate.b","CANDIDATE_DELIVERED","Candidate is not DONE")]}
@@ -304,7 +309,7 @@ def main(old,new):
                 with client() as h:
                     assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==401
                     assert h.post("/ui/manage/history-preview",headers=web_headers(active_peer_token,active_peer_csrf,origin),json=original).status_code==401
-                    assert rpc(h,old_machine).status_code==200
+                    assert rpc(h,old_machine).status_code==401
                 browser.close()
             with sqlite3.connect(db) as c:
                 assert c.execute("PRAGMA integrity_check").fetchone()==("ok",) and not c.execute("PRAGMA foreign_key_check").fetchall()
@@ -316,6 +321,6 @@ def main(old,new):
                 assert counts()==old_counts
                 assert git("worktree","list","--porcelain").count("worktree ")==1
                 assert token not in "\n".join(c.iterdump()) and secret not in "\n".join(c.iterdump())
-            print("PASS old 520 exact nonempty rows preserved, existing OAuth service/access/refresh, native 7-day HttpOnly browser JWT, current session revocation/restart, real historical upload/preview/confirmation/navigation/archive/restore, trusted and metadata link, immutable receipt/concurrent replay, delegated content-free acknowledgment, later revoked membership denied, actual Web-only key rotation and no fake execution records",flush=True)
+            print("PASS old 520 exact nonempty rows preserved, rejected retired service/access/refresh, native 7-day HttpOnly browser JWT, current session revocation/restart, real historical upload/preview/confirmation/navigation/archive/restore, trusted and metadata link, immutable receipt/concurrent replay, delegated content-free acknowledgment, later revoked membership denied, actual Web-only key rotation and no fake execution records",flush=True)
         finally:stop(server,proxy)
 if __name__=="__main__":main(sys.argv[1],sys.argv[2])

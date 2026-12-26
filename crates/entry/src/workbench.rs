@@ -1,5 +1,5 @@
 //! Authenticated browser observation, intentionally separate from MCP write operations.
-use super::{authenticate_http, HttpAuthorization, HttpState};
+use super::{HttpAuthorization, HttpState};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -120,12 +120,12 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
         )
         .route("/observe", get(upgrade))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
-        .fallback(get(asset))
+        .fallback(get(asset).fallback(|| async { StatusCode::NOT_FOUND }))
         .with_state(d))
 }
 
 fn native_site(d: &Desk, h: &HeaderMap) -> bool {
-    d.http.service.native_oauth_enabled() && super::external_lane(h, &d.http) == Ok(true)
+    d.http.service.identity_enabled() && super::external_lane(h, &d.http) == Ok(true)
 }
 fn management_response(r: Response) -> Response {
     let mut r = r;
@@ -141,11 +141,11 @@ fn management_response(r: Response) -> Response {
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     r
 }
-fn management_error(e: co_partner_contracts::native_oauth::OAuthError) -> Response {
-    use co_partner_contracts::native_oauth::OAuthError::*;
+fn management_error(e: co_partner_contracts::identity::IdentityError) -> Response {
+    use co_partner_contracts::identity::IdentityError::*;
     let status = match e {
         TemporarilyUnavailable => StatusCode::TOO_MANY_REQUESTS,
-        AccessDenied | InvalidGrant | InvalidScope => StatusCode::FORBIDDEN,
+        AccessDenied => StatusCode::FORBIDDEN,
         _ => StatusCode::BAD_REQUEST,
     };
     management_response((status, Json(json!({"error":e.code()}))).into_response())
@@ -243,15 +243,8 @@ async fn authenticate_workbench(
     next: axum::middleware::Next,
 ) -> Response {
     let lane = super::external_lane(request.headers(), &state);
-    if (lane == Ok(false) && state.config.legacy_enabled)
-        || (lane == Ok(true)
-            && !state.service.native_oauth_enabled()
-            && state.service.federated_profile().is_some())
-    {
-        return authenticate_http(State(state), request, next).await;
-    }
     if lane != Ok(true)
-        || !state.service.native_oauth_enabled()
+        || !state.service.identity_enabled()
         || request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().get_all(header::ORIGIN).iter().count() != 1
     {
@@ -305,7 +298,8 @@ async fn authenticate_workbench(
             web_session_id: Some(v.session_id),
         },
         expires_at: v.expires_at,
-        federated_credential: Some(Arc::<str>::from(raw)),
+        credential: Some(Arc::<str>::from(raw)),
+        read_only: false,
     });
     match tokio::time::timeout(
         Duration::from_millis(remaining.min(60_000) as u64),
@@ -323,7 +317,7 @@ async fn web_logout(
 ) -> Response {
     let (Some(sid), Some(raw)) = (
         auth.actor.web_session_id.as_deref(),
-        auth.federated_credential.as_deref(),
+        auth.credential.as_deref(),
     ) else {
         return auth_response(StatusCode::FORBIDDEN);
     };
@@ -344,7 +338,7 @@ async fn web_revoke(
 ) -> Response {
     let (Some(_), Some(raw)) = (
         auth.actor.web_session_id.as_deref(),
-        auth.federated_credential.as_deref(),
+        auth.credential.as_deref(),
     ) else {
         return auth_response(StatusCode::FORBIDDEN);
     };
@@ -367,7 +361,7 @@ async fn web_rotate(
 ) -> Response {
     let (Some(_), Some(raw)) = (
         auth.actor.web_session_id.as_deref(),
-        auth.federated_credential.as_deref(),
+        auth.credential.as_deref(),
     ) else {
         return auth_response(StatusCode::FORBIDDEN);
     };
@@ -403,7 +397,10 @@ async fn setup_status(State(d): State<Desk>, h: HeaderMap) -> Response {
         Err(e) => return management_error(e),
     };
     let csrf = Uuid::new_v4().to_string();
-    let mut r=management_response(Json(json!({"initialized":status.initialized,"available":status.available&&!d.http.config.legacy_enabled,"csrf":csrf})).into_response());
+    let mut r = management_response(
+        Json(json!({"initialized":status.initialized,"available":status.available,"csrf":csrf}))
+            .into_response(),
+    );
     r.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
@@ -421,7 +418,6 @@ async fn enroll_web(
 ) -> Response {
     if !native_site(&d, &h)
         || !from_site(&d, &h)
-        || setup && d.http.config.legacy_enabled
         || setup_cookie(&h).as_deref() != Some(&input.csrf)
         || random_id(&input.csrf).is_none()
     {
@@ -477,7 +473,7 @@ async fn identity_mutation(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(token) = auth.federated_credential.as_deref() else {
+    let Some(token) = auth.credential.as_deref() else {
         return StatusCode::FORBIDDEN.into_response();
     };
     match d.http.service.identity_mutate(token, cmd).await {
@@ -494,7 +490,7 @@ async fn history_access(d: &Desk, auth: &HttpAuthorization, h: &HeaderMap) -> bo
     {
         return false;
     }
-    let Some(token) = auth.federated_credential.as_deref() else {
+    let Some(token) = auth.credential.as_deref() else {
         return false;
     };
     d.http.service.workbench_identity(token).await.as_deref()
@@ -551,12 +547,12 @@ async fn business_mutation(
     if !native_site(&d, &h)
         || !from_site(&d, &h)
         || auth.actor.web_session_id.is_none()
-        || auth.federated_credential.is_none()
+        || auth.credential.is_none()
         || !still_authorized(&d.http.service, &auth).await
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(token) = auth.federated_credential.as_deref() else {
+    let Some(token) = auth.credential.as_deref() else {
         return StatusCode::FORBIDDEN.into_response();
     };
     if d.http.service.workbench_identity(token).await.as_deref()
@@ -582,12 +578,12 @@ async fn change_password(
     h: HeaderMap,
     Json(cmd): Json<PasswordChange>,
 ) -> Response {
-    use co_partner_contracts::native_oauth::OAuthError;
+    use co_partner_contracts::identity::IdentityError;
     // Only native bearer-authenticated HUMAN accounts, actual same-site Origin, and current
     // password proof. No recovery request or recovery credential in HTTP.
-    if !d.http.service.native_oauth_enabled()
+    if !d.http.service.identity_enabled()
         || auth.actor.web_session_id.is_none()
-        || auth.federated_credential.is_none()
+        || auth.credential.is_none()
         || !from_site(&d, &h)
         || !still_authorized(&d.http.service, &auth).await
     {
@@ -596,12 +592,12 @@ async fn change_password(
     let result = d
         .http
         .service
-        .oauth_change_authenticated(&auth.actor, cmd.current_password, cmd.new_password)
+        .identity_change_authenticated(&auth.actor, cmd.current_password, cmd.new_password)
         .await;
     let status = match result {
         Ok(()) => StatusCode::NO_CONTENT,
-        Err(OAuthError::TemporarilyUnavailable) => StatusCode::TOO_MANY_REQUESTS,
-        Err(OAuthError::InvalidRequest) => StatusCode::BAD_REQUEST,
+        Err(IdentityError::TemporarilyUnavailable) => StatusCode::TOO_MANY_REQUESTS,
+        Err(IdentityError::InvalidRequest) => StatusCode::BAD_REQUEST,
         Err(_) => StatusCode::FORBIDDEN,
     };
     let mut r = auth_response(status);
@@ -983,10 +979,8 @@ async fn upgrade(State(d): State<Desk>, h: HeaderMap, uri: Uri, ws: WebSocketUpg
             m.get_mut(&attempt).and_then(|t| {
                 if t.proof != Some(proof)
                     || (t.auth.actor.web_session_id.is_some()
-                        && unique_cookie(&h, WEB_COOKIE).as_deref()
-                            != t.auth.federated_credential.as_deref())
-                    || super::external_lane(&h, &d.http).ok()
-                        != Some(t.auth.federated_credential.is_some())
+                        && unique_cookie(&h, WEB_COOKIE).as_deref() != t.auth.credential.as_deref())
+                    || super::external_lane(&h, &d.http).ok() != Some(t.auth.credential.is_some())
                 {
                     return None;
                 }
@@ -1222,8 +1216,8 @@ impl ObserverConnection {
         }
     }
     async fn frame(&mut self, s: &mut WebSocket, id: &str, sub: &mut Sub) -> Refresh {
-        if self.service.native_oauth_enabled()
-            && self.auth.federated_credential.is_some()
+        if self.service.identity_enabled()
+            && self.auth.credential.is_some()
             && !still_authorized(&self.service, &self.auth).await
         {
             return Refresh::Close;
@@ -1353,7 +1347,7 @@ impl ObserverConnection {
         }
     }
     async fn refresh(&mut self, s: &mut WebSocket) -> bool {
-        if self.auth.federated_credential.is_some()
+        if self.auth.credential.is_some()
             && self.last_introspection.elapsed() >= Duration::from_secs(3)
         {
             if !still_authorized(&self.service, &self.auth).await {
@@ -1428,29 +1422,10 @@ async fn connection(
     }
     let _ = send(&mut s, json!({"type":"expired"})).await;
 }
-// Vite's static CSP stays restrictive for the legacy lane. Only the configured issuer
-// origin may be added for browser OAuth discovery/token/revocation; never reflect Host/Origin.
-fn scoped_index_csp(body: Vec<u8>, issuer: &str) -> Option<Vec<u8>> {
-    let u = url::Url::parse(issuer).ok()?;
-    if u.scheme() != "https"
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.host_str().is_none()
-    {
-        return None;
-    }
-    let origin = u.origin().ascii_serialization();
-    let html = String::from_utf8(body).ok()?;
-    let original = "connect-src 'self';";
-    if html.matches(original).count() != 1 {
-        return None;
-    }
-    Some(
-        html.replacen(original, &format!("connect-src 'self' {origin};"), 1)
-            .into_bytes(),
-    )
-}
 async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
+    if super::external_lane(&h, &d.http) != Ok(true) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let raw = uri.path();
     let relative = raw.trim_start_matches('/');
     if !raw.is_ascii()
@@ -1462,7 +1437,8 @@ async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let name = match relative {
-        "" | "tasks" | "projects" | "agents" | "oauth/callback" | "overview" => "index.html",
+        "" | "tasks" | "projects" | "agents" | "overview" => "index.html",
+        "connect" => "connect.html",
         v if v.starts_with("_app/") => v,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -1491,21 +1467,6 @@ async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
     let Ok(body) = tokio::fs::read(real).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let body = if name == "index.html" && d.http.service.federated_profile().is_some() {
-        match super::external_lane(&h, &d.http) {
-            Err(()) => return StatusCode::FORBIDDEN.into_response(),
-            Ok(false) => body,
-            Ok(true) => {
-                let p = d.http.service.federated_profile().expect("configured");
-                let Some(scoped) = scoped_index_csp(body, &p.issuer) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                scoped
-            }
-        }
-    } else {
-        body
-    };
     let cache = if name.starts_with("_app/immutable/") {
         "public,max-age=31536000,immutable"
     } else {
@@ -1529,27 +1490,10 @@ mod tests {
     use super::*;
     use co_partner_contracts::v1::AuthContext;
 
-    #[test]
-    fn browser_csp_only_admits_pinned_https_origin_for_federation() {
-        let html=b"<meta content=\"default-src 'self'; connect-src 'self'; script-src 'self' 'sha256-valid';\">";
-        let s = String::from_utf8(
-            scoped_index_csp(html.to_vec(), "https://idp.example:9443/realms/family").unwrap(),
-        )
-        .unwrap();
-        assert!(s.contains(
-            "connect-src 'self' https://idp.example:9443; script-src 'self' 'sha256-valid'"
-        ));
-        assert!(!s.contains("/realms"));
-        assert!(scoped_index_csp(html.to_vec(), "http://idp.example").is_none());
-        assert!(
-            scoped_index_csp(b"unchanged format required".to_vec(), "https://idp.example")
-                .is_none()
-        );
-    }
-
     fn auth(id: &str, expire: i64) -> HttpAuthorization {
         HttpAuthorization {
-            federated_credential: None,
+            credential: None,
+            read_only: false,
             actor: AuthContext {
                 principal_id: id.to_owned(),
                 global_admin: false,

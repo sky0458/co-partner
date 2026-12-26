@@ -10,6 +10,9 @@ layer = "bootstrap"
 name = "co-partner"
 path = "src/main.rs"
 
+[features]
+qualification-fixtures=["co-partner-entry/qualification-fixtures"]
+
 [dependencies]
 co-partner-entry = { path = "../entry" }
 co-partner-service = { path = "../service" }

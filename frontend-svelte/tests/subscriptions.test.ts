@@ -55,7 +55,7 @@ test("refcounts subscriptions, drops unrelated responses and purges on sign out"
   try {
     const x = desk.observe({ topic: "tasks", page: 0 }, (v) => (left = v));
     const y = desk.observe({ page: 0, topic: "tasks" }, (v) => (right = v));
-    desk.login("ephemeral fixture");
+    desk.loginWeb("ephemeral fixture");
     await new Promise((r) => setTimeout(r, 0));
     const ws = instances[0];
     assert.equal(ws.protocols[0], "co-partner.observe.v1");

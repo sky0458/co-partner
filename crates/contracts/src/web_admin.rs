@@ -46,18 +46,33 @@ pub enum IdentityMutation {
         admin: bool,
     },
 
-    RegisterClient {
-        client_id: String,
-        redirect_uri: Option<String>,
+    InviteClient {
         actor_id: String,
-        #[serde(default)]
-        grantor_id: Option<String>,
-        client_type: String,
+        read_only: bool,
+    },
+    RevokeClientInvitation {
+        id: String,
     },
     DisableClient {
         id: String,
     },
-    RevokeGrant {
+    CreateKey {
+        client_id: String,
+        label: String,
+        expires_sec: Option<i64>,
+    },
+    RotateKey {
+        client_id: String,
+        id: String,
+        label: String,
+        expires_sec: Option<i64>,
+    },
+    RevokeKey {
+        client_id: String,
+        id: String,
+    },
+    DeleteKey {
+        client_id: String,
         id: String,
     },
 }

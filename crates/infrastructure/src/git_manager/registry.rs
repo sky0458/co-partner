@@ -64,7 +64,7 @@ fn ids(r: &str) -> ControlResult<[&str; 3]> {
 impl LocalGitRegistry {
     pub fn load(path: &Path, fallback: Option<LocalGitManager>) -> ControlResult<Self> {
         let rows: Vec<FileEntry> = serde_json::from_slice(
-            &crate::oauth_provider::read_private(path, false).map_err(|_| unverified())?,
+            &crate::private_file::read_private(path, false).map_err(|_| unverified())?,
         )
         .map_err(|_| unverified())?;
         if rows.is_empty() || rows.len() > 128 {

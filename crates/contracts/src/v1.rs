@@ -15,21 +15,12 @@ pub struct AuthContext {
     pub web_session_id: Option<String>,
 }
 
-/// 资源方公开的受信 OAuth 接入参数；不包含凭据。
+/// 站点受信来源与资源地址；不包含凭据。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FederatedProfile {
+pub struct SiteProfile {
     pub issuer: String,
     pub resource: String,
     pub origin: String,
-    pub workbench_client_id: String,
-}
-/// 已由授权服务器在线核实、还须经本地身份与角色授权的结果。
-pub struct FederatedSubject {
-    pub independently_enrolled_admin: bool,
-    pub issuer: String,
-    pub subject: String,
-    pub kind: String,
-    pub expires_at: i64,
 }
 /// Reserved internal scheduler identity, provisioned only by the trusted persistence bootstrap.
 pub const LEASE_REAPER_PRINCIPAL: &str = "00000000-0000-4000-8000-0000000000ff";

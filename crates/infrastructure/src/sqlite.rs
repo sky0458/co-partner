@@ -188,7 +188,7 @@ impl SqliteRepository {
             return Err(SqliteOpenError::Migration(error));
         }
         let health = repository.health().await?;
-        if health.table_count != 48
+        if health.table_count != 47
             || health.journal_mode != "wal"
             || health.synchronous != 2
             || !health.foreign_keys

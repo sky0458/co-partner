@@ -3327,11 +3327,11 @@ async fn scoped_multi_repository_claims_create_isolated_worktrees_and_conservati
 
 #[tokio::test]
 async fn revoked_native_admin_scope_cannot_cross_serialized_write() {
-    use co_partner_contracts::native_oauth::LocalNativeAccount;
-    use co_partner_infrastructure::NativeOAuth;
+    use co_partner_contracts::identity::LocalNativeAccount;
+    use co_partner_infrastructure::LocalIdentityStore;
     let (dir, store, d) = fixture().await;
     let manager = Arc::new(
-        NativeOAuth::connect(store.clone(), "https://native-admin.example.invalid", true)
+        LocalIdentityStore::connect(store.clone(), "https://native-admin.example.invalid", true)
             .await
             .unwrap(),
     );
@@ -3347,11 +3347,24 @@ async fn revoked_native_admin_scope_cannot_cross_serialized_write() {
         .await
         .unwrap()
         .principal_id;
-    let d = d.with_native_oauth(manager);
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let catalogue = co_partner_infrastructure::LocalGitManager::new(
+        project_command(9700).repository_url,
+        dir.path().into(),
+    )
+    .unwrap();
+    let d = d
+        .with_identity(manager)
+        .with_trusted_git(Arc::new(catalogue));
     let stale = auth(&who, true);
-    d.project_register(&stale, project_command(9700))
-        .await
-        .unwrap();
+    let mut first = project_command(9700);
+    first.owner_principal_id = who.clone();
+    d.project_register(&stale, first).await.unwrap();
     // Isolated fixture: simulate the precise point after a concurrent verified
     // administrator demotion committed while a previous request waited for DB.
     let pool = sqlx::SqlitePool::connect_with(
@@ -3359,7 +3372,7 @@ async fn revoked_native_admin_scope_cannot_cross_serialized_write() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE oauth_accounts SET is_admin=0 WHERE principal_id=?")
+    sqlx::query("UPDATE identity_accounts SET is_admin=0 WHERE principal_id=?")
         .bind(&who)
         .execute(&pool)
         .await
@@ -3371,8 +3384,12 @@ async fn revoked_native_admin_scope_cannot_cross_serialized_write() {
             .code,
         ErrorCode::Forbidden
     );
-    // Separate legacy issuer authority remains independent and unchanged.
-    d.project_register(&auth(ADMIN, true), project_command(9702))
-        .await
-        .unwrap();
+    // No local or federated claim asserted by a request is an admin in the new instance.
+    assert_eq!(
+        d.project_register(&auth(ADMIN, true), project_command(9702))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
 }

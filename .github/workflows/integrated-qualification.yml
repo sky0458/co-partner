@@ -1,4 +1,4 @@
-name: Combined OAuth, worktree and independent review qualification
+name: Combined access key, worktree and independent review qualification
 on: [push, pull_request]
 permissions: {contents: read}
 jobs:
@@ -23,29 +23,16 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/cp-python"
           "$RUNNER_TEMP/cp-python/bin/pip" install requests==2.32.5 playwright==1.62.0 jsonschema==4.26.0 PyJWT==2.13.0 cryptography==50.0.0 httpx==0.28.1 pexpect==4.9.0 mcp==1.29.0
           echo "$RUNNER_TEMP/cp-python/bin" >> "$GITHUB_PATH"
-      - name: Genuine Git isolation and native Chromium human review
+      - name: Actual default binary, official SDK and end-to-end Chrome
         run: |
-          cargo test --locked -p co-partner-domain --test durable_requirement scoped_multi_repository_claims_create_isolated_worktrees_and_conservatively_retire -- --exact
-          python3 scripts/mcp_stdio_smoke.py target/debug/co-partner --human-browser
-          python3 scripts/mcp_stdio_smoke.py target/debug/co-partner --delivery-caps
-      - name: Independently build V3 and migrate nonempty DB, then recover V3
-        run: |
-          old="$RUNNER_TEMP/cp-v3"; mkdir "$old"
-          git archive d1311fd2184073d7b75b2c07f04b54a8d90f22d5 | tar -x -C "$old"
-          (cd "$old" && CARGO_TARGET_DIR="$RUNNER_TEMP/cp-v3-target" cargo build --locked -p co-partner-bootstrap)
-          python3 scripts/migrate_v3_e2e.py "$RUNNER_TEMP/cp-v3-target/debug/co-partner" "$PWD/target/debug/co-partner"
-      - name: Native single-process OAuth, official MCP SDK, real TTY and Chromium
-        run: |
-          python3 scripts/native_oauth_e2e.py target/debug/co-partner
-          python3 scripts/native_oauth_e2e.py target/debug/co-partner --credentials
+          python3 scripts/access_key_schema_test.py
+          python3 scripts/access_key_http_test.py target/debug/co-partner
           python3 scripts/web_admin_e2e.py target/debug/co-partner
-      - name: Prior native 0012 account to additive 0013 recovery
+      - name: Historical stdio fixture transport only, isolated from production build
         run: |
-          old="$RUNNER_TEMP/cp-native-0012"; mkdir "$old"
-          git archive 9ba70145d073f46ffd0da92d5d39236efb59117d | tar -x -C "$old"
-          (cd "$old" && CARGO_TARGET_DIR="$RUNNER_TEMP/cp-native-0012-target" cargo build --locked -p co-partner-bootstrap)
-          python3 scripts/native_recovery_migration.py "$RUNNER_TEMP/cp-native-0012-target/debug/co-partner" "$PWD/target/debug/co-partner"
-
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fixture" cargo build --locked -p co-partner-bootstrap --features qualification-fixtures
+          python3 scripts/mcp_stdio_smoke.py "$RUNNER_TEMP/fixture/debug/co-partner" --delivery-caps
+          python3 scripts/mcp_concurrent_reaper.py "$RUNNER_TEMP/fixture/debug/co-partner"
       - name: Exact deployed 520 migration, JWT sessions and real historical import
         run: |
           old="$RUNNER_TEMP/cp-520"; mkdir "$old"

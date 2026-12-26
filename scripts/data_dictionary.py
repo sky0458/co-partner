@@ -349,7 +349,16 @@ INDEX = {
     "ix_audit_project_seq":"按项目全局序号增量审计",
     "ix_audit_aggregate":"按聚合读取其审计历史",
 }
+# Historical migration names remain only to annotate the independent design chain.
+for _suffix in ("accounts","configuration","admin_events","login_rate","account_rate","web_setup","web_invites","web_receipts"):
+    TABLE["identity_"+_suffix]=TABLE["oauth_"+_suffix].replace("原生OAuth：","本地身份：")
+TABLE.update({"mcp_invitations":"机器登记邀请：授权者绑定接入主体及权限上限，单次领取。","mcp_clients":"已登记客户端：所属邀请及独立停用状态。","mcp_access_keys":"客户端访问密钥：仅存高熵随机密钥摘要，不可导出。"})
+INDEX.update({"uq_identity_pending_invite_login":"每个真人登录名最多一个待领取邀请","ix_mcp_invitation_time":"分页查询最近邀请","ix_mcp_keys_client":"按客户端列出访问密钥"})
 def meaning(name, field):
+    if name.startswith("mcp_"):
+        m={"id":"服务端生成的公开标识符，不是授权凭据。","client_id":"密钥所属的已登记客户端。","digest":"随机秘密的单向摘要；不保存明文。","actor_id":"管理员指定的现有执行者。","grantor_id":"签发邀请的人类管理员。","read_only":"为1时禁止此客户端执行写入工具。","name":"客户端展示名称。","version":"客户端自行声明的版本，不参与鉴权。","invitation_id":"完成登记时消费的唯一邀请。","receipt_digest":"仅限领取首个密钥的短时回执摘要。","receipt_expires_sec":"领取回执失效的UTC秒数。","last_used_sec":"最后一次使用的UTC秒数，精度为一分钟。","label":"用户指定的密钥名称。"}
+        if field in m:return m[field]
+
     if name.startswith("web_jwt_"):
         special = {
             "singleton":"固定1，唯一当前Web签发密钥。",
@@ -405,7 +414,7 @@ def annotate(source):
             seen_indexes.add(m[1])
             lines.append("-- 字典：" + INDEX[m[1]])
         lines.append(line)
-    assert seen_tables == set(TABLE), "table dictionary coverage"
+    assert seen_tables == {n for n in TABLE if not n.startswith("identity_")}, "table dictionary coverage"
     assert seen_indexes == set(INDEX), "index dictionary coverage"
     return "\n".join(lines).rstrip() + "\n"
 
@@ -414,16 +423,16 @@ def render(source):
         conn = sqlite3.connect(Path(tmp) / "dictionary.db")
         conn.executescript(source)
         lines = ["# Co-Partner SQLite 数据字典（中文）", "",
-                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；原生 OAuth 明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
-        for name, desc in TABLE.items():
+                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；身份授权模块明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
+        for name, desc in ((n,d) for n,d in TABLE.items() if not n.startswith("oauth_")):
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
             lines += [f"## `{name}`", "", desc, "",
                       "| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |",
                       "|---|---|---|---|---|---|"]
             for _, field, typ, required, default, pk in conn.execute(f"PRAGMA table_info({name})"):
                 info = meaning(name, field)
-                if field=="singleton" and name=="oauth_configuration": info="固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。"
-                if field=="singleton" and name=="oauth_login_rate": info="固定1，持久全局登录限速窗口；不含签名密钥。"
+                if field=="singleton" and name=="identity_configuration": info="固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。"
+                if field=="singleton" and name=="identity_login_rate": info="固定1，持久全局登录限速窗口；不含签名密钥。"
                 matched = re.search(rf"\b{field}\s+IN\s*\((('[^']+'\s*,?\s*)+)\)", sql)
                 if matched:
                     values = re.findall(r"'([^']+)'", matched[1])

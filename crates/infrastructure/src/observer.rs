@@ -111,7 +111,8 @@ impl SqliteControlTransaction {
             | Topic::ManageUsers
             | Topic::ManageClients
             | Topic::ManageInvites
-            | Topic::ManageGrants => return Err(invalid_row()),
+            | Topic::ManageKeys
+            | Topic::ManageClientInvitations => return Err(invalid_row()),
             Topic::Projects | Topic::Agents => {
                 let rel = if q.topic == Topic::Projects {
                     "SELECT p.id,p.name AS label,p.enabled, CASE WHEN length(CAST(p.target_ref AS BLOB))<=4096 THEN p.target_ref ELSE NULL END AS ref, length(CAST(p.target_ref AS BLOB))>4096 AS refPaged,NULL AS model FROM projects p WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=?1 AND m.project_id=p.id AND m.revoked_at_ms IS NULL) AND (?2 IS NULL OR p.id=?2) AND ?3 IS NULL"

@@ -44,7 +44,7 @@ pub mod v1;
 
 pub mod observer;
 
-pub mod native_oauth;
+pub mod identity;
 
 pub mod web_admin;
 

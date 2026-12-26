@@ -1,15 +1,10 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import * as oauthLogin from "$lib/oauth";
-  let oauthProfile = $state<oauthLogin.Profile | null>(null),
-    oauthStatus = $state("");
+  let sessionNotice = $state("");
   import { getWebStatus, type WebSession } from "$lib/webSession";
-  let authMode = $state<"loading" | "web" | "legacy" | "external" | "error">(
-      "loading",
-    ),
+  let authMode = $state<"loading" | "web" | "error">("loading"),
     loginCsrf = $state(""),
     webSession = $state<WebSession | null>(null);
-  let nativeSeen = false;
   let authSequence = 0,
     channel: BroadcastChannel | undefined,
     mounted = false;
@@ -28,7 +23,7 @@
     logged = true;
     loginCsrf = "";
     authMode = "web";
-    oauthStatus = "";
+    sessionNotice = "";
     if (broadcast) {
       ++authSequence;
       channel?.postMessage("changed");
@@ -46,16 +41,6 @@
     try {
       const x = await getWebStatus();
       if (!mounted || sequence !== authSequence) return;
-      if (x === null) {
-        if (nativeSeen) throw Error();
-        const p = await oauthLogin.getProfile();
-        if (!mounted || sequence !== authSequence) return;
-        if (p?.issuer === p?.origin && p) throw Error();
-        oauthProfile = p;
-        authMode = p ? "external" : "legacy";
-        return;
-      }
-      nativeSeen = true;
       authMode = "web";
       if (x.authenticated) newWebSession(x.session);
       else {
@@ -66,7 +51,7 @@
       if (mounted && sequence === authSequence) {
         dropWebSession();
         authMode = "error";
-        oauthStatus = "无法确认登录状态，请重新检查。";
+        sessionNotice = "无法确认登录状态，请重新检查。";
       }
     }
   }
@@ -86,7 +71,6 @@
   import "./workbench.css";
   let desk = new LiveDesk(),
     ready = $state(false),
-    token = $state(""),
     logged = $state(false);
   let nav = $state<"tasks" | "projects" | "agents">("tasks"),
     collapsed = $state(false),
@@ -264,15 +248,7 @@
     body = initial();
     activeAgents = initial();
     returnFocus = null;
-    token = "";
     manageOpen = false;
-  }
-  function connect() {
-    if (!token.trim()) return;
-    const credential = token;
-    resetIdentityScope();
-    desk.login(credential);
-    logged = true;
   }
   let passwordPanel = $state(false),
     oldPassword = $state(""),
@@ -311,7 +287,7 @@
         channel?.postMessage("changed");
         await verifySession();
       } else await signout();
-      oauthStatus =
+      sessionNotice =
         "密码已变更，旧授权已撤销，请重新登录。本地保存的恢复凭据未改变。";
     } catch (e) {
       passwordNotice =
@@ -330,17 +306,11 @@
         await verifySession();
       } catch {
         await verifySession();
-        oauthStatus = "请检查当前登录状态；退出请求未获确认。";
+        sessionNotice = "请检查当前登录状态；退出请求未获确认。";
       }
       return;
     }
-    clearPassword();
-    void oauthLogin.end().catch(() => {
-      oauthStatus = "本页已退出；授权服务器未确认撤销。";
-    });
-    resetIdentityScope();
-    desk.logout();
-    logged = false;
+    dropWebSession();
   }
   onMount(() => {
     ready = true;
@@ -358,24 +328,21 @@
             dropWebSession();
             authMode = "web";
             loginCsrf = st.csrf;
-            oauthStatus = "会话已失效，请重新登录。";
+            sessionNotice = "会话已失效，请重新登录。";
           } else {
             dropWebSession();
             authMode = "error";
-            oauthStatus = "当前会话无法读取工作台，请重新检查登录状态。";
+            sessionNotice = "当前会话无法读取工作台，请重新检查登录状态。";
           }
         } catch {
           if (mounted && seq === authSequence) {
             dropWebSession();
             authMode = "error";
-            oauthStatus = "无法确认当前会话。";
+            sessionNotice = "无法确认当前会话。";
           }
         }
       })();
     };
-    const cb =
-      location.pathname === "/oauth/callback" ? new URL(location.href) : null;
-    if (cb) history.replaceState(null, "", "/");
     const checkWeb = () => {
       if (authMode === "web" || authMode === "error") void verifySession();
     };
@@ -388,30 +355,7 @@
     }
     window.addEventListener("focus", checkWeb);
     document.addEventListener("visibilitychange", visible);
-    void verifySession().then(async () => {
-      const p = oauthProfile;
-      if (mounted && cb && p && authMode === "external")
-        try {
-          await oauthLogin.complete(
-            p,
-            cb,
-            (t) => {
-              if (mounted) {
-                desk.login(t);
-                logged = true;
-              }
-            },
-            () => {
-              if (mounted) {
-                desk.logout();
-                logged = false;
-              }
-            },
-          );
-        } catch {
-          if (mounted) oauthStatus = "无法完成 OAuth 登录，请重新发起。";
-        }
-    });
+    void verifySession();
     const path = location.pathname.slice(1);
     if (path === "projects" || path === "agents") nav = path;
     const saved = localStorage.getItem("cp:theme");
@@ -657,14 +601,14 @@
       onSession={(s) => newWebSession(s, true)}
       onRefresh={verifySession}
     />
-    {#if oauthStatus}<p role="status">{oauthStatus}</p>{/if}
+    {#if sessionNotice}<p role="status">{sessionNotice}</p>{/if}
   </main>
 {:else if authMode === "loading" || authMode === "error"}
   <main class="web-login-shell">
     <section class="admin-card">
       <h1>Co-Partner</h1>
       <p role="status">
-        {authMode === "loading" ? "正在确认登录状态…" : oauthStatus}
+        {authMode === "loading" ? "正在确认登录状态…" : sessionNotice}
       </p>
       {#if authMode === "error"}<button onclick={verifySession}>重新检查</button
         >{/if}
@@ -806,48 +750,9 @@
             {#if passwordNotice}<span role="alert">{passwordNotice}</span>{/if}
           </form>
         {/if}
-        {#if !isAuth && authMode === "external" && oauthProfile}
-          <button
-            onclick={() => {
-              if (oauthProfile)
-                void oauthLogin.start(oauthProfile).catch((err: unknown) => {
-                  const code =
-                    typeof err === "object" &&
-                    err !== null &&
-                    "code" in err &&
-                    typeof err.code === "string" &&
-                    /^[A-Z_]{2,60}$/.test(err.code)
-                      ? err.code
-                      : "DISCOVERY_OR_NETWORK";
-                  oauthStatus =
-                    "授权服务器不可用或配置不符合要求（" + code + "）";
-                });
-            }}>使用 OAuth 登录工作台</button
-          >
-        {:else if !isAuth && authMode === "legacy"}<form
-            class="login"
-            onsubmit={(e) => {
-              e.preventDefault();
-              connect();
-            }}
-          >
-            <div>
-              <b>连接工作台</b>
-              <p>
-                使用当前服务签发的访问令牌。令牌只在本页内存中使用，关闭页面即清除。
-              </p>
-            </div>
-            <label
-              >访问令牌<input
-                type="password"
-                bind:value={token}
-                autocomplete="off"
-                placeholder="粘贴访问令牌"
-                required
-              /></label
-            ><Button type="submit" size="sm">连接</Button>
-          </form>{/if}
-        {#if oauthStatus}<p role="status" class="notice">{oauthStatus}</p>{/if}
+        {#if sessionNotice}<p role="status" class="notice">
+            {sessionNotice}
+          </p>{/if}
         {#if current.state === "stale"}<p role="status" class="notice">
             连接中断。保留的是上次快照，不代表此刻的状态。
           </p>{/if}

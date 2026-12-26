@@ -35,9 +35,8 @@ function checkSession(s: WebSession): WebSession {
     throw Error("会话状态无效，请重新登录。");
   return s;
 }
-export async function getWebStatus(): Promise<WebStatus | null> {
+export async function getWebStatus(): Promise<WebStatus> {
   const r = await fetch("/ui/web/status", localRequest);
-  if (r.status === 404) return null;
   if (!r.ok) throw Error("无法确认登录状态，请重试。");
   const x = await r.json();
   if (x.authenticated === true)

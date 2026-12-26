@@ -13,7 +13,7 @@ use serde_json::json;
 
 const LIFE: i64 = 7 * 86400;
 const KIND: &str = "cp-web+jwt";
-const LIVE: &str = " FROM web_jwt_sessions s JOIN oauth_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.revoked_sec IS NULL";
+const LIVE: &str = " FROM web_jwt_sessions s JOIN identity_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.revoked_sec IS NULL";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
@@ -35,10 +35,10 @@ struct LoginAccount {
     credential_revision: i64,
     is_admin: i64,
 }
-impl NativeOAuth {
-    const WEB_ACCOUNT_QUERY: &str = "SELECT a.principal_id,a.login_name,p.display_name,a.password_phc,a.credential_revision,a.is_admin FROM oauth_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.login_name=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND (p.issuer=? OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM oauth_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL)))";
+impl LocalIdentityStore {
+    const WEB_ACCOUNT_QUERY: &str = "SELECT a.principal_id,a.login_name,p.display_name,a.password_phc,a.credential_revision,a.is_admin FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.login_name=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND (p.issuer=? OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM identity_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL)))";
 
-    async fn password_proof(&self, login: &str, password: String) -> OAuthResult<LoginAccount> {
+    async fn password_proof(&self, login: &str, password: String) -> IdentityResult<LoginAccount> {
         let secret = Zeroizing::new(password);
         if login.len() > 64 || secret.len() > 256 || secret.is_empty() {
             return Err(E::AccessDenied);
@@ -48,8 +48,8 @@ impl NativeOAuth {
         self.check_issuer(&mut t).await?;
         // Uniform rate limit for OAuth and Web credentials. No username-specific
         // observable distinction between unknown/disabled/wrong-password users.
-        let count:i64=sqlx::query_scalar("INSERT INTO oauth_login_rate(singleton,window_sec,attempt_count) VALUES(1,?,1) ON CONFLICT(singleton) DO UPDATE SET window_sec=CASE WHEN window_sec<=excluded.window_sec-60 THEN excluded.window_sec ELSE window_sec END,attempt_count=CASE WHEN window_sec<=excluded.window_sec-60 THEN 1 ELSE min(attempt_count+1,1000) END RETURNING attempt_count").bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
-        sqlx::query("DELETE FROM oauth_account_rate WHERE window_sec<=?")
+        let count:i64=sqlx::query_scalar("INSERT INTO identity_login_rate(singleton,window_sec,attempt_count) VALUES(1,?,1) ON CONFLICT(singleton) DO UPDATE SET window_sec=CASE WHEN window_sec<=excluded.window_sec-60 THEN excluded.window_sec ELSE window_sec END,attempt_count=CASE WHEN window_sec<=excluded.window_sec-60 THEN 1 ELSE min(attempt_count+1,1000) END RETURNING attempt_count").bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
+        sqlx::query("DELETE FROM identity_account_rate WHERE window_sec<=?")
             .bind(now - 60)
             .execute(&mut *t)
             .await
@@ -58,7 +58,7 @@ impl NativeOAuth {
             t.commit().await.map_err(unavailable)?;
             return Err(E::TemporarilyUnavailable);
         }
-        let attempts:i64=sqlx::query_scalar("INSERT INTO oauth_account_rate(login_digest,window_sec,attempt_count) VALUES(?,?,1) ON CONFLICT(login_digest) DO UPDATE SET attempt_count=min(attempt_count+1,1000) RETURNING attempt_count").bind(digest(&login.to_ascii_lowercase())).bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
+        let attempts:i64=sqlx::query_scalar("INSERT INTO identity_account_rate(login_digest,window_sec,attempt_count) VALUES(?,?,1) ON CONFLICT(login_digest) DO UPDATE SET attempt_count=min(attempt_count+1,1000) RETURNING attempt_count").bind(digest(&login.to_ascii_lowercase())).bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
         if attempts > 8 {
             t.commit().await.map_err(unavailable)?;
             return Err(E::TemporarilyUnavailable);
@@ -96,7 +96,7 @@ impl NativeOAuth {
         &self,
         t: &mut Tx<'_>,
         a: &LoginAccount,
-    ) -> OAuthResult<LoginAccount> {
+    ) -> IdentityResult<LoginAccount> {
         let current = sqlx::query_as::<_, LoginAccount>(Self::WEB_ACCOUNT_QUERY)
             .bind(&a.login_name)
             .bind(&self.profile.issuer)
@@ -113,7 +113,7 @@ impl NativeOAuth {
         }
         Ok(current)
     }
-    async fn web_key(t: &mut Tx<'_>) -> OAuthResult<Option<(String, Zeroizing<Vec<u8>>)>> {
+    async fn web_key(t: &mut Tx<'_>) -> IdentityResult<Option<(String, Zeroizing<Vec<u8>>)>> {
         Ok(sqlx::query_as::<_, (String, Vec<u8>)>(
             "SELECT key_id,signing_key FROM web_jwt_signing WHERE singleton=1",
         )
@@ -122,7 +122,10 @@ impl NativeOAuth {
         .map_err(unavailable)?
         .map(|(kid, key)| (kid, Zeroizing::new(key))))
     }
-    async fn fresh_web_key(t: &mut Tx<'_>, now: i64) -> OAuthResult<(String, Zeroizing<Vec<u8>>)> {
+    async fn fresh_web_key(
+        t: &mut Tx<'_>,
+        now: i64,
+    ) -> IdentityResult<(String, Zeroizing<Vec<u8>>)> {
         let mut key = Zeroizing::new(vec![0u8; 32]);
         getrandom::fill(&mut key).map_err(unavailable)?;
         let kid = Uuid::new_v4().to_string();
@@ -144,7 +147,7 @@ impl NativeOAuth {
         sid: Option<&str>,
         event: &str,
         now: i64,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         sqlx::query("INSERT INTO web_jwt_events(id,actor_id,target_id,session_id,event_name,created_at_ms) VALUES(?,?,?,?,?,?)").bind(Uuid::new_v4().to_string()).bind(actor).bind(target).bind(sid).bind(event).bind(now*1000).execute(&mut **t).await.map_err(unavailable)?;
         Ok(())
     }
@@ -154,7 +157,7 @@ impl NativeOAuth {
         actor: Option<&str>,
         reason: &str,
         now: i64,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         sqlx::query("UPDATE web_jwt_sessions SET revoked_sec=?,revoke_reason=? WHERE principal_id=? AND revoked_sec IS NULL").bind(now).bind(reason).bind(target).execute(&mut **t).await.map_err(unavailable)?;
         Self::web_event(t, actor, Some(target), None, reason, now).await
     }
@@ -163,7 +166,7 @@ impl NativeOAuth {
         actor: Option<&str>,
         reason: &str,
         now: i64,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         sqlx::query(
             "UPDATE web_jwt_sessions SET revoked_sec=?,revoke_reason=? WHERE revoked_sec IS NULL",
         )
@@ -185,7 +188,7 @@ impl NativeOAuth {
         actor: &str,
         reason: &str,
         now: i64,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         let n=sqlx::query("UPDATE web_jwt_sessions SET revoked_sec=?,revoke_reason=? WHERE id=? AND principal_id=? AND revoked_sec IS NULL").bind(now).bind(reason).bind(sid).bind(target).execute(&mut **t).await.map_err(unavailable)?.rows_affected();
         if n == 1 {
             Self::web_event(t, Some(actor), Some(target), Some(sid), reason, now).await?;
@@ -197,7 +200,7 @@ impl NativeOAuth {
         login: &str,
         password: String,
         prior: Option<&str>,
-    ) -> OAuthResult<WebLoginResult> {
+    ) -> IdentityResult<WebLoginResult> {
         let a = self.password_proof(login, password).await?;
         let now = time()?;
         let mut t = self.write().await?;
@@ -273,7 +276,7 @@ impl NativeOAuth {
         t: &mut Tx<'_>,
         raw: &str,
         now: i64,
-    ) -> OAuthResult<WebSessionInfo> {
+    ) -> IdentityResult<WebSessionInfo> {
         if raw.len() > 4096 {
             return Err(E::AccessDenied);
         }
@@ -303,7 +306,7 @@ impl NativeOAuth {
         {
             return Err(E::AccessDenied);
         }
-        let row=sqlx::query(&format!("SELECT p.display_name,a.login_name,a.is_admin{LIVE} AND (p.issuer=? OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM oauth_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL))) AND s.id=? AND s.principal_id=? AND s.jti_digest=? AND s.csrf_digest=? AND s.created_sec=? AND s.expires_sec=? AND s.expires_sec>?")).bind(&self.profile.issuer).bind(&c.sid).bind(&c.sub).bind(digest(&c.jti)).bind(digest(&c.csrf)).bind(c.iat).bind(c.exp).bind(now).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;
+        let row=sqlx::query(&format!("SELECT p.display_name,a.login_name,a.is_admin{LIVE} AND (p.issuer=? OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM identity_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL))) AND s.id=? AND s.principal_id=? AND s.jti_digest=? AND s.csrf_digest=? AND s.created_sec=? AND s.expires_sec=? AND s.expires_sec>?")).bind(&self.profile.issuer).bind(&c.sid).bind(&c.sub).bind(digest(&c.jti)).bind(digest(&c.csrf)).bind(c.iat).bind(c.exp).bind(now).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;
         Ok(WebSessionInfo {
             session_id: c.sid,
             principal_id: c.sub,
@@ -314,7 +317,7 @@ impl NativeOAuth {
             csrf: c.csrf,
         })
     }
-    pub async fn web_validate(&self, raw: &str) -> OAuthResult<WebSessionInfo> {
+    pub async fn web_validate(&self, raw: &str) -> IdentityResult<WebSessionInfo> {
         let now = time()?;
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
@@ -327,7 +330,7 @@ impl NativeOAuth {
         sid: &str,
         principal: &str,
         now: i64,
-    ) -> OAuthResult<()> {
+    ) -> IdentityResult<()> {
         let valid:bool=sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1{LIVE} AND s.id=? AND s.principal_id=? AND s.created_sec<=? AND s.expires_sec>?)")).bind(sid).bind(principal).bind(now).bind(now).fetch_one(&mut **t).await.map_err(unavailable)?;
         if valid {
             Ok(())
@@ -335,7 +338,7 @@ impl NativeOAuth {
             Err(E::AccessDenied)
         }
     }
-    pub async fn web_revoke(&self, raw: &str, sid: &str) -> OAuthResult<bool> {
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> IdentityResult<bool> {
         if !principal_id(sid) {
             return Err(E::InvalidRequest);
         }
@@ -369,7 +372,7 @@ impl NativeOAuth {
         t.commit().await.map_err(unavailable)?;
         Ok(active.session_id == sid)
     }
-    pub async fn web_rotate(&self, raw: &str, password: String) -> OAuthResult<()> {
+    pub async fn web_rotate(&self, raw: &str, password: String) -> IdentityResult<()> {
         let active = self.web_validate(raw).await?;
         if !active.admin {
             return Err(E::AccessDenied);
@@ -399,13 +402,13 @@ impl NativeOAuth {
         principal: &str,
         admin: bool,
         q: &Observation,
-    ) -> OAuthResult<ObservationPage> {
+    ) -> IdentityResult<ObservationPage> {
         let now = time()?;
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
         Self::require_web_session(&mut t, sid, principal, now).await?;
         let actual: bool =
-            sqlx::query_scalar("SELECT is_admin=1 FROM oauth_accounts WHERE principal_id=?")
+            sqlx::query_scalar("SELECT is_admin=1 FROM identity_accounts WHERE principal_id=?")
                 .bind(principal)
                 .fetch_one(&mut *t)
                 .await
@@ -427,7 +430,7 @@ impl NativeOAuth {
             rows: rows
                 .into_iter()
                 .map(|s| serde_json::from_str(&s).map_err(unavailable))
-                .collect::<OAuthResult<_>>()?,
+                .collect::<IdentityResult<_>>()?,
             meta: json!({"total":total,"admin":global}),
         })
     }
@@ -447,7 +450,7 @@ mod tests {
         let path = dir.path().join("synthetic.db");
         let repo = SqliteRepository::open(&path).await.unwrap();
         let origin = "https://web-fixture.example.invalid";
-        let auth = NativeOAuth::connect(repo.clone(), origin, true)
+        let auth = LocalIdentityStore::connect(repo.clone(), origin, true)
             .await
             .unwrap();
         let setup = auth.issue_web_setup().await.unwrap();
@@ -469,7 +472,7 @@ mod tests {
         let b = auth.web_login("fixture", pw.into(), None).await.unwrap();
         assert_ne!(a.info.session_id, b.info.session_id);
         assert!(auth.web_validate(&a.token).await.unwrap().admin);
-        assert!(auth.validate(&a.token).await.is_err());
+        assert!(auth.verify_key(&a.token).await.is_err());
         assert!(auth.web_validate("cpac_fixture").await.is_err());
         let (kid, key): (String, Vec<u8>) =
             sqlx::query_as("SELECT key_id,signing_key FROM web_jwt_signing")
@@ -518,7 +521,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(revoked.is_some());
-        let reopened = NativeOAuth::connect(repo.clone(), origin, false)
+        let reopened = LocalIdentityStore::connect(repo.clone(), origin, false)
             .await
             .unwrap();
         assert!(reopened.web_validate(&a.token).await.is_ok());
@@ -567,7 +570,7 @@ mod tests {
             .web_login("fixture", "a different fixture password".into(), None)
             .await
             .unwrap();
-        reopened.reset_grants().await.unwrap();
+        reopened.restore_lock().await.unwrap();
         assert!(reopened.web_validate(&d.token).await.is_err());
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_jwt_signing")

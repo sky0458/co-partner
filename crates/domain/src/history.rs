@@ -128,7 +128,7 @@ impl ControlDomain {
         actor: &AuthContext,
     ) -> ControlResult<()> {
         authenticate(tx, actor).await?;
-        let native = self.native_oauth.as_ref().ok_or_else(not_found)?;
+        let native = self.identity.as_ref().ok_or_else(not_found)?;
         if actor.web_session_id.is_none() {
             return Err(error(
                 ErrorCode::AuthenticationRequired,
@@ -609,7 +609,7 @@ impl ControlDomain {
         }
         let mut tx = self.store.begin_read().await?;
         authenticate(&mut *tx, actor).await?;
-        let native = self.native_oauth.as_ref().ok_or_else(not_found)?;
+        let native = self.identity.as_ref().ok_or_else(not_found)?;
         if actor.web_session_id.is_none() {
             return Err(error(
                 ErrorCode::AuthenticationRequired,
