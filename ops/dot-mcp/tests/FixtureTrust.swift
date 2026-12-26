@@ -4,9 +4,17 @@ import Foundation
 import Security
 
 extension NoRedirect {
+    @objc func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition,URLCredential?)->Void) {
+        decideFixture(challenge,completionHandler)
+    }
     @objc func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition,URLCredential?)->Void) {
+        decideFixture(challenge,completionHandler)
+    }
+    private func decideFixture(_ challenge:URLAuthenticationChallenge,_ completionHandler:@Sendable (URLSession.AuthChallengeDisposition,URLCredential?)->Void) {
         let space=challenge.protectionSpace
+        fputs("fixture trust delegate called.\n",stderr)
         var trustError:CFError?
         guard space.authenticationMethod==NSURLAuthenticationMethodServerTrust,
               space.host=="127.0.0.1", space.host==profileOrigin.host, space.port==profileOrigin.port,
@@ -17,6 +25,7 @@ extension NoRedirect {
               SecTrustSetAnchorCertificatesOnly(trust,true)==errSecSuccess,
               SecTrustEvaluateWithError(trust,&trustError)
         else { let code=trustError.map{CFErrorGetCode($0)} ?? 0; fputs("fixture TLS challenge declined (code \(code)).\n",stderr);completionHandler(.cancelAuthenticationChallenge,nil);return }
+        fputs("fixture chain validated by SecTrust.\n",stderr)
         completionHandler(.useCredential,URLCredential(trust:trust))
     }
 }

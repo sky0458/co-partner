@@ -67,6 +67,13 @@ def main():
         run("openssl","verify","-purpose","sslserver","-CAfile",ca,cert)
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,priv)
         threading.Thread(target=server.serve_forever,daemon=True).start();stack.callback(server.server_close);stack.callback(server.shutdown)
+        # Negative control is conclusive only after a positive, independent
+        # ordinary TLS/hostname check to the very same in-process origin.
+        import urllib.request
+        verifier=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca))))
+        with verifier.open(origin+"/.well-known/oauth-authorization-server",timeout=5) as check:
+            assert json.load(check)["issuer"]==origin
+        metadata_reads.clear()
         print("fixture endpoint ready; production client must reject its private CA",flush=True)
         prod=root/"release-client";run(sys.executable,ROOT/"ops/dot-mcp/build.py","--issuer",origin,"--client-id",cid,"--output",prod)
         cmd(prod,["metadata"],ok=False);assert not metadata_reads and not calls
@@ -84,7 +91,18 @@ def main():
         run("security","list-keychains","-d","user","-s",kc)
         run("security","unlock-keychain","-p",password,kc)
         print("private fixture keychain ready; testing visible command entry",flush=True)
-        cmd(exe,["metadata"]);assert len(metadata_reads)==2
+        # Different test-only @main for a bounded, credential-free error code if
+        # CFNetwork fails before issuing an HTTP request. No payload/URL/debug logs.
+        diag=root/"Probe.swift";diag.write_text('''import Foundation
+@main struct Probe { static func main() async {
+  do { try await metadata(session()); print("PASS metadata transport probe") }
+  catch {let e=error as NSError; print("fixture transport errno domain/code", e.domain,e.code); exit(1)}
+} }
+''')
+        probe=root/"probe";run("swiftc","-parse-as-library",binding,swift/"Transport.swift",swift/"tests/FixtureTrust.swift",diag,"-o",probe)
+        check=subprocess.run([str(probe)],capture_output=True,text=True,timeout=30)
+        print(check.stdout.strip(),check.stderr.strip(),flush=True);assert check.returncode==0
+        metadata_reads.clear();cmd(exe,["metadata"]);assert len(metadata_reads)==2
         print("test client normal private CA, leaf and host verification PASS",flush=True)
         interactive(exe,["enroll"],os.environ.copy(),None,secret,"仅存Mac Keychain）：")
         stack.callback(lambda:subprocess.run(["security","delete-generic-password","-a",cid,"-s","CoPartner.Dot."+hashlib.sha256((origin+"\0"+cid).encode()).hexdigest()],capture_output=True))
