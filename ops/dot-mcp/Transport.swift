@@ -8,10 +8,60 @@ let protocolVersion = "2025-11-25"
 enum Fail: Error { case invalid, keychain(OSStatus), http(Int), denied, unsupported, rejected(String) }
 typealias Obj = [String: Any]
 
-final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// The delegate queue is serial; task registration/removal may also occur on
+/// caller threads. A receipt never retains more than its request-specific cap.
+private final class Receipt {
+    let cap: Int
+    let done: CheckedContinuation<(Data, HTTPURLResponse), Error>
+    var response: HTTPURLResponse?
+    var bytes = Data()
+    init(_ cap: Int, _ done: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        self.cap = cap; self.done = done
+    }
+}
+final class NoRedirect: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var receipts: [ObjectIdentifier: Receipt] = [:]
+    private func receipt(_ task: URLSessionTask, remove: Bool = false) -> Receipt? {
+        lock.lock(); defer { lock.unlock() }
+        let key = ObjectIdentifier(task)
+        return remove ? receipts.removeValue(forKey: key) : receipts[key]
+    }
+    func bounded(_ session: URLSession, _ request: URLRequest, cap: Int) async throws -> (Data, HTTPURLResponse) {
+        try await withCheckedThrowingContinuation { done in
+            let task = session.dataTask(with: request)
+            lock.lock(); receipts[ObjectIdentifier(task)] = Receipt(cap, done); lock.unlock()
+            task.resume()
+        }
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let r = receipt(dataTask), let http = response as? HTTPURLResponse,
+              r.response == nil, http.expectedContentLength <= Int64(r.cap) else {
+            completionHandler(.cancel)
+            receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid)
+            return
+        }
+        r.response = http
+        completionHandler(.allow)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let r = receipt(dataTask) else { return }
+        guard r.response != nil, data.count <= r.cap - r.bytes.count else {
+            dataTask.cancel()
+            receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid)
+            return
+        }
+        r.bytes.append(data)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let r = receipt(task, remove: true) else { return }
+        if let error { r.done.resume(throwing: error) }
+        else if let http = r.response { r.done.resume(returning: (r.bytes, http)) }
+        else { r.done.resume(throwing: Fail.invalid) }
+    }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
 }
-let delegate = NoRedirect()
 func json(_ data: Data) throws -> Obj {
     guard let o = try JSONSerialization.jsonObject(with: data) as? Obj else { throw Fail.invalid }
     return o
@@ -60,22 +110,12 @@ func session() -> URLSession {
     c.httpCookieStorage = nil; c.urlCache = nil; c.urlCredentialStorage = nil
     c.requestCachePolicy = .reloadIgnoringLocalCacheData
     c.timeoutIntervalForRequest = 15; c.timeoutIntervalForResource = 20
-    return URLSession(configuration: c, delegate: delegate, delegateQueue: nil)
+    return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
 }
 func exchange(_ s: URLSession, _ q: URLRequest, max: Int = 4_194_304) async throws -> (Data,HTTPURLResponse) {
     guard let u=q.url, u.scheme=="https", u.host==profileOrigin.host, u.port==profileOrigin.port, u.user==nil, u.password==nil else { throw Fail.invalid }
-    let (incoming,r)=try await s.bytes(for:q)
-    guard let h=r as? HTTPURLResponse, h.expectedContentLength <= Int64(max) else {
-        incoming.task.cancel(); throw Fail.invalid
-    }
-    // Bound the bytes as delivered, including decompressed or lengthless streams.
-    // Do not allocate a claimed Content-Length or wait for EOF after reaching the limit.
-    var body=Data()
-    for try await byte in incoming {
-        guard body.count < max else {incoming.task.cancel(); throw Fail.invalid}
-        body.append(byte)
-    }
-    return (body,h)
+    guard let transport = s.delegate as? NoRedirect, max > 0 else { throw Fail.invalid }
+    return try await transport.bounded(s, q, cap: max)
 }
 func metadata(_ s: URLSession) async throws {
     let (pd,pr)=try await exchange(s, URLRequest(url: URL(string: issuer+"/.well-known/oauth-protected-resource/mcp")!))

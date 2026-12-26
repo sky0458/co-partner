@@ -59,10 +59,29 @@ func inputBytes() throws -> Data {
 /// even for a physical /private/var path; neither spelling requires following a link.
 private enum ResultPath {
     static let dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    // fstatx queries the pinned descriptor, not a second path. On local Darwin
+    // filesystems an absent ACL property is meaningful only when extended
+    // security is supported and permissions are not enforced by an opaque server.
+    static func noExtendedGrants(_ fd: Int32) -> Bool {
+        guard fpathconf(fd, _PC_EXTENDED_SECURITY_NP) == 1,
+              fpathconf(fd, _PC_AUTH_OPAQUE_NP) == 0, let sec = filesec_init() else { return false }
+        defer { filesec_free(sec) }
+        var st = stat(), present: Int32 = 0
+        guard fstatx_np(fd, &st, sec) == 0, st.st_nlink > 0,
+              filesec_query_property(sec, FILESEC_ACL, &present) == 0 else { return false }
+        if present == 0 { return true }
+        var value: acl_t?
+        guard filesec_get_property(sec, FILESEC_ACL, &value) == 0, let acl = value else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        guard acl_valid(acl) == 0 else { return false }
+        var ace: acl_entry_t?
+        // Darwin returns EINVAL when FIRST_ENTRY does not exist on a valid ACL.
+        return acl_get_entry(acl, ACL_FIRST_ENTRY, &ace) == -1 && errno == EINVAL
+    }
     static func isPrivate(_ fd: Int32) -> Bool {
         var s = stat()
         return fstat(fd, &s) == 0 && (s.st_mode & S_IFMT) == S_IFDIR &&
-            s.st_uid == geteuid() && (s.st_mode & 0o777) == 0o700
+            s.st_uid == geteuid() && (s.st_mode & 0o777) == 0o700 && noExtendedGrants(fd)
     }
     static func isSystemDir(_ fd: Int32) -> Bool {
         var s = stat()
@@ -137,7 +156,7 @@ final class PrivateResult {
             held = openat(pending, leaf, ResultPath.dirFlags, 0)
             guard held >= 0, ResultPath.isPrivate(held) else { throw Fail.denied }
             body = openat(held, "body", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard body >= 0, fchmod(body, 0o600) == 0, Self.absent(parent, leaf) else { throw Fail.denied }
+            guard body >= 0, fchmod(body, 0o600) == 0, ResultPath.noExtendedGrants(body), Self.absent(parent, leaf) else { throw Fail.denied }
         } catch {
             if body >= 0 { close(body); unlinkat(held, "body", 0) }
             if held >= 0 { close(held) }
@@ -166,7 +185,7 @@ final class PrivateResult {
               ResultPath.names(parent, Self.reservations, pending), ResultPath.isPrivate(pending),
               ResultPath.names(pending, leaf, held), ResultPath.isPrivate(held),
               ResultPath.names(held, "body", body), fstat(body, &s) == 0, s.st_uid == geteuid(),
-              (s.st_mode & S_IFMT) == S_IFREG, (s.st_mode & 0o777) == 0o600, s.st_nlink == 1
+              (s.st_mode & S_IFMT) == S_IFREG, (s.st_mode & 0o777) == 0o600, s.st_nlink == 1, ResultPath.noExtendedGrants(body)
         else { throw Fail.denied }
     }
     func store(_ value: Obj) throws {

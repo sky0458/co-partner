@@ -47,6 +47,25 @@ private func require(_ condition: Bool) throws { if !condition { throw ProbeErro
         try require(chmod(dir, 0o755) == 0)
         try denied { try perm.store(["test": true]) }
         try require(chmod(dir, 0o700) == 0)
+        // Only synthetic, throwaway inodes are modified by these ACL tests.
+        let aclDir = root + "/effective-acl"
+        try require(mkdir(aclDir, 0o700) == 0)
+        func addACL(_ path: String, _ rights: String) throws {
+            let cmd = Process()
+            cmd.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            cmd.arguments = ["+a", rights, path]
+            try cmd.run(); cmd.waitUntilExit(); try require(cmd.terminationStatus == 0)
+        }
+        try addACL(aclDir, "everyone allow list,search,file_inherit,directory_inherit")
+        try denied { _ = try PrivateResult(path: aclDir + "/no") }
+        let child = aclDir + "/inherits"
+        try require(mkdir(child, 0o700) == 0)
+        try denied { _ = try PrivateResult(path: child + "/no") }
+        let fileACL = try PrivateResult(path: root + "/no-acl-leak")
+        try addACL(root + "/.co-partner-pending/no-acl-leak/body", "everyone allow read")
+        try denied { try fileACL.store(["test": true]) }
+        try require(!fm.fileExists(atPath: root + "/no-acl-leak"))
+        print("PASS: extended ACL refused on parent, inherited directory and staged result")
         print("PASS: system alias and physical path, existing entry, private ownership/mode, reservation conflicts, directory and permission changes; atomic no-clobber")
     }
 }

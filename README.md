@@ -6,7 +6,7 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 ## Version 0.1.4 — 2026-12-26 · Dot 私有结果路径修复候选
 
-macOS 客户端核验系统 `/var` 别名，逐级打开私有结果目录。结果完整同步后原子发布，不覆盖已有文件。本变更不改变 OAuth、项目授权和人工批准流程，不代表部署。
+macOS 客户端核验系统 `/var` 别名，逐级打开私有结果目录。在文件描述符上核验有效权限（含扩展 ACL），结果完整同步后原子发布，不覆盖已有文件。HTTPS 响应按请求限制，在系统交付响应头及正文片段时检查。本变更不改变 OAuth、项目授权和人工批准流程，不代表部署。
 
 ## Dot 手动 MCP 客户端候选 · 2026-12-26
 
