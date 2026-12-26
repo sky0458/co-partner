@@ -46,7 +46,7 @@ impl LocalIdentityStore {
         let now = time()?;
         let mut t = self.write().await?;
         self.check_issuer(&mut t).await?;
-        // Uniform rate limit for OAuth and Web credentials. No username-specific
+        // Uniform rate limit for local Web login credentials. No username-specific
         // observable distinction between unknown/disabled/wrong-password users.
         let count:i64=sqlx::query_scalar("INSERT INTO identity_login_rate(singleton,window_sec,attempt_count) VALUES(1,?,1) ON CONFLICT(singleton) DO UPDATE SET window_sec=CASE WHEN window_sec<=excluded.window_sec-60 THEN excluded.window_sec ELSE window_sec END,attempt_count=CASE WHEN window_sec<=excluded.window_sec-60 THEN 1 ELSE min(attempt_count+1,1000) END RETURNING attempt_count").bind(now).fetch_one(&mut *t).await.map_err(unavailable)?;
         sqlx::query("DELETE FROM identity_account_rate WHERE window_sec<=?")

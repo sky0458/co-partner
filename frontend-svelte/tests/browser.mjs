@@ -118,7 +118,32 @@ try {
     const u = cfg.users[who];
     await p.getByLabel("登录名", { exact: true }).fill(u.login);
     await p.getByLabel("密码", { exact: true }).fill(u.password);
-    await p.getByRole("button", { name: "登录", exact: true }).click();
+    const [loginResult] = await Promise.all([
+      p.waitForResponse(
+        (r) =>
+          new URL(r.url()).pathname === "/ui/web/login" &&
+          r.request().method() === "POST",
+      ),
+      p.getByRole("button", { name: "登录", exact: true }).click(),
+    ]);
+    assert.equal(
+      loginResult.status(),
+      200,
+      "real Web login failed for isolated " + who,
+    );
+  }
+  async function statusWithoutRotatingLoginCsrf(p) {
+    // An anonymous status GET rotates its prelogin cookie. Read the same snapshot
+    // in a separate jar so the genuine browser's displayed login form stays valid.
+    const check = await request.newContext({
+      baseURL: cfg.origin,
+      storageState: await p.context().storageState(),
+    });
+    try {
+      return await (await check.get("/ui/web/status")).json();
+    } finally {
+      await check.dispose();
+    }
   }
   async function separate() {
     return await (
