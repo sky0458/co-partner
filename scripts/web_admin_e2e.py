@@ -249,8 +249,18 @@ def main(binary):
                 machine_id=mutation("identity",lambda:page.get_by_role("button",name="新增代理主体").click())["id"]
                 page.get_by_role("tab",name="OAuth 客户端",exact=True).click()
                 page.get_by_label("独立客户端 ID").fill("fixture-machine");select_principal(page,"代理主体","Machine Agent");page.get_by_label("客户端类型").select_option("SERVICE")
+                # No clipboard write before explicit click; same receipt only.
+                page.context.grant_permissions(["clipboard-read","clipboard-write"],origin=origin)
+                page.evaluate("navigator.clipboard.writeText('clipboard-fixture-before')")
                 machine_secret=mutation("identity",lambda:page.get_by_role("button",name="登记客户端").click())["client_secret"]
+                assert page.evaluate("navigator.clipboard.readText()")=="clipboard-fixture-before"
+                page.get_by_role("button",name="复制客户端密钥",exact=True).click(timeout=3000)
+                expect=__import__("playwright.sync_api",fromlist=["expect"]).expect
+                expect(page.get_by_text("客户端密钥已复制",exact=True)).to_be_visible()
+                assert page.evaluate("navigator.clipboard.readText()")==machine_secret
                 page.get_by_role("button",name="我已保存",exact=True).click()
+                assert page.get_by_role("button",name="复制客户端密钥",exact=True).count()==0
+                page.evaluate("navigator.clipboard.writeText('')")
                 # Actual API denies privileged mutations from stale or crossed identity/Origin.
                 with client() as h:
                     auth=web_headers(admin_token,admin_csrf,origin)
@@ -265,6 +275,64 @@ def main(binary):
                     assert h.post("/ui/setup",headers={"Origin":origin},json={"code":setup,"csrf":st["csrf"],"login":"attacker","display":"Attacker","password":password}).status_code==403
                     old_machine=h.post("/oauth/token",data={"grant_type":"client_credentials","resource":resource},auth=("fixture-machine",machine_secret));assert old_machine.status_code==200
                     old_machine_token=old_machine.json()["access_token"]
+                    # OAuth diagnostics: real HTTP, fixed types only; no input or identity leakage.
+                    import select
+                    scope="co-partner:mcp"; grant={"grant_type":"client_credentials","resource":resource,"scope":scope}
+                    basic=("fixture-machine",machine_secret); badsecret="X"*43
+                    malicious="unsafe-fixture-request-marker"
+                    failures={}
+                    def failed(path,reason,error,status,**kw):
+                        response=h.post(path,**kw)
+                        assert response.status_code==status
+                        assert response.json()=={"error":error}
+                        rid=response.headers.get("x-request-id","")
+                        assert str(uuid.UUID(rid))==rid and rid not in failures
+                        failures[rid]=reason
+                        if error=="invalid_client":assert response.headers["www-authenticate"]=='Basic realm="co-partner"'
+                    path="/oauth/token"
+                    failed(path,"credential_mismatch","invalid_client",401,data=grant,auth=(basic[0],badsecret))
+                    failed(path,"client_not_registered","invalid_client",401,data=grant,auth=(malicious,badsecret),headers={"X-Request-Id":malicious})
+                    failed(path,"credential_shape","invalid_client",401,data=grant,auth=(basic[0],"incorrect"))
+                    failed(path,"mixed_auth","invalid_client",401,data={**grant,"client_id":basic[0]},auth=basic)
+                    failed(path,"malformed_basic","invalid_client",401,data=grant,headers={"Authorization":"Basic !!!"})
+                    failed(path,"multiple_authorization","invalid_client",401,data=grant,headers=[("Authorization","Basic !!!"),("Authorization","Basic ###")])
+                    failed(path,"missing_client_id","invalid_client",401,data=grant)
+                    failed(path,"invalid_target","invalid_target",400,data={**grant,"resource":origin+"/"+malicious},auth=basic)
+                    failed(path,"invalid_scope","invalid_scope",400,data={**grant,"scope":malicious},auth=basic)
+                    failed(path,"unexpected_grant_fields","invalid_client",401,data={**grant,"code":""},auth=basic)
+                    failed(path,"unsupported_grant_type","unsupported_grant_type",400,data={**grant,"grant_type":malicious},auth=basic)
+                    failed(path,"malformed_form","invalid_request",422,data={"client_secret":malicious},headers={"X-Request-Id":malicious})
+                    failed("/oauth/revoke","credential_mismatch","invalid_client",401,data={"token":old_machine_token},auth=(basic[0],badsecret))
+                    failed(path,"client_id_shape","invalid_client",401,data={**grant,"client_id":"/"+malicious,"client_secret":badsecret})
+                    failed(path,"credential_method","invalid_client",401,data={**grant,"client_id":basic[0]})
+                    failed(path,"client_grant_type","invalid_client",401,data={**grant,"grant_type":"authorization_code"},auth=basic)
+                    good=h.post(path,data={**grant,"client_id":basic[0],"client_secret":machine_secret})
+                    assert good.status_code==200 and "refresh_token" not in good.json()
+                    temporary=good.json()["access_token"]
+                    assert h.post("/oauth/revoke",data={"token":temporary},auth=basic).status_code==200
+                    assert h.post("/mcp",headers={"Authorization":"Bearer "+temporary,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+                    assert h.post("/oauth/revoke",data={"token":malicious},auth=basic).status_code==200
+                    assert h.post("/mcp",headers={"Authorization":"Bearer "+admin_token,"Accept":"application/json, text/event-stream"},json={"jsonrpc":"2.0","id":1,"method":"tools/list"}).status_code==401
+                    # Disable the same synthetic client, then verify the externally identical 401.
+                    assert h.post("/ui/manage/identity",headers=auth,json={"operation_id":str(uuid.uuid4()),"command":{"action":"disableClient","id":basic[0]}}).status_code==200
+                    failed(path,"client_disabled","invalid_client",401,data=grant,auth=basic)
+                    captured=b""
+                    while select.select([server.stderr],[],[],0.2)[0]:
+                        chunk=os.read(server.stderr.fileno(),65536)
+                        if not chunk:break
+                        captured+=chunk
+                    for private in [machine_secret,old_machine_token,temporary,admin_token,malicious,badsecret,basic[0],password]:
+                        assert private.encode() not in captured
+                    logs={}
+                    for line in captured.splitlines():
+                        if line.startswith(b'{"event":"oauth_failure"'):
+                            obj=json.loads(line)
+                            assert set(obj)=={"event","request_id","endpoint","auth_method","grant_type","reason"}
+                            assert obj["request_id"] not in logs
+                            logs[obj["request_id"]]=obj["reason"]
+                    assert all(logs.get(rid)==reason for rid,reason in failures.items())
+                    assert len(failures)==17
+                    print("PASS: synthetic OAuth diagnostic correlation; fixed 17 failure cases, Basic/form, revoke, JWT isolation; secret and raw marker absent from logs",flush=True)
                     # Ordinary user requests admin scope, server must reject rather than silently elevate.
                     state=secrets.token_urlsafe(32);verifier=secrets.token_urlsafe(32);challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
                     args={"client_id":"co-partner-workbench","redirect_uri":origin+"/oauth/callback","response_type":"code","resource":resource,"scope":"co-partner:mcp co-partner:admin","state":state,"code_challenge":challenge,"code_challenge_method":"S256"}

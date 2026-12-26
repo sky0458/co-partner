@@ -4,6 +4,15 @@ use serde::Serialize;
 pub enum OAuthError {
     InvalidRequest,
     InvalidClient,
+    // Internal-only diagnostics. All of these map to the same wire error.
+    ClientIdShape,
+    ClientNotRegistered,
+    ClientDisabled,
+    ClientCredentialShape,
+    ClientCredentialMismatch,
+    ClientCredentialMethod,
+    ClientGrantFields,
+    ClientGrantType,
     InvalidGrant,
     InvalidScope,
     InvalidTarget,
@@ -15,7 +24,15 @@ impl OAuthError {
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
-            Self::InvalidClient => "invalid_client",
+            Self::InvalidClient
+            | Self::ClientIdShape
+            | Self::ClientNotRegistered
+            | Self::ClientDisabled
+            | Self::ClientCredentialShape
+            | Self::ClientCredentialMismatch
+            | Self::ClientCredentialMethod
+            | Self::ClientGrantFields
+            | Self::ClientGrantType => "invalid_client",
             Self::InvalidGrant => "invalid_grant",
             Self::InvalidScope => "invalid_scope",
             Self::InvalidTarget => "invalid_target",

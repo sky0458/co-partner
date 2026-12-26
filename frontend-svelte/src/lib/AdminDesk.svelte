@@ -40,7 +40,9 @@
     formLoaded = $state("");
   let busy = $state(false),
     notice = $state(""),
-    secret = $state<{ label: string; value: string } | null>(null),
+    secret = $state<{ label: string; value: string; client?: boolean } | null>(
+      null,
+    ),
     pending = $state<{
       kind: "identity" | "business";
       body: object;
@@ -324,7 +326,11 @@
       if (v.invitation_code)
         secret = { label: "本人登记邀请（24小时）", value: v.invitation_code };
       if (v.client_secret)
-        secret = { label: "客户端秘密（仅本次显示）", value: v.client_secret };
+        secret = {
+          label: "客户端秘密（仅本次显示）",
+          value: v.client_secret,
+          client: true,
+        };
       if (action === "projectCreate") chooseProject(v.project.id);
       if (action === "createExecutor") {
         chosenUser = v.id;
@@ -346,6 +352,19 @@
       notice = e instanceof Error ? e.message : "操作失败";
     } finally {
       busy = false;
+    }
+  }
+  async function copyClientSecret() {
+    // The current one-time receipt is the only source. Never fetch it again,
+    // store it, or write the clipboard without an explicit action.
+    const receipt = secret;
+    if (!receipt?.client) return;
+    try {
+      await navigator.clipboard.writeText(receipt.value);
+      if (secret === receipt) notice = "客户端密钥已复制";
+    } catch {
+      if (secret === receipt)
+        notice = "未能访问剪贴板，请手动复制当前仅本次显示的密钥。";
     }
   }
   function business(action: string, input: Record<string, unknown>) {
@@ -614,9 +633,11 @@
       {#if secret}<div class="admin-secret">
           <b>{secret.label}</b>
           <p>只显示一次，请私下安全保存或交付给目标本人，禁止公开。</p>
-          <output class="secret-output">{secret.value}</output><button
-            onclick={() => (secret = null)}>我已保存</button
-          >
+          <output class="secret-output">{secret.value}</output>
+          {#if secret.client}<button type="button" onclick={copyClientSecret}
+              >复制客户端密钥</button
+            >{/if}
+          <button onclick={() => (secret = null)}>我已保存</button>
         </div>{/if}
       {#if tab === "projects"}
         {#if admin}<details open={!projects.length}>

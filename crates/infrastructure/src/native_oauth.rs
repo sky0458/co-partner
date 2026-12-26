@@ -147,6 +147,7 @@ struct ClientRow {
     actor_id: Option<String>,
     secret_digest: Option<String>,
     client_type: String,
+    enabled: bool,
 }
 #[derive(sqlx::FromRow)]
 struct Pending {
@@ -807,26 +808,43 @@ impl NativeOAuth {
         Self::event(&mut t, None, None, "RESTORE_INVALIDATE_ALL", now).await?;
         t.commit().await.map_err(unavailable)
     }
-    async fn client(t: &mut Tx<'_>, id: &str) -> OAuthResult<ClientRow> {
-        sqlx::query_as::<_,ClientRow>("SELECT client_id,redirect_uri,grantor_id,actor_id,secret_digest,client_type FROM oauth_clients WHERE client_id=? AND enabled=1").bind(id).fetch_optional(&mut **t).await.map_err(unavailable)?.ok_or(E::InvalidClient)
+    async fn client_record(t: &mut Tx<'_>, id: &str) -> OAuthResult<Option<ClientRow>> {
+        sqlx::query_as::<_,ClientRow>("SELECT client_id,redirect_uri,grantor_id,actor_id,secret_digest,client_type,enabled FROM oauth_clients WHERE client_id=?").bind(id).fetch_optional(&mut **t).await.map_err(unavailable)
     }
+    async fn client(t: &mut Tx<'_>, id: &str) -> OAuthResult<ClientRow> {
+        Self::client_record(t, id)
+            .await?
+            .filter(|row| row.enabled)
+            .ok_or(E::InvalidClient)
+    }
+    /// Classify the rejection internally without changing the public invalid_client response.
     async fn authenticate_client(
         t: &mut Tx<'_>,
         c: &ClientAuthentication,
     ) -> OAuthResult<ClientRow> {
         if !id_text(&c.client_id) {
-            return Err(E::InvalidClient);
+            return Err(E::ClientIdShape);
         }
-        let row = Self::client(t, &c.client_id).await?;
-        let ok = match (&row.secret_digest, &c.secret) {
-            (None, None) => true,
-            (Some(a), Some(b)) => b.len() == 43 && fixed_eq(a, &digest(b)),
-            _ => false,
-        };
-        if ok {
-            Ok(row)
-        } else {
-            Err(E::InvalidClient)
+        let row = Self::client_record(t, &c.client_id).await?;
+        // Run the digest and fixed-width comparison even when the client is missing,
+        // disabled or public. Classification is only for protected operational logs.
+        let candidate = digest(c.secret.as_deref().unwrap_or(""));
+        let expected = row
+            .as_ref()
+            .and_then(|r| r.secret_digest.as_deref())
+            .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
+        let matches = fixed_eq(expected, &candidate);
+        let row = row.ok_or(E::ClientNotRegistered)?;
+        if !row.enabled {
+            return Err(E::ClientDisabled);
+        }
+        match (&row.secret_digest, &c.secret) {
+            (None, None) => Ok(row),
+            // Preserve prior acceptance semantics for existing clients.
+            (Some(_), Some(b)) if b.len() == 43 && matches => Ok(row),
+            (Some(_), Some(b)) if !opaque(b, "") => Err(E::ClientCredentialShape),
+            (Some(_), Some(_)) => Err(E::ClientCredentialMismatch),
+            _ => Err(E::ClientCredentialMethod),
         }
     }
     async fn cleanup(t: &mut Tx<'_>, now: i64) -> OAuthResult<()> {
@@ -1205,13 +1223,15 @@ impl NativeOAuth {
         self.check_issuer(&mut t).await?;
         let c = Self::authenticate_client(&mut t, &r.client).await?;
         let reply = if r.grant_type == "client_credentials" {
-            if c.client_type != "SERVICE"
-                || r.code.is_some()
+            if c.client_type != "SERVICE" {
+                return Err(E::ClientGrantType);
+            }
+            if r.code.is_some()
                 || r.refresh_token.is_some()
                 || r.verifier.is_some()
                 || r.redirect_uri.is_some()
             {
-                return Err(E::InvalidClient);
+                return Err(E::ClientGrantFields);
             }
             let scope = normalize_scope(r.scope.as_deref().unwrap_or(MCP))?;
             if scope != MCP {
@@ -1247,7 +1267,7 @@ impl NativeOAuth {
                 return Err(E::UnsupportedGrantType);
             }
             if c.client_type == "SERVICE" {
-                return Err(E::InvalidClient);
+                return Err(E::ClientGrantType);
             }
             let raw = if code {
                 if r.refresh_token.is_some() || r.scope.is_some() {
