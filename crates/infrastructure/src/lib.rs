@@ -47,6 +47,7 @@ pub use resource_manager::TrustedResourceManager;
 pub use git_manager::LocalGitRegistry;
 
 mod identity;
+mod password_workers;
 pub use identity::LocalIdentityStore;
 
 #[cfg(unix)]

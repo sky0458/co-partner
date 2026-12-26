@@ -76,7 +76,7 @@ pub struct LocalIdentityStore {
     repository: SqliteRepository,
     profile: SiteProfile,
     dummy: Arc<String>,
-    password_slots: Arc<tokio::sync::Semaphore>,
+    password_workers: Arc<crate::password_workers::PasswordWorkers>,
 }
 struct AccountState {
     preview: NativeAccountPreview,
@@ -120,14 +120,17 @@ impl LocalIdentityStore {
         if existing.as_deref() != Some(origin) && !(bootstrap && existing.is_none()) {
             return Err(E::InvalidRequest);
         }
-        let dummy = tokio::task::spawn_blocking(|| hash_password(&random()?))
+        let password_workers =
+            Arc::new(crate::password_workers::PasswordWorkers::new().map_err(unavailable)?);
+        let dummy = password_workers
+            .run(|| hash_password(&random()?))
             .await
             .map_err(unavailable)??;
         Ok(Self {
             repository,
             profile,
             dummy: Arc::new(dummy),
-            password_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            password_workers,
         })
     }
     async fn revoke_invites(t: &mut Tx<'_>, id: Option<&str>, now: i64) -> IdentityResult<()> {
@@ -222,7 +225,9 @@ impl LocalIdentityStore {
             return Err(E::InvalidRequest);
         }
         let secret = Zeroizing::new(input.password);
-        let phc = tokio::task::spawn_blocking(move || hash_password(&secret))
+        let phc = self
+            .password_workers
+            .run(move || hash_password(&secret))
             .await
             .map_err(unavailable)??;
         let now = time()?;
@@ -386,35 +391,31 @@ impl LocalIdentityStore {
             return Err(E::InvalidRequest);
         }
         read.commit().await.map_err(unavailable)?;
-        let slot = self
-            .password_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(unavailable)?;
         let old_phc = old.phc.clone();
         let old_recovery = old.recovery.clone();
         let recovering = input.recovering;
-        let phc = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let verified = if recovering {
-                opaque(&proof, "")
-                    && old_recovery
-                        .as_deref()
-                        .is_some_and(|x| fixed_eq(x, &digest(&proof)))
-            } else {
-                PasswordHash::new(&old_phc).ok().is_some_and(|h| {
-                    Argon2::default()
-                        .verify_password(proof.as_bytes(), &h)
-                        .is_ok()
-                })
-            };
-            if !verified {
-                return Err(E::AccessDenied);
-            }
-            hash_password(&new_secret)
-        })
-        .await
-        .map_err(unavailable)??;
+        let phc = self
+            .password_workers
+            .run(move || {
+                let verified = if recovering {
+                    opaque(&proof, "")
+                        && old_recovery
+                            .as_deref()
+                            .is_some_and(|x| fixed_eq(x, &digest(&proof)))
+                } else {
+                    PasswordHash::new(&old_phc).ok().is_some_and(|h| {
+                        Argon2::default()
+                            .verify_password(proof.as_bytes(), &h)
+                            .is_ok()
+                    })
+                };
+                if !verified {
+                    return Err(E::AccessDenied);
+                }
+                hash_password(&new_secret)
+            })
+            .await
+            .map_err(unavailable)??;
         let recovery = if rotate_recovery {
             Some(random()?)
         } else {

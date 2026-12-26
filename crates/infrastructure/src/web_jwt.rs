@@ -70,25 +70,21 @@ impl LocalIdentityStore {
             .await
             .map_err(unavailable)?;
         t.commit().await.map_err(unavailable)?;
-        let slot = self
-            .password_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(unavailable)?;
         let expected = a
             .as_ref()
             .map(|a| a.password_phc.clone())
             .unwrap_or_else(|| (*self.dummy).clone());
-        let verified = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            PasswordHash::new(&expected).ok().is_some_and(|h| {
-                Argon2::default()
-                    .verify_password(secret.as_bytes(), &h)
-                    .is_ok()
+        let verified = self
+            .password_workers
+            .run(move || {
+                PasswordHash::new(&expected).ok().is_some_and(|h| {
+                    Argon2::default()
+                        .verify_password(secret.as_bytes(), &h)
+                        .is_ok()
+                })
             })
-        })
-        .await
-        .map_err(unavailable)?;
+            .await
+            .map_err(unavailable)?;
         a.filter(|_| verified && login_name(login))
             .ok_or(E::AccessDenied)
     }

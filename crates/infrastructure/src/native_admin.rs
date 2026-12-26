@@ -145,17 +145,11 @@ impl LocalIdentityStore {
         if !allowed {
             return Err(E::AccessDenied);
         }
-        let slot = self
-            .password_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(unavailable)?;
-        let phc = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            hash_password(&password)
-        })
-        .await
-        .map_err(unavailable)??;
+        let phc = self
+            .password_workers
+            .run(move || hash_password(&password))
+            .await
+            .map_err(unavailable)??;
         let now = time()?;
         let mut t = self.write().await?;
         self.check_issuer(&mut t).await?;
