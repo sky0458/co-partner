@@ -76,7 +76,7 @@ private enum ResultPath {
         guard acl_valid(acl) == 0 else { return false }
         var ace: acl_entry_t?
         // Darwin returns EINVAL when FIRST_ENTRY does not exist on a valid ACL.
-        return acl_get_entry(acl, ACL_FIRST_ENTRY, &ace) == -1 && errno == EINVAL
+        return acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &ace) == -1 && errno == EINVAL
     }
     static func isPrivate(_ fd: Int32) -> Bool {
         var s = stat()
