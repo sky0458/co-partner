@@ -76,6 +76,7 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
             guard let value=intent else {throw Fail.invalid}
             if let privateResult=sink {
                 try value.verifyBinding(expires:expiration,digest:digest,now:now())
+                try privateResult.verifyReservation()
                 attempted=true
                 let out=try await call(s,a,value)
                 try privateResult.store(out)

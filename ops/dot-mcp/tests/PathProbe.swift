@@ -1,13 +1,52 @@
-// Test-only classification. Reports booleans, not actual local paths or user data.
+// Runs only in hosted macOS CI on a fresh private fixture directory.
 import Foundation
 import Darwin
+
+private enum ProbeError: Error { case unexpectedSuccess, invariant }
+private func denied(_ test: () throws -> Void) throws {
+    do { try test() } catch Fail.denied { return }
+    throw ProbeError.unexpectedSuccess
+}
+private func require(_ condition: Bool) throws { if !condition { throw ProbeError.invariant } }
+
 @main struct PathProbe {
-    static func main() {
-        let path=CommandLine.arguments[1]
-        let url=URL(fileURLWithPath:path),parent=url.deletingLastPathComponent()
-        var meta=stat(); let statOK=stat(parent.path,&meta)==0
-        print("fixture result preflight: standardized_identical=\(url.standardizedFileURL.path==path), parent_resolves_identically=\(parent.resolvingSymlinksInPath().path==parent.path), parent_owned=\(statOK && meta.st_uid==geteuid()), owner_only=\(statOK && meta.st_mode & 0o077 == 0)")
-        do {let result=try PrivateResult(path:path);try result.store(["test":true]);print("fixture private result reserved and synced")}
-        catch {print("fixture result refused by path preflight");exit(1)}
+    static func main() throws {
+        let root = CommandLine.arguments[1], fm = FileManager.default
+        // The fixture supplies the actual physical root, not a Foundation URL spelling.
+        try require(root.hasPrefix("/private/var/"))
+        let alias = String(root.dropFirst("/private".count))
+        let result = try PrivateResult(path: alias + "/ok")
+        try require(!fm.fileExists(atPath: root + "/ok"))
+        try denied { _ = try PrivateResult(path: root + "/ok") }
+        try result.store(["test":true])
+        let json = try Data(contentsOf: URL(fileURLWithPath: root + "/ok"))
+        try require(String(data: json, encoding: .utf8) == #"{"test":true}"#)
+        try denied { _ = try PrivateResult(path: root + "/ok") }
+        try denied { _ = try PrivateResult(path: root + "/../escape") }
+        try denied { _ = try PrivateResult(path: root + "//empty") }
+        try denied { _ = try PrivateResult(path: root + "/.co-partner-pending/reserved") }
+        let blocked = root + "/shared"
+        try require(mkdir(blocked, 0o700) == 0 && chmod(blocked, 0o755) == 0)
+        try denied { _ = try PrivateResult(path: blocked + "/no") }
+        try fm.createSymbolicLink(atPath: root + "/other-link", withDestinationPath: root)
+        try denied { _ = try PrivateResult(path: root + "/other-link/no") }
+
+        let occupied = root + "/occupied", hold = try PrivateResult(path: occupied)
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: occupied))
+        try denied { try hold.store(["test": true]) }
+        try require(try Data(contentsOf: URL(fileURLWithPath: occupied)) == Data("keep".utf8))
+
+        let dir = root + "/old", moved = root + "/moved"
+        try require(mkdir(dir, 0o700) == 0)
+        let changed = try PrivateResult(path: dir + "/out")
+        try fm.moveItem(atPath: dir, toPath: moved)
+        try require(mkdir(dir, 0o700) == 0)
+        try denied { try changed.store(["test":true]) }
+        try require(!fm.fileExists(atPath: dir + "/out") && !fm.fileExists(atPath: moved + "/out"))
+        let perm = try PrivateResult(path: dir + "/private")
+        try require(chmod(dir, 0o755) == 0)
+        try denied { try perm.store(["test": true]) }
+        try require(chmod(dir, 0o700) == 0)
+        print("PASS: system alias and physical path, existing entry, private ownership/mode, reservation conflicts, directory and permission changes; atomic no-clobber")
     }
 }

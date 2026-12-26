@@ -112,8 +112,9 @@ def main():
         print("fixture OAuth verify and tools/list PASS",flush=True)
         path_probe=root/"path-probe"
         run("swiftc","-parse-as-library",binding,swift/"Transport.swift",swift/"CallIntent.swift",swift/"tests/PathProbe.swift","-o",path_probe)
-        inspected=subprocess.run([str(path_probe),str(root/"physical-test")],capture_output=True,text=True,timeout=10)
-        print(inspected.stdout.strip(),flush=True);assert inspected.returncode==0
+        with tempfile.TemporaryDirectory(dir="/private/var/tmp",prefix="dot-private-fixture-") as physical:
+            inspected=subprocess.run([str(path_probe),physical],capture_output=True,text=True,timeout=15)
+            print(inspected.stdout.strip(),flush=True);assert inspected.returncode==0,inspected.returncode
 
         for idx,name in enumerate(["requirement_create","requirement_create","project_set_enabled"]):
             arg={"project_id":project,"idempotency_key":"fixture-idempotent-001"}
@@ -123,10 +124,10 @@ def main():
             plan=json.loads(cmd(exe,["plan"],inp).stdout);assert pre==len(calls)
             sink=root/f"result-{idx}"
             applied=cmd(exe,["apply","--intent",plan["intent_sha256"],str(plan["expires_unix"]),"--approval-ref","fixture-explicit-decision","--result",str(sink)],inp,idx!=2)
-            assert sink.stat().st_mode&0o777==0o600 and len(calls)==pre+1
+            assert len(calls)==pre+1
             assert b"fixture-explicit-decision" not in applied.stdout and b"confidential-fixture" not in applied.stdout and secret.encode() not in applied.stdout
-            if idx!=2:assert json.loads(sink.read_bytes())["ok"] and json.loads(applied.stdout)["result_saved"] and json.loads(applied.stdout)["approval_ref_sha256"]==hashlib.sha256(b"fixture-explicit-decision").hexdigest()
-            else:assert b"FORBIDDEN" in applied.stderr and sink.stat().st_size==0
+            if idx!=2:assert sink.stat().st_mode&0o777==0o600 and json.loads(sink.read_bytes())["ok"] and json.loads(applied.stdout)["result_saved"] and json.loads(applied.stdout)["approval_ref_sha256"]==hashlib.sha256(b"fixture-explicit-decision").hexdigest()
+            else:assert b"FORBIDDEN" in applied.stderr and not sink.exists()
         assert (root/"result-0").read_bytes()==(root/"result-1").read_bytes()
         # A too-large declared length must fail on headers; a lengthless body must fail
         # while receiving, not when the peer eventually closes or 20s times out.

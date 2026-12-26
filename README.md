@@ -4,6 +4,10 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 > Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Actual production GitHub, IdP/TLS, external physical fencing and authorization chain remain required; not ready to publish.
 
+## Version 0.1.4 — 2026-12-26 · Dot 私有结果路径修复候选
+
+macOS 客户端核验系统 `/var` 别名，逐级打开私有结果目录。结果完整同步后原子发布，不覆盖已有文件。本变更不改变 OAuth、项目授权和人工批准流程，不代表部署。
+
 ## Dot 手动 MCP 客户端候选 · 2026-12-26
 
 支持发现全部 41 个工具，16 项只读、25 项写入须本人授权后独立执行。无定时领取或执行，不改变服务器角色，不代表已部署。参见[安装、聊天审批边界和验证](docs/feat/dot-mcp-invocations/20261226/manual-mcp.zh-CN.md)。

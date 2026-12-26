@@ -55,34 +55,137 @@ func inputBytes() throws -> Data {
     return data
 }
 
-/// Reserve the result path before a write. Even a lease/fence stays off stdout/file listings.
-final class PrivateResult {
-    let fd:Int32
-    init(path: String) throws {
-        let url=URL(fileURLWithPath:path), parent=url.deletingLastPathComponent()
-        guard path.hasPrefix("/"), url.standardizedFileURL.path == path, !url.lastPathComponent.isEmpty,
-              parent.resolvingSymlinksInPath().path == parent.path else {throw Fail.denied}
-        let dir=open(parent.path, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)
-        guard dir >= 0 else {throw Fail.denied}
-        defer {close(dir)}
-        var st=stat()
-        guard fstat(dir,&st)==0, st.st_uid==geteuid(), st.st_mode & 0o077 == 0 else {throw Fail.denied}
-        let file=openat(dir,url.lastPathComponent,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)
-        guard file >= 0 else {throw Fail.denied}
-        fd=file
+/// Open each component relative to its pinned parent. Foundation may return /var
+/// even for a physical /private/var path; neither spelling requires following a link.
+private enum ResultPath {
+    static let dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    static func isPrivate(_ fd: Int32) -> Bool {
+        var s = stat()
+        return fstat(fd, &s) == 0 && (s.st_mode & S_IFMT) == S_IFDIR &&
+            s.st_uid == geteuid() && (s.st_mode & 0o777) == 0o700
     }
-    deinit {close(fd)}
-    func store(_ value:Obj) throws {
-        let body=try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys])
-        try body.withUnsafeBytes { p in
-            guard let start=p.baseAddress else {throw Fail.invalid}
-            var n=0
-            while n<p.count {
-                let k=Darwin.write(fd,start.advanced(by:n),p.count-n)
-                if k < 0 && errno==EINTR {continue}
-                guard k>0 else {throw Fail.invalid}; n+=k
+    static func isSystemDir(_ fd: Int32) -> Bool {
+        var s = stat()
+        return fstat(fd, &s) == 0 && (s.st_mode & S_IFMT) == S_IFDIR &&
+            s.st_uid == 0 && (s.st_mode & 0o022) == 0
+    }
+    static func sameDirectory(_ a: Int32, _ b: Int32) -> Bool {
+        var x = stat(), y = stat()
+        return fstat(a, &x) == 0 && fstat(b, &y) == 0 &&
+            x.st_dev == y.st_dev && x.st_ino == y.st_ino
+    }
+    static func names(_ dir: Int32, _ name: String, _ opened: Int32) -> Bool {
+        var entry = stat(), inode = stat()
+        return fstatat(dir, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 && fstat(opened, &inode) == 0 &&
+            entry.st_dev == inode.st_dev && entry.st_ino == inode.st_ino
+    }
+    static func components(_ path: String) throws -> [String] {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw Fail.denied }
+        let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { throw Fail.denied }
+        return parts
+    }
+    static func openParent(_ parts: [String]) throws -> Int32 {
+        var steps = Array(parts.dropLast())
+        var fd = open("/", dirFlags)
+        guard fd >= 0 else { throw Fail.denied }
+        do {
+            var trustedPrefix = 0
+            if steps.first == "var" {
+                var link = stat(), bytes = [CChar](repeating: 0, count: 64)
+                guard isSystemDir(fd),
+                      fstatat(fd, "var", &link, AT_SYMLINK_NOFOLLOW) == 0,
+                      (link.st_mode & S_IFMT) == S_IFLNK, link.st_uid == 0 else { throw Fail.denied }
+                let n = readlinkat(fd, "var", &bytes, 63)
+                guard n > 0, n < 63, ["private/var", "/private/var"].contains(String(cString: bytes)) else { throw Fail.denied }
+                steps.replaceSubrange(0..<1, with: ["private", "var"])
+                trustedPrefix = 2
+            }
+            for (index, step) in steps.enumerated() {
+                let next = openat(fd, step, dirFlags, 0)
+                guard next >= 0 else { throw Fail.denied }
+                close(fd); fd = next
+                if index < trustedPrefix && !isSystemDir(fd) { throw Fail.denied }
+            }
+            guard isPrivate(fd) else { throw Fail.denied }
+            return fd
+        } catch { close(fd); throw error }
+    }
+}
+
+/// Reserve one result name before the RPC without exposing an empty or partially
+/// written result. Staging uses the same filesystem's naming rules (including case).
+final class PrivateResult {
+    private static let reservations = ".co-partner-pending"
+    private let parts: [String]
+    private let parent, pending, held, body: Int32
+    private let leaf: String
+    private var published = false
+
+    init(path: String) throws {
+        let parts = try ResultPath.components(path)
+        let leaf = parts[parts.count - 1]
+        guard !parts.contains(where: { $0.caseInsensitiveCompare(Self.reservations) == .orderedSame }) else { throw Fail.denied }
+        let parent = try ResultPath.openParent(parts)
+        var pending: Int32 = -1, held: Int32 = -1, body: Int32 = -1, reserved = false
+        do {
+            guard mkdirat(parent, Self.reservations, 0o700) == 0 || errno == EEXIST else { throw Fail.denied }
+            pending = openat(parent, Self.reservations, ResultPath.dirFlags, 0)
+            guard pending >= 0, ResultPath.isPrivate(pending) else { throw Fail.denied }
+            guard mkdirat(pending, leaf, 0o700) == 0 else { throw Fail.denied }
+            reserved = true
+            held = openat(pending, leaf, ResultPath.dirFlags, 0)
+            guard held >= 0, ResultPath.isPrivate(held) else { throw Fail.denied }
+            body = openat(held, "body", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard body >= 0, fchmod(body, 0o600) == 0, Self.absent(parent, leaf) else { throw Fail.denied }
+        } catch {
+            if body >= 0 { close(body); unlinkat(held, "body", 0) }
+            if held >= 0 { close(held) }
+            if reserved { unlinkat(pending, leaf, AT_REMOVEDIR) }
+            if pending >= 0 { close(pending) }
+            close(parent); throw error
+        }
+        self.parts = parts; self.leaf = leaf; self.parent = parent
+        self.pending = pending; self.held = held; self.body = body
+    }
+    deinit {
+        if !published && ResultPath.names(held, "body", body) { unlinkat(held, "body", 0) }
+        if ResultPath.names(pending, leaf, held) { unlinkat(pending, leaf, AT_REMOVEDIR) }
+        close(body); close(held); close(pending); close(parent)
+    }
+    private static func absent(_ dir: Int32, _ name: String) -> Bool {
+        var s = stat()
+        return fstatat(dir, name, &s, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT
+    }
+    /// A renamed or no-longer-private directory is not the approved destination.
+    func verifyReservation() throws {
+        let current = try ResultPath.openParent(parts)
+        defer { close(current) }
+        var s = stat()
+        guard !published, ResultPath.sameDirectory(parent, current), Self.absent(parent, leaf),
+              ResultPath.names(parent, Self.reservations, pending), ResultPath.isPrivate(pending),
+              ResultPath.names(pending, leaf, held), ResultPath.isPrivate(held),
+              ResultPath.names(held, "body", body), fstat(body, &s) == 0, s.st_uid == geteuid(),
+              (s.st_mode & S_IFMT) == S_IFREG, (s.st_mode & 0o777) == 0o600, s.st_nlink == 1
+        else { throw Fail.denied }
+    }
+    func store(_ value: Obj) throws {
+        try verifyReservation()
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+        try data.withUnsafeBytes { p in
+            guard let start = p.baseAddress else { throw Fail.invalid }
+            var offset = 0
+            while offset < p.count {
+                let n = Darwin.write(body, start.advanced(by: offset), p.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { throw Fail.invalid }; offset += n
             }
         }
-        guard fsync(fd)==0 else {throw Fail.invalid}
+        guard fsync(body) == 0 else { throw Fail.invalid }
+        try verifyReservation()
+        // RENAME_EXCL rejects any conflicting entry created after the check.
+        guard renameatx_np(held, "body", parent, leaf, UInt32(RENAME_EXCL)) == 0 else { throw Fail.denied }
+        published = true
+        guard fsync(parent) == 0 else { throw Fail.invalid }
     }
 }
