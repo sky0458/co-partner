@@ -1,0 +1,31 @@
+name: Manual Dot MCP interface
+on:
+  push:
+    paths: ['ops/dot-mcp/**', 'docs/**/mcp-stdio-tools.snapshot.json', '.github/workflows/dot-mcp.yml']
+  pull_request:
+    paths: ['ops/dot-mcp/**', 'docs/**/mcp-stdio-tools.snapshot.json', '.github/workflows/dot-mcp.yml']
+permissions: {contents: read}
+jobs:
+  service-wire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: |
+          cargo build --locked -p co-partner-bootstrap
+          python3 -m venv "$RUNNER_TEMP/dot-tests"
+          "$RUNNER_TEMP/dot-tests/bin/pip" install pexpect==4.9.0
+          "$RUNNER_TEMP/dot-tests/bin/python" -m unittest discover -s ops/dot-mcp/tests
+          "$RUNNER_TEMP/dot-tests/bin/python" ops/dot-mcp/tests/wire.py target/debug/co-partner
+  apple-client:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/dot-tests"
+          "$RUNNER_TEMP/dot-tests/bin/pip" install pexpect==4.9.0
+          "$RUNNER_TEMP/dot-tests/bin/python" ops/dot-mcp/tests/native_contract.py
+          "$RUNNER_TEMP/dot-tests/bin/python" ops/dot-mcp/tests/native_wire.py
