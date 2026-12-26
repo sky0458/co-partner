@@ -1084,7 +1084,7 @@
                   disabled={busy}
                   onclick={() =>
                     confirmAction(
-                      "永久停用该主体，撤销相关 客户端 授权和有效执行资格，历史保留？",
+                      "永久停用该主体？相关登录或客户端访问及执行资格将失效，历史记录保留。",
                       () =>
                         business("principalDisable", {
                           principal_id: row.id,
@@ -1096,8 +1096,8 @@
                     onclick={() =>
                       confirmAction(
                         row.admin
-                          ? "撤销该真人的全局管理员资格？其旧个人客户端授权将撤销。"
-                          : "授予该真人全局管理员资格？本人须重新明确授权管理员scope。",
+                          ? "撤销该用户的全局管理员资格？其网页登录会话和发出但未使用的邀请将失效。"
+                          : "授予该用户全局管理员资格？该用户需重新登录，现有项目角色不会改变。",
                         () =>
                           identity("setAdministrator", {
                             id: row.id,
