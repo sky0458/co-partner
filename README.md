@@ -2,7 +2,7 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Actual production GitHub, IdP/TLS, external physical fencing and authorization chain remain required; not ready to publish.
+> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
 
 ## 接入与管理（访问密钥版）
 
@@ -30,7 +30,7 @@ cargo build --locked --release -p co-partner-bootstrap
 CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partner serve-http /absolute/private/control.db
 ```
 
-不设 `CO_PARTNER_WORKBENCH_ASSETS` 时保持原服务行为。工作台访问同源 `/`，登录使用已有身份签发的访问令牌，不把令牌放入链接。部署前核对[接口与验收说明](docs/co-partner/1a23345f-766d-47f7-ad7f-86388609f32f/5c64bcbb-e404-4f61-bf16-e466bcb5a7a0/02e10f4b-30ce-4c37-b367-8bc1f2dd3e2f/20261224/workbench.md)，云端/CI、独立实例与正式发布分别验收。
+不设 `CO_PARTNER_WORKBENCH_ASSETS` 时保持原服务行为。工作台访问同源 `/`：人类用账号密码登录，服务端签发独立的 HttpOnly Web JWT Cookie。不要把机器访问密钥填进网页登录框。部署前核对[接口与验收说明](docs/co-partner/1a23345f-766d-47f7-ad7f-86388609f32f/5c64bcbb-e404-4f61-bf16-e466bcb5a7a0/02e10f4b-30ce-4c37-b367-8bc1f2dd3e2f/20261224/workbench.md)，云端/CI、独立实例与正式发布分别验收。
 
 ## 历史开发阶段快照（以下条目仅表示当时的实现状态）
 
