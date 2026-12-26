@@ -1,4 +1,5 @@
 """Actual production Mac program with a private local wire fixture; NOT the production backend."""
+import socket
 import base64, contextlib, hashlib, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from pathlib import Path
 from native_contract import cmd
@@ -11,7 +12,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dotnative-") as td,contextlib.ExitStack() as stack:
         root=Path(td).resolve();cid="fixture-"+uuid.uuid4().hex[:8];secret=secrets.token_urlsafe(32);token="cpac_"+secrets.token_urlsafe(32)
         tools=json.loads((ROOT/"docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json").read_text())
-        metadata_reads=[];calls=[];project=str(uuid.uuid4());created={};oversize=[None];release=threading.Event()
+        metadata_reads=[];calls=[];project=str(uuid.uuid4());created={};oversize=[None];release=threading.Event();raw_release=threading.Event()
         class Fixture(http.server.BaseHTTPRequestHandler):
             def log_message(self,*a):pass   # never log Authorization or form bodies
             def send(self,data,status=200):
@@ -29,10 +30,13 @@ def main():
                     print("fixture token POST",flush=True)
                     if oversize[0]:
                         self.send_response(200);self.send_header("Content-Type","application/json")
-                        if oversize[0]=="declared":self.send_header("Content-Length","1000000")
-                        self.end_headers(); self.wfile.flush()
-                        print("headers sent",oversize[0],round(time.time(),3),flush=True)
+                        if oversize[0] in ("declared","declared-delivered"):self.send_header("Content-Length","1000000")
+                        self.end_headers();self.wfile.flush()
+                        if oversize[0]=="declared-delivered":
+                            # Enough for CFNetwork to deliver the headers, not enough to exceed the body bound.
+                            self.wfile.write(b" "*4096);self.wfile.flush()
                         if oversize[0]=="lengthless":self.wfile.write(b" "*16385);self.wfile.flush()
+                        if self.headers.get("X-Fixture-Raw-Control")=="yes":raw_release.wait(15);return
                         release.wait(15);return
                     if self.headers.get("Authorization")!="Basic "+base64.b64encode((cid+":"+secret).encode()).decode() or urllib.parse.parse_qs(data.decode())!={"grant_type":["client_credentials"],"scope":["co-partner:mcp"],"resource":[origin+"/mcp"]}:return self.send(None,401)
                     return self.send({"access_token":token,"token_type":"Bearer","expires_in":300,"scope":"co-partner:mcp"})
@@ -83,12 +87,7 @@ def main():
         anchor=base64.b64encode(run("openssl","x509","-in",ca,"-outform","DER")).decode()
         with binding.open("a") as f:f.write('let fixtureCA = "'+anchor+'"\n')
         exe=root/"copartner-dot";swift=ROOT/"ops/dot-mcp"
-        # Instrument only the disposable test executable; no real endpoints or credentials.
-        # POSIX epoch timestamps line up with the fixture phases. No header values are logged.
-        tswift=root/"Transport.swift"
-        transport=(swift/"Transport.swift").read_text().replace("guard let r = receipt(dataTask), let http", r'if receipt(dataTask)?.cap == 16384 { fputs("FIXTURE header \\(Date().timeIntervalSince1970) known=\\(response.expectedContentLength >= 0) large=\\(response.expectedContentLength > 16384)\\n", stderr) }; guard let r = receipt(dataTask), let http').replace("guard let r = receipt(dataTask) else { return }",r'if receipt(dataTask)?.cap == 16384 { fputs("FIXTURE chunk \\(Date().timeIntervalSince1970) large=\\(data.count > 16384)\\n", stderr) }; guard let r = receipt(dataTask) else { return }')
-        tswift.write_text(transport)
-        run("swiftc","-parse-as-library","-O",binding,*[p for p in sorted(swift.glob("*.swift")) if p.name!="Transport.swift"],tswift,swift/"tests/FixtureTrust.swift","-o",exe)
+        run("swiftc","-parse-as-library","-O",binding,*sorted(swift.glob("*.swift")),swift/"tests/FixtureTrust.swift","-o",exe)
         # This isolated test adds exactly one fixture anchor, never a system trust
         # setting. Test credential storage is in a synthetic ephemeral keychain only.
         kc=root/"fixture.keychain-db";password=secrets.token_hex(24)
@@ -135,20 +134,33 @@ def main():
             if idx!=2:assert sink.stat().st_mode&0o777==0o600 and json.loads(sink.read_bytes())["ok"] and json.loads(applied.stdout)["result_saved"] and json.loads(applied.stdout)["approval_ref_sha256"]==hashlib.sha256(b"fixture-explicit-decision").hexdigest()
             else:assert b"FORBIDDEN" in applied.stderr and not sink.exists()
         assert (root/"result-0").read_bytes()==(root/"result-1").read_bytes()
-        # A too-large declared length must fail on headers; a lengthless body must fail
-        # while receiving, not when the peer eventually closes or 20s times out.
-        timings={}
-        for scenario in ("declared","lengthless"):
-            print("oversize "+scenario+" response test",flush=True)
+        # Preserve the original held-header and lengthless cases and time bounds.
+        # Control from an independent TLS reader: the headers really are present on the wire.
+        oversize[0]="declared"
+        with socket.create_connection(("127.0.0.1",server.server_port),timeout=3) as sock:
+            with ssl.create_default_context(cafile=str(ca)).wrap_socket(sock,server_hostname="127.0.0.1") as tls_read:
+                tls_read.sendall(b"POST /oauth/token HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nX-Fixture-Raw-Control: yes\r\n\r\n")
+                headers=b""
+                while b"\r\n\r\n" not in headers:
+                    piece=tls_read.recv(4096);assert piece and len(headers)<8192;headers+=piece
+                assert b"content-length: 1000000\r\n" in headers.lower()
+        raw_release.set()
+        for scenario in ("declared-delivered","declared","lengthless"):
             release.clear();oversize[0]=scenario;before=time.monotonic()
-            try:
-                probe=cmd(exe,["verify"],ok=False)
-                print(*(l for l in probe.stderr.decode().splitlines() if l.startswith("FIXTURE ")),sep="\n",flush=True)
+            try: observed=cmd(exe,["verify"],ok=False)
             finally:release.set()
-            timings[scenario]=time.monotonic()-before
+            elapsed=time.monotonic()-before
+            labels=[c for c in ("declared_response_too_large","delivered_body_too_large","response_start_deadline")
+                    if ("Transport stopped: "+c+".").encode() in observed.stderr]
+            assert len(labels)==1,(scenario,labels)
+            if scenario=="declared-delivered":assert labels==["declared_response_too_large"],labels
+            if scenario=="lengthless":assert labels==["delivered_body_too_large"],labels
+            if scenario=="declared":
+                assert labels[0] in ("declared_response_too_large","response_start_deadline"),labels
+                if labels[0]=="response_start_deadline":assert elapsed>=7.5,elapsed
+            assert elapsed<12,(scenario,elapsed)
+            print("bounded fixture:",scenario,labels[0],round(elapsed,3),"seconds",flush=True)
             time.sleep(.1)
-        print("bounded outcomes (s)",timings,flush=True)
-        assert all(t<12 for t in timings.values()),timings
         oversize[0]=None
         print("PASS: actual macOS CLI, synthetic Keychain credential and TLS wire fixture; distinct from Linux server role checks")
 if __name__=="__main__":main()

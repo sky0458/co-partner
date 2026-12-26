@@ -87,6 +87,7 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
             }
         } catch Fail.keychain(let code) {fputs("Keychain status \(code); no credentials printed.\n",stderr);exit(1)}
         catch Fail.rejected(let code) {fputs("Co-Partner rejected this call: \(code).\n",stderr);exit(1)}
+        catch let limit as WireBoundary { fputs("Transport stopped: \(limit.rawValue).\n",stderr); failure(attempted) }
         catch Fail.http(let code) {fputs("HTTP \(code).\n",stderr);failure(attempted)}
         catch {failure(attempted)}
     }

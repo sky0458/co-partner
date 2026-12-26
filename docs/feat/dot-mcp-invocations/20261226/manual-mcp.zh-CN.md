@@ -40,6 +40,10 @@ mkdir -m 700 "$HOME/co-partner-manual-results" # 首次
 ```
 写操作需有效幂等键；15 分钟计划绑定发行方、resource、客户端、协议版本、精确输入字节与到期时间。请勿改空格重新序列化。输出文件必须尚不存在、父目录属于当前用户且独占（0700）、使用绝对路径，不能有 `.`、`..`、空组件或任意符号链接。仅支持 macOS 经核验的根目录 `/var` → `/private/var` 系统别名及其物理路径。保存路径所在文件系统必须支持本机可验证的扩展 ACL；父目录、内部暂存目录和文件都不能带扩展 ACL 条目（含继承）。遇到已有 ACL 的目录，请新建本人独占且无扩展授权的目录，不要递归更改工作区。成功结果 0600（含可能的租约信息），写操作的 stdout 仅摘要，决策引用只输出其 SHA-256。原有只读入口会返回服务端授权可读的完整业务数据，不能当作无敏感日志转发。结果先写入父目录内专用的 `.co-partner-pending`（0700），写完同步后一次性以不可覆盖方式发布。已存在的目标不改。不同结果名可并行，竞争同一名字的调用在发包前拒绝。进程异常终止可能留下该名字的预留目录；先核对审计与幂等键，再手动清理本人私有目录内对应的预留，不能靠缺少结果文件判定服务端未执行。如网络超时或磁盘写错，读取当前任务/审计核对；不能确认结果时切勿更换幂等键重试。服务端明确返回 FORBIDDEN 则报告缺哪种身份/权限，不改库也不反复试。
 
+### OAuth 返回保护
+
+换取 token 的响应上限为 16 KiB。系统一旦交付超额 `Content-Length`（即使还没收到超额正文），客户端以 `declared_response_too_large` 终止；没有长度时按实际交付字节计数，超限报 `delivered_body_too_large`。对仅发响应头却一直不发正文的对端，CFNetwork 可能暂不把响应交给应用。仅对短小的 token 交换启用独立的 8 秒首响应等待限额，主动取消并报 `response_start_deadline`，**不指称已识别超大响应**。已有的资源请求总时限保持 20 秒，不改变 MCP 业务写入的超时与幂等规则。
+
 ### 验证与明确不覆盖范围
 - Linux：`cargo build --locked -p co-partner-bootstrap` 后，`python3 ops/dot-mcp/tests/wire.py target/debug/co-partner` 仅使用自动销毁的回环 TLS/新 SQLite，固定到真服务入口。测试实际 OAuth CLIENT_CREDENTIALS、41/16、EDITOR 创建、同键重放及非 HUMAN 注册被拒。
 - macOS CI：真正编译/运行 Swift CLI 的 `self-test/read/plan/apply/verify/tools/enroll`，按 41 项逐一验证本地手动边界；未修改的产品二进制必须拒绝夹具私有 CA；随后仅隔离测试编译目标固定该张测试 CA，仍按 HTTPS 主机名、证书链与期限校验，用一次性私有 Keychain 及本地 HTTPS 协议夹具验证发包、拒绝、私有文件；不改系统信任库。macOS 夹具不是线上 Rust 服务；Linux 实测不能代替 macOS 的结果。自动化测试不是生产定时任务。未验证个人钥匙串升级 ACL、真实人机聊天审批链与真实部署时不得标记上线成功。

@@ -10,6 +10,11 @@ typealias Obj = [String: Any]
 
 /// The delegate queue is serial; task registration/removal may also occur on
 /// caller threads. A receipt never retains more than its request-specific cap.
+enum WireBoundary: String, Error {
+    case responseStartDeadline = "response_start_deadline"
+    case declaredTooLarge = "declared_response_too_large"
+    case bodyTooLarge = "delivered_body_too_large"
+}
 private final class Receipt {
     let cap: Int
     let done: CheckedContinuation<(Data, HTTPURLResponse), Error>
@@ -27,19 +32,40 @@ final class NoRedirect: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let key = ObjectIdentifier(task)
         return remove ? receipts.removeValue(forKey: key) : receipts[key]
     }
-    func bounded(_ session: URLSession, _ request: URLRequest, cap: Int) async throws -> (Data, HTTPURLResponse) {
+    func bounded(_ session: URLSession, _ request: URLRequest, cap: Int, startBudget: DispatchTimeInterval?) async throws -> (Data, HTTPURLResponse) {
         try await withCheckedThrowingContinuation { done in
             let task = session.dataTask(with: request)
             lock.lock(); receipts[ObjectIdentifier(task)] = Receipt(cap, done); lock.unlock()
+            // CFNetwork need not expose headers before it delivers any body.
+            // Limit that wait separately. A deadline is not evidence of a size violation.
+            if let startBudget {
+                DispatchQueue.global().asyncAfter(deadline: .now() + startBudget) { [weak self, weak session, weak task] in
+                    guard let session else { return }
+                    session.delegateQueue.addOperation { [weak self, weak task] in
+                        guard let self, let task, let r = self.receipt(task), r.response == nil,
+                              self.receipt(task, remove: true) != nil else { return }
+                        task.cancel(); r.done.resume(throwing: WireBoundary.responseStartDeadline)
+                    }
+                }
+            }
             task.resume()
         }
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         guard let r = receipt(dataTask), let http = response as? HTTPURLResponse,
-              r.response == nil, http.expectedContentLength <= Int64(r.cap) else {
+              r.response == nil else {
             completionHandler(.cancel)
             receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid)
+            return
+        }
+        let rawLength = http.value(forHTTPHeaderField: "Content-Length")
+        if let rawLength, !rawLength.utf8.allSatisfy({ (48...57).contains($0) }) || rawLength.isEmpty {
+            completionHandler(.cancel); receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid); return
+        }
+        if http.expectedContentLength > Int64(r.cap) || rawLength.map({ UInt64($0).map { $0 > UInt64(r.cap) } ?? true }) == true {
+            completionHandler(.cancel)
+            receipt(dataTask, remove: true)?.done.resume(throwing: WireBoundary.declaredTooLarge)
             return
         }
         r.response = http
@@ -47,9 +73,12 @@ final class NoRedirect: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let r = receipt(dataTask) else { return }
-        guard r.response != nil, data.count <= r.cap - r.bytes.count else {
+        guard r.response != nil else {
+            dataTask.cancel(); receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid); return
+        }
+        guard data.count <= r.cap - r.bytes.count else {
             dataTask.cancel()
-            receipt(dataTask, remove: true)?.done.resume(throwing: Fail.invalid)
+            receipt(dataTask, remove: true)?.done.resume(throwing: WireBoundary.bodyTooLarge)
             return
         }
         r.bytes.append(data)
@@ -112,10 +141,10 @@ func session() -> URLSession {
     c.timeoutIntervalForRequest = 15; c.timeoutIntervalForResource = 20
     return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
 }
-func exchange(_ s: URLSession, _ q: URLRequest, max: Int = 4_194_304) async throws -> (Data,HTTPURLResponse) {
+func exchange(_ s: URLSession, _ q: URLRequest, max: Int = 4_194_304, startBudget: DispatchTimeInterval? = nil) async throws -> (Data,HTTPURLResponse) {
     guard let u=q.url, u.scheme=="https", u.host==profileOrigin.host, u.port==profileOrigin.port, u.user==nil, u.password==nil else { throw Fail.invalid }
     guard let transport = s.delegate as? NoRedirect, max > 0 else { throw Fail.invalid }
-    return try await transport.bounded(s, q, cap: max)
+    return try await transport.bounded(s, q, cap: max, startBudget: startBudget)
 }
 func metadata(_ s: URLSession) async throws {
     let (pd,pr)=try await exchange(s, URLRequest(url: URL(string: issuer+"/.well-known/oauth-protected-resource/mcp")!))
@@ -138,7 +167,7 @@ func token(_ s: URLSession) async throws -> String {
     q.httpMethod="POST"; q.setValue("application/x-www-form-urlencoded",forHTTPHeaderField:"Content-Type")
     q.setValue("Basic "+basic.base64EncodedString(),forHTTPHeaderField:"Authorization")
     q.httpBody=form([("grant_type","client_credentials"),("resource",resource),("scope","co-partner:mcp")])
-    let (d,r)=try await exchange(s,q,max:16384)
+    let (d,r)=try await exchange(s,q,max:16384,startBudget:.seconds(8))
     guard r.statusCode==200 else { throw Fail.http(r.statusCode) }
     let o=try json(d)
     guard let access=o["access_token"] as? String, access.hasPrefix("cpac_"), access.count <= 256,
