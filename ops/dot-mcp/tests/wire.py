@@ -9,7 +9,7 @@ from loopback_tls_bridge import start
 
 
 def run(*args,env=None):
-    return subprocess.run(list(map(str,args)),env=env,check=True,capture_output=True).stdout
+    return subprocess.run(list(map(str,args)),env=env,check=True,capture_output=True,timeout=65).stdout
 
 def interactive(program,args,env,confirmation,password=None,hint=None):
     p=pexpect.spawn(str(program),[str(x) for x in args],env=env,encoding="utf-8",timeout=45)

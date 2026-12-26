@@ -42,4 +42,4 @@ mkdir -m 700 "$HOME/co-partner-manual-results" # 首次
 
 ### 验证与明确不覆盖范围
 - Linux：`cargo build --locked -p co-partner-bootstrap` 后，`python3 ops/dot-mcp/tests/wire.py target/debug/co-partner` 仅使用自动销毁的回环 TLS/新 SQLite，固定到真服务入口。测试实际 OAuth CLIENT_CREDENTIALS、41/16、EDITOR 创建、同键重放及非 HUMAN 注册被拒。
-- macOS CI：真正编译/运行 Swift CLI 的 `self-test/read/plan/apply/verify/tools/enroll`，按 41 项逐一验证本地手动边界；在一次性 Apple runner 上用合成 Keychain 凭据及本地 HTTPS 协议夹具验证发包、拒绝、私有文件。macOS 夹具不是线上 Rust 服务；Linux 实测不能代替 macOS 的结果。自动化测试不是生产定时任务。未验证个人钥匙串升级 ACL、真实人机聊天审批链与真实部署时不得标记上线成功。
+- macOS CI：真正编译/运行 Swift CLI 的 `self-test/read/plan/apply/verify/tools/enroll`，按 41 项逐一验证本地手动边界；未修改的产品二进制必须拒绝夹具私有 CA；随后仅隔离测试编译目标固定该张测试 CA，仍按 HTTPS 主机名、证书链与期限校验，用一次性私有 Keychain 及本地 HTTPS 协议夹具验证发包、拒绝、私有文件；不改系统信任库。macOS 夹具不是线上 Rust 服务；Linux 实测不能代替 macOS 的结果。自动化测试不是生产定时任务。未验证个人钥匙串升级 ACL、真实人机聊天审批链与真实部署时不得标记上线成功。

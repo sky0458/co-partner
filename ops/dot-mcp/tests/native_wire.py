@@ -2,6 +2,7 @@
 import base64, contextlib, hashlib, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from pathlib import Path
 from native_contract import cmd
+from build import generate, profile
 from wire import interactive, run, ROOT
 
 def main():
@@ -46,19 +47,42 @@ def main():
                     result={"isError":not out["ok"],"structuredContent":out,"content":[{"type":"text","text":json.dumps(out)}]}
                 else:return self.send(None,400)
                 self.send({"jsonrpc":"2.0","id":m["id"],"result":result})
-        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Fixture);origin=f"https://127.0.0.1:{server.server_port}"
+        class TLSFixture(http.server.ThreadingHTTPServer):
+            # Handshake in the worker, not inside the listening accept(), so an idle
+            # speculative connection can never deadlock server.shutdown().
+            daemon_threads=True
+            def get_request(self):
+                sock,addr=super().get_request();sock.settimeout(5)
+                return tls.wrap_socket(sock,server_side=True,do_handshake_on_connect=False),addr
+        server=TLSFixture(("127.0.0.1",0),Fixture);origin=f"https://127.0.0.1:{server.server_port}"
         cert=root/"cert.pem";priv=root/"key.pem";conf=root/"openssl.cnf"
         conf.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=127.0.0.1\n[ext]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n")
         run("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-config",conf,"-keyout",priv,"-out",cert)
-        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,priv);server.socket=tls.wrap_socket(server.socket,server_side=True)
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,priv)
         threading.Thread(target=server.serve_forever,daemon=True).start();stack.callback(server.server_close);stack.callback(server.shutdown)
-        run("sudo","-n","security","add-trusted-cert","-d","-r","trustRoot","-k","/Library/Keychains/System.keychain",cert)
-        stack.callback(lambda:run("sudo","-n","security","remove-trusted-cert","-d",cert))
-        exe=root/"copartner-dot";run(sys.executable,ROOT/"ops/dot-mcp/build.py","--issuer",origin,"--client-id",cid,"--output",exe)
+        print("fixture endpoint ready; production client must reject its private CA",flush=True)
+        prod=root/"release-client";run(sys.executable,ROOT/"ops/dot-mcp/build.py","--issuer",origin,"--client-id",cid,"--output",prod)
+        cmd(prod,["metadata"],ok=False);assert not calls
+        print("system trust refusal PASS; compiling isolated test profile",flush=True)
+        binding=root/"Profile.swift";generate(binding,profile(origin,cid))
+        anchor=base64.b64encode(run("openssl","x509","-in",cert,"-outform","DER")).decode()
+        with binding.open("a") as f:f.write('let fixtureCA = "'+anchor+'"\n')
+        exe=root/"copartner-dot";swift=ROOT/"ops/dot-mcp"
+        run("swiftc","-parse-as-library","-O",binding,*sorted(swift.glob("*.swift")),swift/"tests/FixtureTrust.swift","-o",exe)
+        # This isolated test adds exactly one fixture anchor, never a system trust
+        # setting. Test credential storage is in a synthetic ephemeral keychain only.
+        kc=root/"fixture.keychain-db";password=secrets.token_hex(24)
+        run("security","create-keychain","-p",password,kc);stack.callback(lambda:run("security","delete-keychain",kc))
+        run("security","default-keychain","-d","user","-s",kc)
+        run("security","list-keychains","-d","user","-s",kc)
+        run("security","unlock-keychain","-p",password,kc)
+        print("private fixture keychain ready; testing visible command entry",flush=True)
         interactive(exe,["enroll"],os.environ.copy(),None,secret,"仅存Mac Keychain）：")
         stack.callback(lambda:subprocess.run(["security","delete-generic-password","-a",cid,"-s","CoPartner.Dot."+hashlib.sha256((origin+"\0"+cid).encode()).hexdigest()],capture_output=True))
+        print("fixture enroll PASS",flush=True)
         assert json.loads(cmd(exe,["verify"]).stdout)=={"initialize":"PASS","tools":41,"read_only":16,"project_list":"PASS","visible_projects":1,"automatic_execution":False}
         assert len(json.loads(cmd(exe,["tools"]).stdout))==41;assert calls==["co_partner_project_list"]
+        print("fixture OAuth verify and tools/list PASS",flush=True)
         for idx,name in enumerate(["requirement_create","requirement_create","project_set_enabled"]):
             arg={"project_id":project,"idempotency_key":"fixture-idempotent-001"}
             if name=="requirement_create":arg.update(title="Fixture",body_markdown="confidential-fixture",acceptance_criteria=[{"id":"a","text":"x"}])
@@ -75,6 +99,7 @@ def main():
         # A too-large declared length must fail on headers; a lengthless body must fail
         # while receiving, not when the peer eventually closes or 20s times out.
         for scenario in ("declared","lengthless"):
+            print("oversize "+scenario+" response test",flush=True)
             release.clear();oversize[0]=scenario;before=time.monotonic()
             try:cmd(exe,["verify"],ok=False)
             finally:release.set()
