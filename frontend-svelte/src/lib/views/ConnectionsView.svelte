@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { initial, type LiveDesk, type Row, type View } from "$lib/live";
+  import {
+    initial,
+    type LiveDesk,
+    type Query,
+    type Row,
+    type View,
+  } from "$lib/live";
   import {
     CAPABILITY_PRESETS,
     ENGINE_PRESETS,
@@ -37,6 +43,8 @@
     onOpenProjectMembers: (projectId: string) => void;
   } = $props();
 
+  const clientsQuery: Query = { topic: "manageClients", limit: 100 };
+  const keysQuery: Query = { topic: "manageKeys", limit: 100 };
   let clientsView = $state<View>(initial());
   let keysView = $state<View>(initial());
   let invitesView = $state<View>(initial());
@@ -94,10 +102,10 @@
 
   $effect(() => {
     if (!isAdmin) return;
-    const u1 = desk.observe({ topic: "manageClients", limit: 100 }, (v) => {
+    const u1 = desk.observe(clientsQuery, (v) => {
       clientsView = v;
     });
-    const u2 = desk.observe({ topic: "manageKeys", limit: 100 }, (v) => {
+    const u2 = desk.observe(keysQuery, (v) => {
       keysView = v;
     });
     const u3 = desk.observe(
@@ -356,6 +364,8 @@
           operation_id: crypto.randomUUID(),
           command: { action: "disableClient", id: client.id },
         });
+        desk.refreshObservation(clientsQuery);
+        desk.refreshObservation(keysQuery);
         feedback.toast(`客户端「${client.label}」已停用`);
       },
     });
@@ -389,35 +399,37 @@
     e.preventDefault();
     if (!keyModal || !keyLabel.trim() || busy) return;
     busy = true;
+    const modal = keyModal;
+    const graceSec = keyGraceSec;
     const expires_sec =
       keyTtlDays > 0
         ? Math.floor(Date.now() / 1000) + keyTtlDays * 86400
         : null;
     try {
       const cmd =
-        keyModal.mode === "create"
+        modal.mode === "create"
           ? {
               action: "createKey",
-              client_id: keyModal.clientId,
+              client_id: modal.clientId,
               label: keyLabel.trim(),
               expires_sec,
             }
           : {
               action: "rotateKey",
-              client_id: keyModal.clientId,
-              id: keyModal.keyId,
+              client_id: modal.clientId,
+              id: modal.keyId,
               label: keyLabel.trim(),
               expires_sec,
-              grace_seconds: keyGraceSec > 0 ? keyGraceSec : null,
+              grace_seconds: graceSec > 0 ? graceSec : null,
             };
       const res = await desk.manage("identity", {
         operation_id: crypto.randomUUID(),
         command: cmd,
       });
-      const wasRotate = keyModal.mode === "rotate";
+      const wasRotate = modal.mode === "rotate";
       const graceNote =
-        wasRotate && keyGraceSec > 0
-          ? `旧密钥保留 ${Math.round(keyGraceSec / 3600)} 小时宽限期后自动失效。`
+        wasRotate && graceSec > 0
+          ? `旧密钥保留 ${Math.round(graceSec / 3600)} 小时宽限期后自动失效。`
           : wasRotate
             ? "旧密钥已立即吊销。"
             : "";
@@ -431,6 +443,9 @@
           hint: `密钥仅显示这一次，请立即配置到对应客户端的 Bearer Token 中。${graceNote}`,
         };
       }
+      // Preserve the one-time receipt independent of WS delivery, then retire
+      // stale capabilities in the same turn. Only the new snapshot is authoritative.
+      desk.refreshObservation(keysQuery);
       feedback.toast(wasRotate ? "密钥已轮换" : "已签发新密钥");
     } catch (err) {
       feedback.toast(err instanceof Error ? err.message : "密钥操作失败", {
@@ -452,6 +467,7 @@
           operation_id: crypto.randomUUID(),
           command: { action: "revokeKey", client_id: k.clientId, id: k.id },
         });
+        desk.refreshObservation(keysQuery);
         feedback.toast("密钥已废弃");
       },
     });
@@ -468,6 +484,7 @@
           operation_id: crypto.randomUUID(),
           command: { action: "deleteKey", client_id: k.clientId, id: k.id },
         });
+        desk.refreshObservation(keysQuery);
         feedback.toast("密钥已删除");
       },
     });
@@ -565,7 +582,9 @@
                 {ag.label}
               </div>
               <div class="s">
-                {ag.engine ?? "未登记引擎"} · {keyCountFor(ag.id)} 把有效密钥
+                {ag.engine ?? "未登记引擎"} · {keysView.state === "live"
+                  ? keyCountFor(ag.id)
+                  : "…"} 把有效密钥
               </div>
             </div>
             {#if !Boolean(ag.enabled)}
@@ -748,9 +767,31 @@
         <div class="panel">
           <div class="ph">
             <h3>已登记客户端与 Access Key</h3>
-            <span class="bd">{agentClients.length} 个客户端</span>
+            <span class="bd"
+              >{clientsView.state === "live" ? agentClients.length : "…"} 个客户端</span
+            >
           </div>
-          {#if agentClients.length === 0}
+          {#if clientsView.state !== "live" || keysView.state !== "live"}
+            <!-- A committed key operation invalidates old capabilities. Do not
+                 render false current status or actions while the new snapshot
+                 is pending, including during reconnect. -->
+            <div class="empty" role="status" data-testid="key-sync">
+              {#if clientsView.state === "error" || keysView.state === "error"}
+                密钥状态同步失败。
+                <button
+                  type="button"
+                  class="btn sm"
+                  onclick={() => desk.retryErrors()}
+                >
+                  重试
+                </button>
+              {:else if clientsView.state === "forbidden" || keysView.state === "forbidden"}
+                无权查看客户端与密钥状态。
+              {:else}
+                正在同步客户端和密钥状态…
+              {/if}
+            </div>
+          {:else if agentClients.length === 0}
             <div class="empty">
               该代理尚未登记任何 MCP
               客户端。点击「接入新客户端」生成一次性邀请链接。

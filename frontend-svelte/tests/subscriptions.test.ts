@@ -83,10 +83,45 @@ test("refcounts subscriptions, drops unrelated responses and purges on sign out"
       rows: [{ id: "1" }],
     });
     assert.deepEqual(left?.rows, right?.rows);
+    // An explicit post-commit refresh must retire the previous request, not
+    // leave actionable stale data exposed while a fresh snapshot is in flight.
+    const zed = desk.observe({ topic: "projects" }, () => {});
+    desk.refreshObservation({ page: 0, topic: "tasks" });
+    assert.equal(left?.state, "loading");
+    assert.equal(right?.rows.length, 0);
+    assert.equal(ws.sent[2].op, "unsubscribe");
+    assert.equal(ws.sent[2].id, id);
+    const fresh = ws.sent[3];
+    assert.equal(fresh.op, "subscribe");
+    assert.notEqual(fresh.id, id);
+    ws.frame({
+      type: "delta",
+      id,
+      request,
+      seq: 2,
+      base: 1,
+      version: 2,
+      upsert: [{ id: "stale" }],
+      remove: ["1"],
+      order: ["stale"],
+    });
+    assert.equal(left?.rows.length, 0);
+    ws.frame({
+      type: "snapshot",
+      id: fresh.id,
+      request: fresh.request,
+      seq: 1,
+      version: 1,
+      rows: [{ id: "latest" }],
+    });
+    assert.deepEqual(left?.rows, [{ id: "latest" }]);
+    assert.deepEqual(right?.rows, [{ id: "latest" }]);
     x();
-    assert.equal(ws.sent.length, 1);
+    assert.equal(ws.sent.length, 4);
     y();
-    assert.equal(ws.sent[1].op, "unsubscribe");
+    assert.equal(ws.sent[4].op, "unsubscribe");
+    assert.equal(ws.sent[4].id, fresh.id);
+    zed();
     const z = desk.observe({ topic: "tasks", page: 2 }, (v) => (right = v));
     desk.logout();
     assert.equal(right?.state, "signedOut");

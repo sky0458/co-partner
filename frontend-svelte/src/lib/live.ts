@@ -435,6 +435,19 @@ export class LiveDesk {
       }
     };
   }
+  /** A committed HTTP mutation needs a causally newer WS snapshot for its
+   * affected view. Retire its old request and discard any in-flight frames;
+   * keep other subscriptions and the physical connection unchanged. */
+  refreshObservation(q: Query) {
+    const s = this.slots.get(keyOf(q));
+    if (!s || !this.authenticated) return;
+    if (this.sock?.readyState === WebSocket.OPEN)
+      this.sock.send(JSON.stringify({ op: "unsubscribe", id: s.id }));
+    s.id = "s" + ++this.n;
+    s.request = "";
+    this.out(s, initial());
+    this.tell(s);
+  }
   /** Explicit, scoped retry of failed observations; no polling or connection restart. */
   retryErrors() {
     if (this.sock?.readyState !== WebSocket.OPEN) return;

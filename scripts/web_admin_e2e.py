@@ -85,6 +85,35 @@ def main(binary):
             with sync_playwright() as play:
                 browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={spki_hash}"],headless=True)
                 page=browser.new_page(viewport={"width":1360,"height":900});page_errors=[];page.on("pageerror",lambda e:page_errors.append(str(e)))
+                # Preserve the real TLS/WSS connection. Delay only receipt-related
+                # manageKeys messages inside this browser, including the fresh
+                # post-commit snapshot; exercise legal HTTP-before-WS ordering.
+                page.add_init_script("""(() => {
+                  const descriptor=Object.getOwnPropertyDescriptor(WebSocket.prototype,"onmessage");
+                  const send=WebSocket.prototype.send, keyIds=new Set(), held=[];
+                  let holding=false;
+                  window.holdKeyFrames=()=>{holding=true;};
+                  window.heldKeyFrames=()=>held.length;
+                  window.releaseKeyFrames=()=>{holding=false;for(const deliver of held.splice(0))deliver()};
+                  WebSocket.prototype.send=function(data){
+                    if(typeof data==="string"){
+                      const m=JSON.parse(data);
+                      if(m.op==="subscribe" && m.query?.topic==="manageKeys")keyIds.add(m.id);
+                    }
+                    return send.call(this,data);
+                  };
+                  Object.defineProperty(WebSocket.prototype,"onmessage",{
+                    ...descriptor,set(handler){
+                      descriptor.set.call(this,function(e){
+                        const f=JSON.parse(e.data);
+                        if(holding && keyIds.has(f.id)){
+                          held.push(()=>handler.call(this,e));return;
+                        }
+                        handler.call(this,e);
+                      });
+                    }
+                  });
+                })()""")
                 page.goto(origin);page.get_by_role("heading",name="首次初始化管理员").wait_for(timeout=15000)
                 page.get_by_label("一次性初始化授权码").fill(setup)
                 page.get_by_label("登录名").fill("fixtureadmin");page.get_by_label("显示名称").fill("Fixture Administrator")
@@ -277,18 +306,35 @@ def main(binary):
                     live.get_by_role("button",name="轮换",exact=True).click()
                     rm2=page.get_by_role("dialog",name=re.compile("轮换密钥"))
                     rm2.get_by_role("button",name="立即失效",exact=True).click()
+                    page.evaluate("() => window.holdKeyFrames()")
                     rot=mutation("identity",lambda:rm2.get_by_role("button",name="确认轮换",exact=True).click())
                     assert auth(grace_rot["access_key"])==401 and auth(rot["access_key"])==200 and auth(ck)==200
                     page.get_by_role("dialog",name=re.compile("密钥已轮换")).get_by_role("button",name="我已保存").click()
+                    page.wait_for_function("window.heldKeyFrames() > 0",timeout=15000)
+                    # Even if the user dismisses the one-time receipt before the
+                    # WS snapshot arrives, no committed-away capability remains actionable.
+                    sync=page.get_by_test_id("key-sync")
+                    sync.wait_for(state="visible",timeout=15000)
                     assert not live.get_by_role("button",name="废弃",exact=True).is_visible()
+                    assert not live.get_by_role("button",name="轮换",exact=True).is_visible()
+                    page.evaluate("() => window.releaseKeyFrames()")
+                    live.get_by_text("已废弃",exact=True).wait_for(timeout=15000)
+                    sync.wait_for(state="hidden",timeout=15000)
+                    assert not live.get_by_role("button",name="废弃",exact=True).is_visible()
+                    assert not live.get_by_role("button",name="轮换",exact=True).is_visible()
 
                     # Revoke then delete rotated key.
                     rot_row=page.locator(f'tr[data-key-id="{rot["id"]}"]')
+                    rot_row.get_by_text("有效",exact=True).wait_for(timeout=15000)
                     rot_row.get_by_role("button",name="废弃",exact=True).click()
                     mutation("identity",lambda:page.get_by_role("dialog",name=re.compile("废弃密钥")).get_by_role("button",name="立即废弃",exact=True).click())
                     assert auth(rot["access_key"])==401
+                    rot_row.get_by_text("已废弃",exact=True).wait_for(timeout=15000)
+                    assert not rot_row.get_by_role("button",name="废弃",exact=True).is_visible()
                     rot_row.get_by_role("button",name="删除",exact=True).click()
                     mutation("identity",lambda:page.get_by_role("dialog",name=re.compile("删除密钥记录")).get_by_role("button",name="确认删除",exact=True).click())
+                    sync.wait_for(state="hidden",timeout=15000)
+                    rot_row.wait_for(state="detached",timeout=15000)
 
                     replay_id=str(uuid.uuid4());act={"action":"createKey","client_id":cid,"label":"Idempotent"}
                     v=admin(act,replay_id).json();assert v["access_key"] and admin(act,replay_id).json().get("secretAlreadyShown") is True
