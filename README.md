@@ -2,7 +2,35 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
 
-> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Actual production GitHub, IdP/TLS, external physical fencing and authorization chain remain required; not ready to publish.
+> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
+
+## 接入与管理（访问密钥版）
+
+管理员打开「管理 → 接入邀请」，选择已存在的代理、设置权限上限，复制一次性邀请链接。接收人在链接中登记客户端名称，安全保存一次性显示的密钥。Muse、Dot 等客户端只需填入 **Streamable HTTP 地址** 和 **Bearer Access Key**。不需要回调、客户端密钥交换或登录代理；人类账号照常通过网页登录。
+
+- [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
+- 本候选尚未正式切换；原有机器客户端需要新邀请，原凭证不会迁移。独立 Web 会话和业务数据必须保留。
+
+## Version 0.1.3 — 2026-12-24 · 任务观察台整改候选
+
+- 登录与重连使用每次独立的随机 nonce 和短期单次 proof；不再使用共享 Cookie 识别观察会话。注销取消尚未完成的换票，拒绝错绑/重放。
+- 当前需求状态按 head_version 的 Run 计算，保留历史执行记录。正文通过版本绑定的 WebSocket 按页读取，支持完整 256KiB UTF-8 内容；切换、撤权和断线时隐藏不再确认的正文。
+- 详情按JSON UTF-8序列化预算及稳定行顺序分页，确保合法的100条大验收项完整可读，避免超长WS消息触发的反复断线。
+- 所有观察Topic的逻辑页面与delta使用统一真实UTF-8字节预算及原子分片重组；保留原消息上限与稳定分页，长Git引用及完整活跃代理按需读取；全局/单连接缓存与并发输出限额。\n- 登出、会话失效与换身份清空身份相关筛选、关键词、详情与路径；目录跨页选中不缓存私密名称，单独授权查询确认当前项目/代理可见及启用，撤权清空选中。\n- 此候选仅为开发及独立验证输入；未完成私有实例、独立审查及正式交付。
+
+## 任务观察台候选 · 2026-12-24
+
+Svelte 5 + TypeScript 的独立只读工作台：需求列表/看板、项目、代理、验收与事件详情。业务查询和增量走 WebSocket；身份会话、静态文件及现有操作走 HTTP。原 MCP 41 工具不变，不开启自动执行。
+
+独立前端构建目录：`frontend-svelte/`。唯一正式构建命令：`npm ci && npm run build`（Node 24）；生成 `build/`。唯一集成运行入口仍是仓库根构建的 Rust 二进制，不需要启动 Node 或前端开发服务器：
+
+```sh
+cargo build --locked --release -p co-partner-bootstrap
+# 在原有可信 HTTPS 反代、静态访问密钥、loopback 等 serve-http 配置下：
+CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partner serve-http /absolute/private/control.db
+```
+
+不设 `CO_PARTNER_WORKBENCH_ASSETS` 时保持原服务行为。工作台访问同源 `/`：人类用账号密码登录，服务端签发独立的 HttpOnly Web JWT Cookie。不要把机器访问密钥填进网页登录框。部署前核对[接口与验收说明](docs/co-partner/1a23345f-766d-47f7-ad7f-86388609f32f/5c64bcbb-e404-4f61-bf16-e466bcb5a7a0/02e10f4b-30ce-4c37-b367-8bc1f2dd3e2f/20261224/workbench.md)，云端/CI、独立实例与正式发布分别验收。
 
 ## 历史开发阶段快照（以下条目仅表示当时的实现状态）
 
@@ -97,36 +125,11 @@ cargo test --workspace
 python3 scripts/data_dictionary.py --check
 ```
 
-## Local development MCP stdio
-
-Use an absolute database path in a dedicated Linux OS-account directory (owner-only 0700). New database files are 0600; unsafe existing permissions or links are rejected. Parent directories must be canonical, root/current-account owned, and not writable by another account except trusted sticky ancestors; linked aliases are rejected. Other platforms require a future equivalent ACL implementation. Audit reasons use known operational categories and summaries, otherwise redacted, together with the normalized reason digest; never provide credentials in reason text. Do not expose the following trusted local entry to a remote or untrusted caller. The local operator/administrator flags and principal identity are supplied only by a trusted OS process launcher, not by MCP arguments; they are not network authentication or multi-user isolation. Remote HTTP authentication has a separate verified loopback implementation below; actual production IdP/TLS remains unverified.
-
-```sh
-cargo build --locked -p co-partner-bootstrap
-# Create /absolute/private as a dedicated owner-only directory (0700) first.
-# Local operator provisions an enabled principal; choose your own UUID.
-CO_PARTNER_LOCAL_OPERATOR=1 target/debug/co-partner provision-human /absolute/private/co-partner.sqlite 12345678-1234-4234-8234-123456789abc local operator Operator
-CO_PARTNER_LOCAL_STDIO=1 CO_PARTNER_PRINCIPAL_ID=12345678-1234-4234-8234-123456789abc CO_PARTNER_LOCAL_ADMIN=1 target/debug/co-partner serve-stdio /absolute/private/co-partner.sqlite
-python3 scripts/mcp_stdio_smoke.py target/debug/co-partner
-```
-
-To enable actual local Git base verification, the trusted deployment may also set `CO_PARTNER_TRUSTED_GIT_URL` to the exact registered repository URL and `CO_PARTNER_TRUSTED_GIT_CHECKOUT` to an explicit canonical dedicated 0700 trusted local checkout (Linux, no external executor write access, no shared alternate object directory). No tool may configure this mapping. The local Git executable must be installed at /usr/bin/git; no network, fetch or push is performed.
-
-Normal stdio runtime requires only the Rust executable; Python is used for independent protocol smoke testing and engineering gates. All 41 v1 tools are implemented and exercised through native MCP; individual external provider operations still depend on trusted deployment configuration and actual production acceptance. See the checked-in [actual tools/list schema snapshot](docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json).
-
 ### Read pagination and decision privacy
 
 Keyset cursors are ten-minute signed continuations of live reads, not a frozen snapshot; state or membership can change between pages. The eligible-only view is a hint; only claim establishes authorization and a lease. A filtered page may be sparse and still have a continuation. Decision questions/answers are bounded project business content, readable only by authorized project members; never place key material, credentials, or bearer tokens in them. An answer does not grant new system permissions; claims still recheck all policy and role boundaries.
 
 The requirement updated_since filter includes its current run and work-item updated timestamps; audit sequence is the lossless append-only incremental monitor. Eligible hints can include previously unverified Git bases for subsequent trusted-manager verification.
-
-### Authenticated Streamable HTTP (local resource server)
-
-Set `CO_PARTNER_HTTP_ENABLED=1`, `CO_PARTNER_HTTP_BIND=127.0.0.1:8080`, `CO_PARTNER_OAUTH_ISSUER=https://your-idp.example`, `CO_PARTNER_OAUTH_RESOURCE=https://your-mcp.example/mcp`, and `CO_PARTNER_OAUTH_JWKS_FILE=/canonical/operator-owned/public-jwks.json`. The public key file contains configured RSA signing keys (RS256, 2048–8192 bits); no token-supplied key/URL is used. Rotate the pinned JWKS through trusted deployment configuration and restart. Provision each principal's exact issuer and subject through trusted CLI before access. The access token must be an RFC9068-style `at+jwt` with exact resource audience, valid exp/iat and optional nbf, and `co-partner:mcp` scope; maximum token lifetime one hour. Admin requires both `co-partner:admin` from the configured issuer and subject explicitly listed in `CO_PARTNER_OAUTH_ADMIN_SUBJECTS`, plus a provisioned HUMAN principal.
-
-Run `co-partner serve-http /absolute/private/co-partner.db` behind a deployment-owned HTTPS reverse proxy. The process refuses non-loopback bind; do not expose plaintext or trust arbitrary forwarded headers. Public OAuth resource metadata is at `/.well-known/oauth-protected-resource/mcp`, native MCP at `/mcp`; credentials stay in Authorization header, are verified on every request and stripped before tool dispatch. Stateless legacy-compatible responses avoid session identity substitution. Browser Origin is restricted to the configured resource origin; Host, body (1MiB), token, concurrency (32 global/8 per subject) and request deadline (60s) are bounded. Agent clients must retain idempotency keys on timeouts. This is a verified local resource-server transport, not proof of a configured live IdP/TLS proxy or complete production deployment.
-
-The reverse proxy must enforce TLS, strict Host, connection/header/idle timeouts, header size and unauthenticated request-rate limits. The application bounds post-auth request processing to the shorter of 60 seconds and access-token expiry. Static pinned JWKS rotation requires trusted operator deployment/restart; test real IdP issuance/rotation and TLS before public access.
 
 ### Read-only GitHub Actions authority
 

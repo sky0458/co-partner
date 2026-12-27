@@ -10,28 +10,35 @@ use rmcp::{
         Tool, ToolAnnotations,
     },
     service::RequestContext,
-    transport::{async_rw::AsyncRwTransport, io::stdio_pipes},
-    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler,
 };
 use schemars::JsonSchema;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+#[cfg(feature = "qualification-fixtures")]
+use rmcp::{
+    transport::{async_rw::AsyncRwTransport, io::stdio_pipes},
+    ServiceExt,
+};
 const MAX_MESSAGE: usize = 1024 * 1024;
 
+#[cfg(feature = "qualification-fixtures")]
 #[derive(Clone)]
 pub(crate) struct LocalIdentity {
     pub(crate) principal_id: String,
     pub(crate) global_admin: bool,
 }
+#[cfg(feature = "qualification-fixtures")]
 impl LocalIdentity {
     fn request_context(&self) -> AuthContext {
         AuthContext {
             principal_id: self.principal_id.clone(),
             global_admin: self.global_admin,
             request_id: Uuid::new_v4().to_string(),
+            web_session_id: None,
         }
     }
 }
@@ -39,9 +46,11 @@ impl LocalIdentity {
 #[derive(Clone)]
 struct McpHandler {
     service: ControlService,
+    #[cfg(feature = "qualification-fixtures")]
     identity: Option<LocalIdentity>,
 }
 /// Serve the trusted local stdio profile. This is actual MCP but not a remote/OIDC deployment.
+#[cfg(feature = "qualification-fixtures")]
 pub(crate) async fn serve_stdio(
     service: ControlService,
     identity: LocalIdentity,
@@ -214,7 +223,17 @@ impl ServerHandler for McpHandler {
             .with_instructions("Co-Partner durable control plane. All listed tools use validated local persistence; external provider-dependent modes require separately configured trusted adapters.")
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|t| t.name == name)
+        static TABLE: std::sync::OnceLock<std::collections::HashMap<String, Tool>> =
+            std::sync::OnceLock::new();
+        TABLE
+            .get_or_init(|| {
+                tools()
+                    .into_iter()
+                    .map(|t| (t.name.to_string(), t))
+                    .collect()
+            })
+            .get(name)
+            .cloned()
     }
     async fn list_tools(
         &self,
@@ -231,18 +250,47 @@ impl ServerHandler for McpHandler {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let actor = if let Some(identity) = self.identity.as_ref() {
-            identity.request_context()
+        #[cfg(feature = "qualification-fixtures")]
+        let fixture = self.identity.as_ref().map(|id| id.request_context());
+        #[cfg(not(feature = "qualification-fixtures"))]
+        let fixture: Option<AuthContext> = None;
+        let actor = if let Some(actor) = fixture {
+            actor
         } else {
-            _context
+            let authorization = _context
                 .extensions
                 .get::<axum::http::request::Parts>()
                 .and_then(|parts| parts.extensions.get::<HttpAuthorization>())
-                .filter(|authorization| authorization.expires_at > Utc::now().timestamp())
-                .map(|authorization| authorization.actor.clone())
                 .ok_or_else(|| {
                     ErrorData::invalid_request("Authenticated HTTP request context required.", None)
-                })?
+                })?;
+            // Recheck after body parsing: a revoked token cannot wait with a partial request
+            // and begin a new business operation after authorization has been withdrawn.
+            if !authorization_current(&self.service, authorization).await {
+                return Err(ErrorData::invalid_request(
+                    "HTTP authorization is no longer current.",
+                    None,
+                ));
+            }
+            if authorization.read_only
+                && !self
+                    .get_tool(request.name.as_ref())
+                    .and_then(|t| t.annotations)
+                    .and_then(|a| a.read_only_hint)
+                    .unwrap_or(false)
+            {
+                return Ok(failure(
+                    &authorization.actor,
+                    ControlError {
+                        code: ErrorCode::Forbidden,
+                        message: "This client has read-only access.".into(),
+                        retryable: false,
+                        details: Default::default(),
+                    },
+                )
+                .into());
+            }
+            authorization.actor.clone()
         };
         if request.request_state.is_some() || request.input_responses.is_some() {
             return Err(ErrorData::invalid_params(
@@ -450,268 +498,47 @@ impl ServerHandler for McpHandler {
     }
 }
 
-/// Explicit trusted resource-server configuration. The HTTP listener stays loopback
-/// only; a deployment-owned TLS reverse proxy is required for external clients.
-/// Public issuer keys are supplied by the operator (no caller-provided URLs/JWKs).
+/// Only accept direct access keys through the configured TLS reverse proxy.
 pub(crate) struct HttpConfig {
     bind: std::net::SocketAddr,
-    issuer: String,
-    resource: String,
     host: String,
     origin: String,
-    metadata_uri: String,
-    keys: std::collections::BTreeMap<String, jsonwebtoken::DecodingKey>,
-    admin_subjects: std::collections::BTreeSet<String>,
 }
-
-#[derive(Deserialize)]
-struct PublicKeySet {
-    keys: Vec<PublicKey>,
-}
-#[derive(Deserialize)]
-struct PublicKey {
-    kid: String,
-    kty: String,
-    alg: Option<String>,
-    #[serde(rename = "use")]
-    usage: Option<String>,
-    key_ops: Option<Vec<String>>,
-    n: Option<String>,
-    e: Option<String>,
-}
-
 impl HttpConfig {
     pub(crate) fn from_env() -> Result<Self, String> {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        use std::{env, io::Read, path::Path};
-        let reject = || "Invalid trusted HTTP OAuth configuration.".to_owned();
-        if env::var("CO_PARTNER_HTTP_ENABLED").as_deref() != Ok("1") {
-            return Err("Explicit HTTP resource-server profile required.".into());
+        if std::env::var("CO_PARTNER_HTTP_ENABLED").as_deref() != Ok("1") {
+            return Err("Explicit HTTP profile required.".into());
         }
-        let bind: std::net::SocketAddr = env::var("CO_PARTNER_HTTP_BIND")
+        let bind: std::net::SocketAddr = std::env::var("CO_PARTNER_HTTP_BIND")
             .unwrap_or_else(|_| "127.0.0.1:8080".into())
             .parse()
-            .map_err(|_| reject())?;
+            .map_err(|_| "Invalid HTTP bind.")?;
         if !bind.ip().is_loopback() {
-            return Err(
-                "HTTP listener must bind loopback behind a trusted TLS reverse proxy.".into(),
-            );
+            return Err("Use the local TLS reverse proxy.".into());
         }
-        let issuer = env::var("CO_PARTNER_OAUTH_ISSUER").map_err(|_| reject())?;
-        let resource = env::var("CO_PARTNER_OAUTH_RESOURCE").map_err(|_| reject())?;
-        let checked = |value: &str| -> Result<url::Url, String> {
-            let u = url::Url::parse(value).map_err(|_| reject())?;
-            if u.scheme() != "https"
-                || u.host_str().is_none()
-                || !u.username().is_empty()
-                || u.password().is_some()
-                || u.query().is_some()
-                || u.fragment().is_some()
-            {
-                return Err(reject());
-            }
-            Ok(u)
-        };
-        checked(&issuer)?;
-        let resource_url = checked(&resource)?;
-        if resource_url.path() != "/mcp" {
-            return Err(reject());
-        }
-        let host = resource_url.host_str().ok_or_else(reject)?.to_owned();
-        let port = resource_url.port_or_known_default().ok_or_else(reject)?;
-        let origin = format!("https://{host}:{port}");
-        let metadata_uri = format!(
-            "{}/.well-known/oauth-protected-resource/mcp",
-            resource.trim_end_matches("/mcp")
-        );
-        let path = env::var("CO_PARTNER_OAUTH_JWKS_FILE").map_err(|_| reject())?;
-        validate_public_key_path(Path::new(&path))?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .map_err(|_| reject())?
-            .take(65_537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| reject())?;
-        if bytes.len() > 65_536 {
-            return Err(reject());
-        }
-        let set: PublicKeySet = serde_json::from_slice(&bytes).map_err(|_| reject())?;
-        if set.keys.is_empty() || set.keys.len() > 32 {
-            return Err(reject());
-        }
-        let mut keys = std::collections::BTreeMap::new();
-        for key in set.keys {
-            if key.kty != "RSA"
-                || key.alg.as_deref().is_some_and(|v| v != "RS256")
-                || key.usage.as_deref().is_some_and(|v| v != "sig")
-                || key
-                    .key_ops
-                    .as_ref()
-                    .is_some_and(|ops| !ops.iter().any(|o| o == "verify"))
-            {
-                continue;
-            }
-            let (Some(n), Some(e)) = (key.n, key.e) else {
-                return Err(reject());
-            };
-            let bytes = URL_SAFE_NO_PAD.decode(&n).map_err(|_| reject())?;
-            let exponent = URL_SAFE_NO_PAD.decode(&e).map_err(|_| reject())?;
-            if key.kid.is_empty()
-                || key.kid.len() > 256
-                || bytes.len() < 256
-                || bytes.len() > 1024
-                || bytes[0] == 0
-                || (bytes.len() == 256 && bytes[0] < 128)
-                || exponent.is_empty()
-                || exponent.len() > 8
-                || exponent[exponent.len() - 1] % 2 == 0
-            {
-                return Err(reject());
-            }
-            let decoding =
-                jsonwebtoken::DecodingKey::from_rsa_components(&n, &e).map_err(|_| reject())?;
-            if keys.insert(key.kid, decoding).is_some() {
-                return Err(reject());
-            }
-        }
-        if keys.is_empty() {
-            return Err(reject());
-        }
-        let admin_subjects = env::var("CO_PARTNER_OAUTH_ADMIN_SUBJECTS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>();
-        if admin_subjects.len() > 100
-            || admin_subjects
-                .iter()
-                .any(|s| s.len() > 1024 || s.trim() != s)
+        let origin = std::env::var("CO_PARTNER_ORIGIN").map_err(|_| "Missing HTTPS origin.")?;
+        let u = url::Url::parse(&origin).map_err(|_| "Invalid HTTPS origin.")?;
+        if u.scheme() != "https"
+            || u.origin().ascii_serialization() != origin
+            || !u.username().is_empty()
+            || u.password().is_some()
         {
-            return Err(reject());
+            return Err("Invalid HTTPS origin.".into());
         }
         Ok(Self {
             bind,
-            issuer,
-            resource,
-            host,
+            host: u.host_str().ok_or("Missing host.")?.into(),
             origin,
-            metadata_uri,
-            keys,
-            admin_subjects,
         })
     }
-
-    fn claims(&self, token: &str) -> Result<AccessClaims, AuthFailure> {
-        use jsonwebtoken::{Algorithm, Validation};
-        if token.is_empty() || token.len() > 8192 || token.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            return Err(AuthFailure::Invalid);
-        }
-        let header = jsonwebtoken::decode_header(token).map_err(|_| AuthFailure::Invalid)?;
-        if header.alg != Algorithm::RS256
-            || !matches!(header.typ.as_deref(), Some("at+jwt" | "application/at+jwt"))
-            || header.jku.is_some()
-            || header.jwk.is_some()
-            || header.x5u.is_some()
-            || header.x5c.is_some()
-            || header.crit.is_some()
-            || header.enc.is_some()
-            || header.zip.is_some()
-        {
-            return Err(AuthFailure::Invalid);
-        }
-        let key = header
-            .kid
-            .as_ref()
-            .and_then(|id| self.keys.get(id))
-            .ok_or(AuthFailure::Invalid)?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.resource]);
-        validation.leeway = 0;
-        validation.validate_nbf = true;
-        let claims = jsonwebtoken::decode::<AccessClaims>(token, key, &validation)
-            .map_err(|_| AuthFailure::Invalid)?
-            .claims;
-        let now = Utc::now().timestamp();
-        // Access tokens, not ID tokens; pin resource exactly and use bounded lifetimes.
-        let audience_ok = claims.aud.as_str() == Some(&self.resource)
-            || claims
-                .aud
-                .as_array()
-                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(&self.resource));
-        if !audience_ok
-            || claims.iss != self.issuer
-            || claims.sub.is_empty()
-            || claims.sub.len() > 1024
-            || claims.iat > now
-            || claims.exp <= now
-            || claims.exp <= claims.iat
-            || claims.exp.saturating_sub(claims.iat) > 3600
-            || claims.scope.len() > 4096
-        {
-            return Err(AuthFailure::Invalid);
-        }
-        if !claims
-            .scope
-            .split_ascii_whitespace()
-            .any(|s| s == "co-partner:mcp")
-        {
-            return Err(AuthFailure::Scope);
-        }
-        Ok(claims)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn validate_public_key_path(path: &std::path::Path) -> Result<(), String> {
-    use std::{fs, os::unix::fs::MetadataExt};
-    let reject = || "Unsafe trusted OAuth public-key path.".to_owned();
-    if !path.is_absolute() || path.canonicalize().map_err(|_| reject())? != path {
-        return Err(reject());
-    }
-    let uid = rustix::process::geteuid().as_raw();
-    for ancestor in path.ancestors() {
-        let m = fs::symlink_metadata(ancestor).map_err(|_| reject())?;
-        if !(m.uid() == uid || m.uid() == 0)
-            || m.mode() & 0o022 != 0 && (!m.is_dir() || m.mode() & 0o1000 == 0)
-        {
-            return Err(reject());
-        }
-        if ancestor == path {
-            if !m.is_file() || m.nlink() != 1 {
-                return Err(reject());
-            }
-        } else if !m.is_dir() {
-            return Err(reject());
-        }
-    }
-    Ok(())
-}
-#[cfg(not(target_os = "linux"))]
-fn validate_public_key_path(_: &std::path::Path) -> Result<(), String> {
-    Err("HTTP trusted storage currently supports Linux only.".into())
-}
-
-#[derive(Deserialize)]
-struct AccessClaims {
-    iss: String,
-    sub: String,
-    aud: Value,
-    exp: i64,
-    iat: i64,
-    scope: String,
-}
-enum AuthFailure {
-    Invalid,
-    Scope,
 }
 #[derive(Clone)]
 struct HttpAuthorization {
     actor: AuthContext,
     expires_at: i64,
+    // Only for re-introspection of live WSS connections. Never serialized, persisted or logged.
+    credential: Option<Arc<str>>,
+    read_only: bool,
 }
 #[derive(Clone)]
 struct HttpState {
@@ -725,24 +552,59 @@ struct HttpState {
     >,
 }
 
-fn challenge(config: &HttpConfig, failure: AuthFailure) -> axum::response::Response {
-    use axum::{
-        http::{header::WWW_AUTHENTICATE, HeaderValue, StatusCode},
-        response::IntoResponse,
-    };
-    let (status, kind) = match failure {
-        AuthFailure::Invalid => (StatusCode::UNAUTHORIZED, "invalid_token"),
-        AuthFailure::Scope => (StatusCode::FORBIDDEN, "insufficient_scope"),
-    };
-    let text = format!(
-        "Bearer error=\"{kind}\", resource_metadata=\"{}\", scope=\"co-partner:mcp\"",
-        config.metadata_uri
-    );
-    let mut r = status.into_response();
-    if let Ok(value) = HeaderValue::from_str(&text) {
-        r.headers_mut().insert(WWW_AUTHENTICATE, value);
+async fn authorization_current(service: &ControlService, auth: &HttpAuthorization) -> bool {
+    if auth.expires_at <= Utc::now().timestamp() {
+        return false;
     }
-    r
+    if let Some(sid) = auth.actor.web_session_id.as_deref() {
+        return match &auth.credential {
+            Some(token) => service.web_validate(token).await.is_ok_and(|v| {
+                v.principal_id == auth.actor.principal_id
+                    && v.admin == auth.actor.global_admin
+                    && v.session_id == sid
+                    && v.expires_at == auth.expires_at
+            }),
+            None => false,
+        };
+    }
+    if let Some(token) = &auth.credential {
+        service.key_auth(token).await.is_ok_and(|a| {
+            a.principal_id == auth.actor.principal_id
+                && a.read_only == auth.read_only
+                && a.expires_at == auth.expires_at
+        })
+    } else {
+        false
+    }
+}
+fn external_lane(h: &axum::http::HeaderMap, state: &HttpState) -> Result<bool, ()> {
+    use axum::http::header::{HOST, ORIGIN};
+    if h.get_all(HOST).iter().count() != 1 {
+        return Err(());
+    }
+    let a = h
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<axum::http::uri::Authority>().ok())
+        .ok_or(())?;
+    if a.as_str().contains('@') {
+        return Err(());
+    }
+    let rendered = url::Url::parse(&format!("https://{}", a.as_str()))
+        .map_err(|_| ())?
+        .origin()
+        .ascii_serialization();
+    let expected = &state.config.origin;
+    if rendered != *expected {
+        return Err(());
+    }
+    if h.get_all(ORIGIN).iter().count() > 1
+        || h.get(ORIGIN)
+            .is_some_and(|v| v.to_str().ok() != Some(expected.as_str()))
+    {
+        return Err(());
+    }
+    Ok(true)
 }
 
 async fn authenticate_http(
@@ -757,41 +619,55 @@ async fn authenticate_http(
     let Ok(_permit) = state.in_flight.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let failure = || challenge(&state.config, AuthFailure::Invalid);
+    if external_lane(request.headers(), &state) != Ok(true) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let failure = |reason: &'static str| {
+        let id = Uuid::new_v4().to_string();
+        eprintln!(
+            r#"{{"event":"mcp_auth_denied","request_id":"{}","reason":"{}"}}"#,
+            id, reason
+        );
+        (
+            StatusCode::UNAUTHORIZED,
+            [
+                ("x-request-id", id.as_str()),
+                ("www-authenticate", "Bearer realm=\"Co-Partner\""),
+            ],
+        )
+            .into_response()
+    };
     if request.headers().get_all(AUTHORIZATION).iter().count() != 1 {
-        return failure();
+        return failure("invalid_authorization_header");
     }
     let Some(value) = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     else {
-        return failure();
+        return failure("invalid_authorization_header");
     };
     let Some((scheme, token)) = value.split_once(' ') else {
-        return failure();
+        return failure("invalid_authorization_header");
     };
     if !scheme.eq_ignore_ascii_case("bearer") {
-        return failure();
+        return failure("invalid_authorization_header");
     }
-    let claims = match state.config.claims(token) {
-        Ok(c) => c,
-        Err(e) => return challenge(&state.config, e),
+    let identity = match state.service.key_auth(token).await {
+        Ok(v) => v,
+        Err(co_partner_contracts::identity::IdentityError::TemporarilyUnavailable) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => return failure("key_unavailable"),
     };
-    let admin = state.config.admin_subjects.contains(&claims.sub)
-        && claims
-            .scope
-            .split_ascii_whitespace()
-            .any(|s| s == "co-partner:admin");
-    let actor = match state
-        .service
-        .authenticate_remote_subject(&claims.iss, &claims.sub, admin)
-        .await
-    {
-        Ok(a) => a,
-        Err(e) if e.retryable => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Err(_) => return failure(),
+    let actor = AuthContext {
+        principal_id: identity.principal_id,
+        global_admin: false,
+        request_id: Uuid::new_v4().to_string(),
+        web_session_id: None,
     };
+    let expires_at = identity.expires_at;
+    let credential = Some(Arc::<str>::from(token));
     let actor_slots = {
         let Ok(mut slots) = state.principals.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -814,16 +690,17 @@ async fn authenticate_http(
     // Request metadata carries only the server-created authorization context,
     // never the raw bearer credential.
     request.headers_mut().remove(AUTHORIZATION);
-    let remaining_ms = claims
-        .exp
+    let remaining_ms = expires_at
         .saturating_mul(1000)
         .saturating_sub(Utc::now().timestamp_millis());
     if remaining_ms <= 0 {
-        return failure();
+        return failure("key_expired");
     }
     request.extensions_mut().insert(HttpAuthorization {
         actor,
-        expires_at: claims.exp,
+        expires_at,
+        credential,
+        read_only: identity.read_only,
     });
     match tokio::time::timeout(
         Duration::from_millis(remaining_ms.min(60_000) as u64),
@@ -836,8 +713,12 @@ async fn authenticate_http(
     }
 }
 
+#[path = "registration_http.rs"]
+mod registration_http;
+#[path = "workbench.rs"]
+mod workbench;
 pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> Result<(), String> {
-    use axum::{middleware, routing::get, Json, Router};
+    use axum::{middleware, Router};
     use rmcp::transport::streamable_http_server::{
         session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     };
@@ -850,16 +731,17 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
     };
     let handler = McpHandler {
         service: service.clone(),
+        #[cfg(feature = "qualification-fixtures")]
         identity: None,
     };
+    if !service.identity_enabled() {
+        return Err("Identity store is not initialized.".into());
+    }
+    let hosts = vec![config.host.clone()];
+    let origins = vec![config.origin.clone()];
     let mut settings = StreamableHttpServerConfig::default()
-        .with_allowed_hosts([
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "::1".into(),
-            config.host.clone(),
-        ])
-        .with_allowed_origins([config.origin.clone()])
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins)
         .enforce_origin_validation();
     settings.legacy_session_mode = false;
     settings.json_response = true;
@@ -869,21 +751,18 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
         Arc::new(NeverSessionManager::default()),
         settings,
     );
-    let resource = config.resource.clone();
-    let issuer = config.issuer.clone();
-    let meta = move || {
-        let resource = resource.clone();
-        let issuer = issuer.clone();
-        async move {
-            Json(
-                serde_json::json!({"resource":resource,"authorization_servers":[issuer],"scopes_supported":["co-partner:mcp","co-partner:admin"],"bearer_methods_supported":["header"]}),
-            )
-        }
-    };
     let app = Router::new()
         .route_service("/mcp", sdk)
-        .route_layer(middleware::from_fn_with_state(state, authenticate_http))
-        .route("/.well-known/oauth-protected-resource/mcp", get(meta));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            authenticate_http,
+        ))
+        .merge(registration_http::routes(state.clone()));
+    let app = if let Some(path) = std::env::var_os("CO_PARTNER_WORKBENCH_ASSETS") {
+        app.merge(workbench::routes(state, path.into())?)
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .map_err(|_| "HTTP loopback bind failed.")?;
@@ -904,6 +783,10 @@ pub(crate) async fn serve_http(service: ControlService, config: HttpConfig) -> R
                 _ => {}
             }
         }
+    });
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
     });
     let result = axum::serve(listener, app)
         .await

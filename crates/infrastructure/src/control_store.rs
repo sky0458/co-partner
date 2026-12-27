@@ -3,10 +3,14 @@
 //! (authorization, versioning, lifecycle and idempotency) are made in Domain.
 
 use async_trait::async_trait;
+use co_partner_contracts::history::*;
 use co_partner_contracts::v1::{records::*, ControlError, ControlResult, ErrorCode, WorkItem};
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, Transaction};
 
 use crate::SqliteRepository;
+#[path = "observer.rs"]
+mod observer;
+use co_partner_contracts::observer::{Observation, ObservationPage};
 
 /// Aggregated database facts; interpretation of lifecycle labels is a domain responsibility.
 #[derive(Default)]
@@ -22,6 +26,128 @@ pub struct SummaryFacts {
 /// Dropping an uncommitted transaction rolls back all data, audit and receipt writes.
 #[async_trait]
 pub trait ControlTransaction: Send {
+    async fn web_session_current(
+        &mut self,
+        sid: &str,
+        principal: &str,
+        admin: bool,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn revoke_web_sessions(
+        &mut self,
+        target: &str,
+        actor: &str,
+        reason: &str,
+        now: i64,
+    ) -> ControlResult<()>;
+
+    async fn history_preview(&mut self, id: &str) -> ControlResult<Option<HistoryPreviewRow>>;
+    async fn history_add_preview(&mut self, r: &HistoryPreviewRow, now: i64) -> ControlResult<()>;
+    async fn history_consume_preview(&mut self, id: &str, now: i64) -> ControlResult<bool>;
+    async fn history_batch(&mut self, id: &str) -> ControlResult<Option<HistoryBatchRow>>;
+    async fn history_add_batch(&mut self, r: &HistoryBatchRow) -> ControlResult<()>;
+    async fn history_delegated_creation_receipt(
+        &mut self,
+        project: &str,
+        batch: &str,
+        actor: &str,
+    ) -> ControlResult<bool>;
+    async fn history_project_key(
+        &mut self,
+        key: &str,
+    ) -> ControlResult<Option<HistoricalProjectRow>>;
+    async fn history_project_id(&mut self, id: &str)
+        -> ControlResult<Option<HistoricalProjectRow>>;
+    async fn history_project_link(
+        &mut self,
+        id: &str,
+    ) -> ControlResult<Option<HistoricalProjectRow>>;
+    async fn history_add_project(&mut self, r: &HistoricalProjectRow) -> ControlResult<()>;
+    async fn history_attach_project(
+        &mut self,
+        id: &str,
+        project: &str,
+        batch: &str,
+    ) -> ControlResult<bool>;
+    async fn history_task_key(
+        &mut self,
+        project: &str,
+        key: &str,
+    ) -> ControlResult<Option<HistoricalTaskRow>>;
+    async fn history_task_id(&mut self, id: &str) -> ControlResult<Option<HistoricalTaskRow>>;
+    async fn history_add_task(&mut self, r: &HistoricalTaskRow) -> ControlResult<()>;
+    async fn history_archive_event(&mut self, id: &str)
+        -> ControlResult<Option<HistoryArchiveRow>>;
+    async fn history_archive_task(
+        &mut self,
+        r: &HistoryArchiveRow,
+        expected: i64,
+    ) -> ControlResult<bool>;
+    async fn history_project_slug(&mut self, key: &str) -> ControlResult<Option<ProjectRow>>;
+    async fn history_observe(
+        &mut self,
+        actor: &str,
+        admin: bool,
+        q: &Observation,
+    ) -> ControlResult<ObservationPage>;
+
+    async fn native_admin_current(
+        &mut self,
+        principal: &str,
+        issuer: &str,
+    ) -> ControlResult<Option<bool>>;
+    async fn web_principal_disable_allowed(
+        &mut self,
+        administrator: &str,
+        target: &str,
+    ) -> ControlResult<bool>;
+    async fn web_principal_disable(&mut self, target: &str, now: i64) -> ControlResult<bool>;
+    async fn web_project_rename(
+        &mut self,
+        p: &str,
+        name: &str,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn requirement_archived(&mut self, p: &str, id: &str) -> ControlResult<bool>;
+    async fn web_requirement_archive(
+        &mut self,
+        p: &str,
+        id: &str,
+        actor: &str,
+        archived: bool,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+
+    async fn workspace_phase(
+        &mut self,
+        p: &str,
+        e: &str,
+        phase: &str,
+        path: Option<&str>,
+    ) -> ControlResult<()>;
+    async fn workspace_cleanup_defer(
+        &mut self,
+        p: &str,
+        id: &str,
+        observed: i64,
+        now: i64,
+    ) -> ControlResult<()>;
+    async fn workspace_retirements(&mut self, now: i64) -> ControlResult<Vec<(String, String)>>;
+    async fn workspace_retirement(
+        &mut self,
+        project: &str,
+        id: &str,
+        now: i64,
+    ) -> ControlResult<Option<(String, String, i64)>>;
+    async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)>;
+    async fn observe(
+        &mut self,
+        actor: &str,
+        q: &Observation,
+        now: i64,
+    ) -> ControlResult<ObservationPage>;
     async fn principal_by_subject(
         &mut self,
         issuer: &str,
@@ -203,6 +329,9 @@ pub trait ControlTransaction: Send {
         expected: i64,
     ) -> ControlResult<bool>;
     async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64>;
+    async fn web_native_initialized(&mut self) -> ControlResult<bool>;
+    async fn native_login_active(&mut self, principal: &str) -> ControlResult<bool>;
+    async fn count_enabled_native_owners(&mut self, project: &str) -> ControlResult<i64>;
     async fn set_member_roles(
         &mut self,
         project: &str,
@@ -520,6 +649,8 @@ pub trait ControlTransaction: Send {
 /// Backend-neutral transaction factory; later PostgreSQL implements the same boundary.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
+    /// A coalesced change hint, never an authorization or an event payload.
+    async fn wait_observation(&self, seen: u64) -> u64;
     /// Provision a trusted deployment identity, separate from tool authorization.
     async fn provision_human(
         &self,
@@ -540,6 +671,7 @@ pub trait ControlStore: Send + Sync {
 }
 
 struct SqliteControlTransaction {
+    after_commit: Option<tokio::sync::watch::Sender<u64>>,
     tx: Transaction<'static, Sqlite>,
 }
 
@@ -589,6 +721,16 @@ fn storage(error: sqlx::Error) -> ControlError {
 
 #[async_trait]
 impl ControlStore for SqliteRepository {
+    async fn wait_observation(&self, seen: u64) -> u64 {
+        let mut watch = self.observer_wake.subscribe();
+        let current = *watch.borrow_and_update();
+        if current != seen {
+            return current;
+        }
+        let _ = watch.changed().await;
+        let next = *watch.borrow();
+        next
+    }
     async fn provision_human(
         &self,
         id: &str,
@@ -612,7 +754,10 @@ impl ControlStore for SqliteRepository {
     async fn begin_read(&self) -> ControlResult<Box<dyn ControlTransaction>> {
         let mut tx = self.pool.begin().await.map_err(storage)?;
         self.verify_registry(&mut tx).await?;
-        Ok(Box::new(SqliteControlTransaction { tx }))
+        Ok(Box::new(SqliteControlTransaction {
+            tx,
+            after_commit: None,
+        }))
     }
 
     async fn begin_write(&self) -> ControlResult<Box<dyn ControlTransaction>> {
@@ -623,7 +768,10 @@ impl ControlStore for SqliteRepository {
             .await
             .map_err(storage)?;
         self.verify_registry(&mut tx).await?;
-        Ok(Box::new(SqliteControlTransaction { tx }))
+        Ok(Box::new(SqliteControlTransaction {
+            tx,
+            after_commit: Some(self.observer_wake.clone()),
+        }))
     }
 }
 
@@ -754,6 +902,38 @@ macro_rules! record {
 fn principal_row(row: SqliteRow) -> ControlResult<Principal> {
     record!(row, Principal, id, kind, display_name, enabled)
 }
+fn history_project_row(row: SqliteRow) -> ControlResult<HistoricalProjectRow> {
+    record!(
+        row,
+        HistoricalProjectRow,
+        id,
+        key,
+        name,
+        repository_url,
+        owner_principal_id,
+        linked_project_id,
+        linked_batch_id,
+        created_by,
+        batch_id,
+        imported_at_ms
+    )
+}
+fn history_task_row(row: SqliteRow) -> ControlResult<HistoricalTaskRow> {
+    record!(
+        row,
+        HistoricalTaskRow,
+        id,
+        history_project_id,
+        key,
+        external_status,
+        payload_json,
+        batch_id,
+        imported_by,
+        imported_at_ms,
+        revision,
+        archived_at_ms
+    )
+}
 fn project_row(row: SqliteRow) -> ControlResult<ProjectRow> {
     record!(
         row,
@@ -800,6 +980,7 @@ fn version_row(row: SqliteRow) -> ControlResult<VersionRow> {
     record!(
         row,
         VersionRow,
+        repository_base_json,
         project_id,
         requirement_id,
         version,
@@ -817,6 +998,7 @@ fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
     record!(
         row,
         RunRow,
+        repository_base_json,
         id,
         project_id,
         requirement_id,
@@ -880,6 +1062,14 @@ fn delivery_record(row: SqliteRow) -> ControlResult<DeliveryRow> {
         ended_at_ms
     )
 }
+fn internal_storage_encoding() -> ControlError {
+    ControlError {
+        code: ErrorCode::InternalError,
+        message: "Encoding frozen stage matrix failed.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
 fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
     record!(
         row,
@@ -894,6 +1084,7 @@ fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
         criterion_ids_json,
         allowed_paths_json,
         required_capabilities_json,
+        phase_required_capabilities_json,
         resource_keys_json,
         priority,
         phase,
@@ -1006,9 +1197,421 @@ const REQUIREMENT_UPDATED: &str = "MAX(r.updated_at_ms,COALESCE((SELECT MAX(MAX(
 const REQUIREMENT_COLUMNS: &str =
     "r.id,r.project_id,r.external_ref,r.head_version,r.revision,r.created_by,r.created_at_ms";
 const RUN_SELECT: &str = "SELECT r.*, p.digest AS policy_digest, EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id) AS has_execution, EXISTS(SELECT 1 FROM run_base_proofs b WHERE b.project_id=r.project_id AND b.run_id=r.id AND b.base_sha=r.base_sha) AS base_verified FROM requirement_runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version";
+// No directory is eligible merely because a fence expired or was revoked. Only
+// explicitly settled normal execution or independently attested cessation may
+// authorize non-force retirement. NO_EFFECT alone does not prove a worker stopped.
+const WORKSPACE_RETIREMENT: &str = "e.workspace_cleanup_after_ms<=? AND e.workspace_phase IN ('PENDING','ACTIVE') AND e.ended_at_ms IS NOT NULL AND ((e.reconciliation_state='NOT_REQUIRED' AND e.state='SUCCEEDED') OR (e.reconciliation_state='RESOLVED' AND e.reconciliation_outcome='STOPPED' AND e.reconciled_by IS NOT NULL AND e.reconciled_by<>e.principal_id AND e.reconciled_at_ms>=e.ended_at_ms)) AND NOT EXISTS(SELECT 1 FROM external_operations o WHERE o.project_id=e.project_id AND o.execution_id=e.id AND o.state IN ('INTENDED','SENT','UNKNOWN')) AND r.repository_base_json IS NOT NULL";
+const WORKSPACE_JOINS: &str = " FROM executions e JOIN work_items i ON i.project_id=e.project_id AND i.id=e.work_item_id JOIN requirement_runs r ON r.id=i.run_id AND r.project_id=i.project_id WHERE ";
 
 #[async_trait]
 impl ControlTransaction for SqliteControlTransaction {
+    async fn web_session_current(
+        &mut self,
+        sid: &str,
+        principal: &str,
+        admin: bool,
+        now: i64,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_jwt_sessions s JOIN identity_accounts a ON a.principal_id=s.principal_id JOIN principals p ON p.id=a.principal_id JOIN web_jwt_signing k ON k.singleton=1 AND k.key_id=s.key_id WHERE s.id=? AND s.principal_id=? AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0 AND (p.issuer=(SELECT issuer FROM identity_configuration WHERE singleton=1) OR (a.is_admin=0 AND EXISTS(SELECT 1 FROM identity_admin_events e WHERE e.principal_id=p.id AND e.event_name='OWNER_BIND') AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=p.id AND m.role='OWNER' AND m.revoked_at_ms IS NULL))) AND a.credential_revision=s.credential_revision AND a.is_admin=s.is_admin AND s.is_admin=? AND s.revoked_sec IS NULL AND s.created_sec<=? AND s.expires_sec>?)").bind(sid).bind(principal).bind(admin).bind(now).bind(now).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn revoke_web_sessions(
+        &mut self,
+        target: &str,
+        actor: &str,
+        reason: &str,
+        now: i64,
+    ) -> ControlResult<()> {
+        let n=sqlx::query("UPDATE web_jwt_sessions SET revoked_sec=?,revoke_reason=? WHERE principal_id=? AND revoked_sec IS NULL").bind(now).bind(reason).bind(target).execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
+        if n > 0 {
+            // SQLite randomblob is unnecessary for authentication; this is a unique audit id.
+            sqlx::query("INSERT INTO web_jwt_events(id,actor_id,target_id,event_name,created_at_ms) VALUES(?,?,?,?,?)").bind(uuid::Uuid::new_v4().to_string()).bind(actor).bind(target).bind(reason).bind(now*1000).execute(&mut *self.tx).await.map_err(storage)?;
+        }
+        Ok(())
+    }
+    async fn history_preview(&mut self, id: &str) -> ControlResult<Option<HistoryPreviewRow>> {
+        sqlx::query("SELECT * FROM historical_import_previews WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(|r| {
+                record!(
+                    r,
+                    HistoryPreviewRow,
+                    id,
+                    actor_id,
+                    batch_id,
+                    request_digest,
+                    plan_digest,
+                    expires_at_ms,
+                    consumed_at_ms
+                )
+            })
+            .transpose()
+    }
+    async fn history_add_preview(&mut self, r: &HistoryPreviewRow, now: i64) -> ControlResult<()> {
+        sqlx::query("DELETE FROM historical_import_previews WHERE expires_at_ms<=? OR consumed_at_ms IS NOT NULL").bind(now).execute(&mut *self.tx).await.map_err(storage)?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM historical_import_previews WHERE actor_id=?")
+                .bind(&r.actor_id)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(storage)?;
+        if count >= 16 {
+            return Err(ControlError {
+                code: ErrorCode::ServiceUnavailable,
+                message: "Too many unconfirmed historical previews.".into(),
+                retryable: true,
+                details: Default::default(),
+            });
+        }
+        sqlx::query("INSERT INTO historical_import_previews(id,actor_id,batch_id,request_digest,plan_digest,expires_at_ms) VALUES(?,?,?,?,?,?)").bind(&r.id).bind(&r.actor_id).bind(&r.batch_id).bind(&r.request_digest).bind(&r.plan_digest).bind(r.expires_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn history_consume_preview(&mut self, id: &str, now: i64) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE historical_import_previews SET consumed_at_ms=? WHERE id=? AND expires_at_ms>? AND consumed_at_ms IS NULL").bind(now).bind(id).bind(now).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn history_batch(&mut self, id: &str) -> ControlResult<Option<HistoryBatchRow>> {
+        sqlx::query("SELECT * FROM historical_import_batches WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(|r| {
+                record!(
+                    r,
+                    HistoryBatchRow,
+                    id,
+                    actor_id,
+                    request_digest,
+                    result_json,
+                    created_at_ms
+                )
+            })
+            .transpose()
+    }
+    async fn history_add_batch(&mut self, r: &HistoryBatchRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO historical_import_batches(id,actor_id,request_digest,result_json,created_at_ms) VALUES(?,?,?,?,?)").bind(&r.id).bind(&r.actor_id).bind(&r.request_digest).bind(&r.result_json).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn history_delegated_creation_receipt(
+        &mut self,
+        project: &str,
+        batch: &str,
+        actor: &str,
+    ) -> ControlResult<bool> {
+        // Only an actual audit of this exact original creation, and no historical
+        // membership whatsoever, can support the submitter's content-free receipt.
+        // Revoked memberships retain rows and therefore never satisfy this test.
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_events e WHERE e.project_id=?1 AND e.aggregate_id=?1 AND e.aggregate_type='PROJECT' AND e.event_type='PROJECT_REGISTERED' AND e.actor_id=?3 AND json_extract(e.payload_json,'$.history_import_batch')=?2) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=?1 AND m.principal_id=?3)").bind(project).bind(batch).bind(actor).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn history_project_key(
+        &mut self,
+        key: &str,
+    ) -> ControlResult<Option<HistoricalProjectRow>> {
+        sqlx::query("SELECT *,external_key AS key FROM historical_projects WHERE external_key=?")
+            .bind(key)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(history_project_row)
+            .transpose()
+    }
+    async fn history_project_id(
+        &mut self,
+        id: &str,
+    ) -> ControlResult<Option<HistoricalProjectRow>> {
+        sqlx::query("SELECT *,external_key AS key FROM historical_projects WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(history_project_row)
+            .transpose()
+    }
+    async fn history_project_link(
+        &mut self,
+        id: &str,
+    ) -> ControlResult<Option<HistoricalProjectRow>> {
+        sqlx::query(
+            "SELECT *,external_key AS key FROM historical_projects WHERE linked_project_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(storage)?
+        .map(history_project_row)
+        .transpose()
+    }
+    async fn history_add_project(&mut self, r: &HistoricalProjectRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO historical_projects(id,external_key,name,repository_url,owner_principal_id,linked_project_id,linked_batch_id,created_by,batch_id,imported_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.key).bind(&r.name).bind(&r.repository_url).bind(&r.owner_principal_id).bind(&r.linked_project_id).bind(&r.linked_batch_id).bind(&r.created_by).bind(&r.batch_id).bind(r.imported_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn history_attach_project(
+        &mut self,
+        id: &str,
+        project: &str,
+        batch: &str,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE historical_projects SET linked_project_id=?,linked_batch_id=? WHERE id=? AND linked_project_id IS NULL").bind(project).bind(batch).bind(id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn history_task_key(
+        &mut self,
+        project: &str,
+        key: &str,
+    ) -> ControlResult<Option<HistoricalTaskRow>> {
+        sqlx::query("SELECT *,external_key AS key FROM historical_tasks WHERE history_project_id=? AND external_key=?").bind(project).bind(key).fetch_optional(&mut *self.tx).await.map_err(storage)?.map(history_task_row).transpose()
+    }
+    async fn history_task_id(&mut self, id: &str) -> ControlResult<Option<HistoricalTaskRow>> {
+        sqlx::query("SELECT *,external_key AS key FROM historical_tasks WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(history_task_row)
+            .transpose()
+    }
+    async fn history_add_task(&mut self, r: &HistoricalTaskRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO historical_tasks(id,history_project_id,external_key,external_status,payload_json,batch_id,imported_by,imported_at_ms,revision,archived_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.history_project_id).bind(&r.key).bind(&r.external_status).bind(&r.payload_json).bind(&r.batch_id).bind(&r.imported_by).bind(r.imported_at_ms).bind(r.revision).bind(r.archived_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn history_archive_event(
+        &mut self,
+        id: &str,
+    ) -> ControlResult<Option<HistoryArchiveRow>> {
+        sqlx::query("SELECT * FROM historical_archive_events WHERE operation_id=?")
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(|r| {
+                record!(
+                    r,
+                    HistoryArchiveRow,
+                    operation_id,
+                    task_id,
+                    actor_id,
+                    request_digest,
+                    reason,
+                    archived,
+                    revision,
+                    created_at_ms
+                )
+            })
+            .transpose()
+    }
+    async fn history_archive_task(
+        &mut self,
+        r: &HistoryArchiveRow,
+        expected: i64,
+    ) -> ControlResult<bool> {
+        if sqlx::query(
+            "UPDATE historical_tasks SET revision=?,archived_at_ms=? WHERE id=? AND revision=?",
+        )
+        .bind(r.revision)
+        .bind(r.archived.then_some(r.created_at_ms))
+        .bind(&r.task_id)
+        .bind(expected)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(storage)?
+        .rows_affected()
+            != 1
+        {
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO historical_archive_events(operation_id,task_id,actor_id,request_digest,reason,archived,revision,created_at_ms) VALUES(?,?,?,?,?,?,?,?)").bind(&r.operation_id).bind(&r.task_id).bind(&r.actor_id).bind(&r.request_digest).bind(&r.reason).bind(r.archived).bind(r.revision).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(true)
+    }
+    async fn history_project_slug(&mut self, key: &str) -> ControlResult<Option<ProjectRow>> {
+        sqlx::query("SELECT * FROM projects WHERE slug=?")
+            .bind(key)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)?
+            .map(project_row)
+            .transpose()
+    }
+    async fn history_observe(
+        &mut self,
+        actor: &str,
+        admin: bool,
+        q: &Observation,
+    ) -> ControlResult<ObservationPage> {
+        use co_partner_contracts::observer::Topic;
+        use serde_json::json;
+        let visible="((p.linked_project_id IS NULL AND (p.owner_principal_id=?1 OR (p.created_by=?1 AND ?2))) OR (p.linked_project_id IS NOT NULL AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=p.linked_project_id AND m.principal_id=?1 AND m.revoked_at_ms IS NULL)))";
+        let rel=match q.topic {
+            Topic::HistoryProjects=>format!("SELECT json_object('id',p.id,'label',p.name,'key',p.external_key,'owner',p.owner_principal_id,'repository',p.repository_url,'linkedProjectId',p.linked_project_id,'linkedBatchId',p.linked_batch_id,'importedBy',p.created_by,'importedAt',p.imported_at_ms,'kind','HISTORICAL_IMPORTED','count',(SELECT count(*) FROM historical_tasks t WHERE t.history_project_id=p.id AND t.archived_at_ms IS NULL),'archivedCount',(SELECT count(*) FROM historical_tasks t WHERE t.history_project_id=p.id AND t.archived_at_ms IS NOT NULL)) AS row FROM historical_projects p WHERE {visible} AND (?3 IS NULL OR p.id=?3) AND ?4 IS NULL AND ?5 IS NULL AND (?6 IS NULL OR instr(lower(p.name),lower(?6))>0 OR instr(lower(p.external_key),lower(?6))>0) ORDER BY p.name,p.id"),
+            Topic::HistoryTasks=>format!("SELECT json_object('id',t.id,'label',json_extract(t.payload_json,'$.title'),'key',t.external_key,'status',t.external_status,'kind','HISTORICAL_IMPORTED','completedAt',json_extract(t.payload_json,'$.completed_at'),'evidenceAt',json_extract(t.payload_json,'$.evidence_at'),'revision',CAST(t.revision AS TEXT),'archived',t.archived_at_ms IS NOT NULL,'importedAt',t.imported_at_ms,'importedBy',t.imported_by) AS row FROM historical_tasks t JOIN historical_projects p ON p.id=t.history_project_id WHERE {visible} AND p.id=?3 AND ?4 IS NULL AND (?5='ALL' OR (?5='ARCHIVED' AND t.archived_at_ms IS NOT NULL) OR (t.archived_at_ms IS NULL AND (?5 IS NULL OR ?5=t.external_status))) AND (?6 IS NULL OR instr(lower(json_extract(t.payload_json,'$.title')),lower(?6))>0 OR instr(lower(t.external_key),lower(?6))>0) ORDER BY t.imported_at_ms DESC,t.id"),
+            Topic::HistoryDetail=>format!("SELECT json_object('id',t.id,'label',json_extract(t.payload_json,'$.title'),'key',t.external_key,'status',t.external_status,'kind','HISTORICAL_IMPORTED','payload',json(t.payload_json),'revision',CAST(t.revision AS TEXT),'archived',t.archived_at_ms IS NOT NULL,'importedAt',t.imported_at_ms,'importedBy',t.imported_by,'batch',t.batch_id,'canArchive',(?2 AND ((p.linked_project_id IS NULL AND (p.owner_principal_id=?1 OR p.created_by=?1)) OR (p.linked_project_id IS NOT NULL AND EXISTS(SELECT 1 FROM project_members a WHERE a.project_id=p.linked_project_id AND a.principal_id=?1 AND a.role='OWNER' AND a.revoked_at_ms IS NULL)))),'archiveEvents',json(coalesce((SELECT json_group_array(json_object('operation',a.operation_id,'actor',a.actor_id,'at',a.created_at_ms,'reason',a.reason,'archived',a.archived,'revision',a.revision)) FROM (SELECT * FROM historical_archive_events e WHERE e.task_id=t.id ORDER BY revision DESC LIMIT 32) a),'[]'))) AS row FROM historical_tasks t JOIN historical_projects p ON p.id=t.history_project_id WHERE {visible} AND p.id=?3 AND t.id=?4 AND ?5 IS NULL AND ?6 IS NULL"),
+            _=>return Err(ControlError{code:ErrorCode::InvalidArgument,message:"Unsupported history observation.".into(),retryable:false,details:Default::default()})
+        };
+        let n = i64::from(q.limit);
+        let offset = n * i64::from(q.page);
+        let rows: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ?7 OFFSET ?8"))
+                .bind(actor)
+                .bind(admin)
+                .bind(&q.project)
+                .bind(&q.requirement)
+                .bind(&q.status)
+                .bind(&q.keyword)
+                .bind(n)
+                .bind(offset)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(storage)?;
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+            .bind(actor)
+            .bind(admin)
+            .bind(&q.project)
+            .bind(&q.requirement)
+            .bind(&q.status)
+            .bind(&q.keyword)
+            .fetch_one(&mut *self.tx)
+            .await
+            .map_err(storage)?;
+        let rows = rows
+            .into_iter()
+            .map(|s| {
+                serde_json::from_str(&s).map_err(|_| ControlError {
+                    code: ErrorCode::InternalError,
+                    message: "Invalid persisted history.".into(),
+                    retryable: false,
+                    details: Default::default(),
+                })
+            })
+            .collect::<ControlResult<Vec<_>>>()?;
+        Ok(ObservationPage {
+            rows,
+            meta: json!({"total":count,"history":true}),
+        })
+    }
+
+    async fn native_admin_current(
+        &mut self,
+        principal: &str,
+        issuer: &str,
+    ) -> ControlResult<Option<bool>> {
+        let state:Option<Option<bool>>=sqlx::query_scalar("SELECT CASE WHEN p.issuer=? THEN EXISTS(SELECT 1 FROM identity_accounts a WHERE a.principal_id=p.id AND a.enabled=1 AND a.is_admin=1 AND a.restore_locked=0) ELSE NULL END FROM principals p WHERE p.id=? AND p.kind='HUMAN' AND p.enabled=1").bind(issuer).bind(principal).fetch_optional(&mut *self.tx).await.map_err(storage)?;
+        Ok(state.flatten())
+    }
+
+    async fn web_principal_disable_allowed(
+        &mut self,
+        administrator: &str,
+        target: &str,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN') AND EXISTS(SELECT 1 FROM principals p WHERE p.id=? AND p.kind IN ('HUMAN','EXECUTOR') AND p.enabled=1) AND NOT EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM project_members n JOIN principals u ON u.id=n.principal_id JOIN identity_accounts oa ON oa.principal_id=u.id AND oa.enabled=1 AND oa.restore_locked=0 WHERE n.project_id=m.project_id AND n.role='OWNER' AND n.revoked_at_ms IS NULL AND u.enabled=1 AND u.kind='HUMAN' AND u.id<>?)) AND NOT EXISTS(SELECT 1 FROM identity_accounts a WHERE a.principal_id=? AND a.is_admin=1 AND a.enabled=1 AND NOT EXISTS(SELECT 1 FROM identity_accounts n JOIN principals p ON p.id=n.principal_id WHERE n.is_admin=1 AND n.enabled=1 AND n.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND n.principal_id<>?))").bind(administrator).bind(target).bind(target).bind(target).bind(target).bind(target).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn web_principal_disable(&mut self, target: &str, now: i64) -> ControlResult<bool> {
+        let n=sqlx::query("UPDATE principals SET enabled=0 WHERE id=? AND enabled=1 AND kind IN ('HUMAN','EXECUTOR')").bind(target).execute(&mut *self.tx).await.map_err(storage)?.rows_affected();
+        if n != 1 {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE identity_accounts SET enabled=0 WHERE principal_id=?")
+            .bind(target)
+            .execute(&mut *self.tx)
+            .await
+            .map_err(storage)?;
+        sqlx::query("UPDATE mcp_clients SET revoked_sec=?,receipt_digest=NULL,receipt_expires_sec=NULL WHERE invitation_id IN(SELECT id FROM mcp_invitations WHERE actor_id=? OR grantor_id=?) AND revoked_sec IS NULL")
+        .bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE mcp_invitations SET revoked_sec=? WHERE (actor_id=? OR grantor_id=?) AND revoked_sec IS NULL").bind(now/1000).bind(target).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("UPDATE identity_web_invites SET revoked_sec=? WHERE invited_by=? AND revoked_sec IS NULL AND consumed_sec IS NULL").bind(now/1000).bind(target).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(true)
+    }
+    async fn web_project_rename(
+        &mut self,
+        p: &str,
+        name: &str,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE projects SET name=?,revision=revision+1,updated_at_ms=? WHERE id=? AND revision=?").bind(name).bind(now).bind(p).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn requirement_archived(&mut self, p: &str, id: &str) -> ControlResult<bool> {
+        sqlx::query_scalar(
+            "SELECT archived_at_ms IS NOT NULL FROM requirements WHERE project_id=? AND id=?",
+        )
+        .bind(p)
+        .bind(id)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)
+    }
+    async fn web_requirement_archive(
+        &mut self,
+        p: &str,
+        id: &str,
+        actor: &str,
+        archived: bool,
+        expected: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE requirements SET archived_at_ms=?,archived_by=?,revision=revision+1,updated_at_ms=? WHERE project_id=? AND id=? AND revision=?").bind(archived.then_some(now)).bind(archived.then_some(actor)).bind(now).bind(p).bind(id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+
+    async fn workspace_phase(
+        &mut self,
+        p: &str,
+        e: &str,
+        phase: &str,
+        path: Option<&str>,
+    ) -> ControlResult<()> {
+        let row=sqlx::query("UPDATE executions SET workspace_phase=?,workspace_path=coalesce(?,workspace_path) WHERE project_id=? AND id=? AND (workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE') OR workspace_phase=?)").bind(phase).bind(path).bind(p).bind(e).bind(phase).execute(&mut *self.tx).await.map_err(storage)?;
+        if row.rows_affected() != 1 {
+            return Err(storage(sqlx::Error::RowNotFound));
+        }
+        Ok(())
+    }
+    async fn workspace_cleanup_defer(
+        &mut self,
+        p: &str,
+        id: &str,
+        observed: i64,
+        now: i64,
+    ) -> ControlResult<()> {
+        // Multiple processes can observe the same row; count each retry once.
+        let delay = 1000i64 << observed.clamp(0, 5);
+        sqlx::query("UPDATE executions SET workspace_cleanup_attempts=workspace_cleanup_attempts+1, workspace_cleanup_after_ms=?,workspace_phase=CASE WHEN workspace_cleanup_attempts>=5 THEN 'RETAINED' ELSE workspace_phase END WHERE project_id=? AND id=? AND workspace_cleanup_attempts=? AND workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING')")
+         .bind(now.saturating_add(delay)).bind(p).bind(id).bind(observed).execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn workspace_retirements(&mut self, now: i64) -> ControlResult<Vec<(String, String)>> {
+        let sql = format!("SELECT e.project_id,e.id{WORKSPACE_JOINS}{WORKSPACE_RETIREMENT} ORDER BY e.workspace_cleanup_after_ms,e.id LIMIT 32");
+        sqlx::query_as(&sql)
+            .bind(now)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(storage)
+    }
+    async fn workspace_retirement(
+        &mut self,
+        project: &str,
+        id: &str,
+        now: i64,
+    ) -> ControlResult<Option<(String, String, i64)>> {
+        let sql = format!("SELECT json_extract(r.repository_base_json,'$.repository_url'),e.work_ref,e.workspace_cleanup_attempts{WORKSPACE_JOINS}{WORKSPACE_RETIREMENT} AND e.project_id=? AND e.id=?");
+        sqlx::query_as(&sql)
+            .bind(now)
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *self.tx)
+            .await
+            .map_err(storage)
+    }
+    async fn observation_stamp(&mut self, principal: &str) -> ControlResult<(i64, i64)> {
+        sqlx::query_as("SELECT coalesce((SELECT max(seq) FROM audit_events),0)+(SELECT count(*) FROM identity_admin_events)+(SELECT count(*) FROM historical_import_batches)+(SELECT count(*) FROM historical_archive_events)+(SELECT count(*) FROM web_jwt_events),coalesce((SELECT min(min(e.lease_expires_at_ms,e.hard_deadline_ms)) FROM executions e WHERE e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>CAST(unixepoch('subsec')*1000 AS INTEGER) AND EXISTS(SELECT 1 FROM project_members m WHERE m.principal_id=? AND m.project_id=e.project_id AND m.revoked_at_ms IS NULL)),0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn observe(
+        &mut self,
+        actor: &str,
+        q: &Observation,
+        now: i64,
+    ) -> ControlResult<ObservationPage> {
+        self.observer_read(actor, q, now).await
+    }
     async fn principal_by_subject(
         &mut self,
         issuer: &str,
@@ -1058,7 +1661,7 @@ impl ControlTransaction for SqliteControlTransaction {
             co_partner_contracts::v1::RequirementStatus::Cancelled => "CANCELLED",
             co_partner_contracts::v1::RequirementStatus::Done => "DONE",
         });
-        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
+        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND r.archived_at_ms IS NULL AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
     }
     async fn versions_page(
         &mut self,
@@ -1331,6 +1934,20 @@ impl ControlTransaction for SqliteControlTransaction {
         expected: i64,
     ) -> ControlResult<bool> {
         Ok(sqlx::query("UPDATE executor_profiles SET engine=?,model_label=?,capabilities_json=?,enabled=?,revision=?,updated_at_ms=? WHERE principal_id=? AND revision=?").bind(&r.engine).bind(&r.model_label).bind(&r.capabilities_json).bind(r.enabled).bind(r.revision).bind(r.updated_at_ms).bind(&r.principal_id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn web_native_initialized(&mut self) -> ControlResult<bool> {
+        sqlx::query_scalar(
+            "SELECT consumed_sec IS NOT NULL FROM identity_web_setup WHERE singleton=1",
+        )
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(storage)
+    }
+    async fn native_login_active(&mut self, principal: &str) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals p JOIN identity_accounts a ON a.principal_id=p.id WHERE p.id=? AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0)").bind(principal).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn count_enabled_native_owners(&mut self, project: &str) -> ControlResult<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id JOIN identity_accounts a ON a.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN' AND a.enabled=1 AND a.restore_locked=0").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
     }
     async fn count_enabled_owners(&mut self, project: &str) -> ControlResult<i64> {
         sqlx::query_scalar("SELECT COUNT(*) FROM project_members m JOIN principals p ON m.principal_id=p.id WHERE m.project_id=? AND m.role='OWNER' AND m.revoked_at_ms IS NULL AND p.enabled=1 AND p.kind='HUMAN'").bind(project).fetch_one(&mut *self.tx).await.map_err(storage)
@@ -1882,8 +2499,8 @@ impl ControlTransaction for SqliteControlTransaction {
         actor: &str,
         rerun_from: Option<&str>,
     ) -> ControlResult<()> {
-        sqlx::query("INSERT INTO requirement_runs(id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,delivery_item_id,state,revision,activated_by,rerun_from_id,created_at_ms,updated_at_ms,ended_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&r.id).bind(&r.project_id).bind(&r.requirement_id).bind(r.requirement_version).bind(r.run_no).bind(r.policy_version).bind(&r.base_sha).bind(&r.delivery_item_id).bind(&r.state).bind(r.revision).bind(actor).bind(rerun_from).bind(r.created_at_ms).bind(r.created_at_ms).bind(r.ended_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+        sqlx::query("INSERT INTO requirement_runs(id,project_id,requirement_id,requirement_version,run_no,policy_version,base_sha,delivery_item_id,state,revision,activated_by,rerun_from_id,created_at_ms,updated_at_ms,ended_at_ms,repository_base_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&r.id).bind(&r.project_id).bind(&r.requirement_id).bind(r.requirement_version).bind(r.run_no).bind(r.policy_version).bind(&r.base_sha).bind(&r.delivery_item_id).bind(&r.state).bind(r.revision).bind(actor).bind(rerun_from).bind(r.created_at_ms).bind(r.created_at_ms).bind(r.ended_at_ms).bind(&r.repository_base_json).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
     async fn insert_plan_item(&mut self, item: &WorkItem, now: i64) -> ControlResult<()> {
@@ -1901,9 +2518,9 @@ impl ControlTransaction for SqliteControlTransaction {
                 details: Default::default(),
             })
         };
-        sqlx::query("INSERT INTO work_items(id,project_id,run_id,plan_key,role,title,instructions,criterion_ids_json,allowed_paths_json,required_capabilities_json,resource_keys_json,priority,phase,state,revision,available_at_ms,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'DEVELOP','QUEUED',1,?,?,?)")
+        sqlx::query("INSERT INTO work_items(id,project_id,run_id,plan_key,role,title,instructions,criterion_ids_json,allowed_paths_json,required_capabilities_json,phase_required_capabilities_json,resource_keys_json,priority,phase,state,revision,available_at_ms,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'DEVELOP','QUEUED',1,?,?,?)")
             .bind(&item.id).bind(&item.project_id).bind(&item.run_id).bind(&item.plan_key).bind(role).bind(&item.title).bind(&item.instructions)
-            .bind(encode(&item.criterion_ids)?).bind(encode(&item.allowed_paths)?).bind(encode(&item.required_capabilities)?).bind(encode(&item.resource_keys)?)
+            .bind(encode(&item.criterion_ids)?).bind(encode(&item.allowed_paths)?).bind(encode(&item.required_capabilities)?).bind(item.phase_required_capabilities.as_ref().map(serde_json::to_string).transpose().map_err(|_| internal_storage_encoding())?).bind(encode(&item.resource_keys)?)
             .bind(i64::from(item.priority)).bind(now).bind(now).bind(now).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
@@ -1925,10 +2542,10 @@ impl ControlTransaction for SqliteControlTransaction {
         Ok(())
     }
     async fn insert_version(&mut self, r: &VersionRow) -> ControlResult<()> {
-        sqlx::query("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms,repository_base_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&r.project_id).bind(&r.requirement_id).bind(r.version).bind(&r.title).bind(&r.body_markdown)
             .bind(&r.acceptance_json).bind(&r.references_json).bind(r.priority).bind(&r.content_sha256)
-            .bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
+            .bind(&r.created_by).bind(r.created_at_ms).bind(&r.repository_base_json).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
     async fn replace_requirement_head(
@@ -2002,6 +2619,10 @@ impl ControlTransaction for SqliteControlTransaction {
         })
     }
     async fn commit(self: Box<Self>) -> ControlResult<()> {
-        self.tx.commit().await.map_err(storage)
+        self.tx.commit().await.map_err(storage)?;
+        if let Some(wake) = self.after_commit {
+            wake.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        Ok(())
     }
 }

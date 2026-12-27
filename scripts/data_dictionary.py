@@ -13,6 +13,27 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "web_jwt_signing":"独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。",
+    "web_jwt_sessions":"浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。",
+    "web_jwt_events":"浏览器会话新增、撤销、密钥轮换的独立追加审计。",
+    "historical_import_previews":"外部历史补录预览：真实管理员、批次、内容和计划短时绑定。",
+    "historical_import_batches":"真实历史补录批次：不可变请求及响应摘要。",
+    "historical_projects":"独立历史项目元数据：无关联则不具运行权限。",
+    "historical_tasks":"外部历史事实：永不创建虚假执行状态。",
+    "historical_archive_events":"外部历史归档恢复追加审计。",
+
+    "oauth_web_receipts":"授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。",
+    "oauth_web_setup":"一次性Web初始化授权：本机可信操作员签发、消费后永久关闭、持久限速。",
+    "oauth_web_invites":"人类独立登记邀请：真实管理员签发，本人设置密码，短时可撤销。",
+    "oauth_account_rate":"原生OAuth：账号摘要对应的短期限速窗口。",
+    "oauth_configuration":"原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。",
+    "oauth_accounts":"原生OAuth：真人登录名及Argon2id口令摘要，独立角色绑定。",
+    "oauth_clients":"原生OAuth：独立预登记客户端与授权者、执行主体关系。",
+    "oauth_pending":"原生OAuth：有界、一次性短期授权交互记录。",
+    "oauth_grants":"原生OAuth：按客户端/授权人/资源隔离的授权家族。",
+    "oauth_tokens":"原生OAuth：授权码与不透明令牌的不可逆摘要、消费和有效期。",
+    "oauth_login_rate":"原生OAuth：有界持久登录速率保护（singleton 固定1，限速窗口，无签名密钥）。",
+    "oauth_admin_events":"原生OAuth：管理员操作、授权与撤销审计，不含秘密。",
     "resource_registry":"全局共享资源注册配置代际及规范摘要；所有数据库事务比对启动配置，旧实例不得继续授权。",
     "cursor_signing": "服务端分页签名配置：单实例本地私有数据库仅保存不可公开的游标签名密钥。",
     "principals": "认证主体：由可信认证环境预配，不存储凭据或密码。",
@@ -43,6 +64,58 @@ TABLE = {
     "audit_events": "追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。",
 }
 FIELD = {
+    "batch_id":"真实补录批次UUID，不是运行轮次。",
+    "plan_digest":"实际预览计划和匹配状态SHA256。",
+    "consumed_at_ms":"预览实际确认UTC毫秒时间。",
+    "expires_at_ms":"实际到期UTC毫秒时间。",
+    "external_key":"外部事实稳定键，不可重复覆盖。",
+    "owner_principal_id":"实际明确选择且可登录的真人UUID。",
+    "linked_project_id":"明确关联真实项目UUID；空为独立不可执行。",
+    "linked_batch_id":"实际明确建立关联的真实补录批次UUID。",
+    "imported_at_ms":"真实补录时间，不表示外部完成。",
+    "imported_by":"实际确认补录的管理员UUID。",
+    "history_project_id":"独立历史项目UUID。",
+    "external_status":"明确外部证据状态，绝非本系统执行DONE。",
+    "task_id":"独立历史任务UUID，不可领取。",
+    "archived":"历史归档状态，不抹除事实。",
+
+    "credential_revision":"每次真实凭据换入的正整数代次。",
+    "credential_checkpoint":"非秘密随机审计检查点，灾备时比对独立可信最新凭据代次，NULL表示未登记。",
+    "restore_locked":"备份恢复先锁定原生登录；禁止用旧备份秘密自动复活。",
+    "recovery_digest":"本人才持有的一次性高熵恢复凭据的SHA-256摘要；NULL表示尚未本人登记。",
+    "login_digest":"用于限速的登录名摘要，不存放原始输入。",
+    "login_name":"明确登记的本地登录名。",
+    "password_phc":"Argon2id加盐口令摘要，禁止回显。",
+    "is_admin":"是否由本机明确登记为独立全局管理员，不继承项目角色。",
+    "client_id":"预登记OAuth客户端唯一标识。",
+    "redirect_uri":"精确核准回调 URI。",
+    "grantor_id":"实际登录并授权的本地真人主体。",
+    "actor_id":"受限执行主体UUID。",
+    "secret_digest":"高熵客户端秘密的SHA256摘要。",
+    "client_type":"客户端类型及可用授权方式。",
+    "request_digest":"授权页面绑定随机值摘要。",
+    "csrf_digest":"跨站伪造防护一次性随机值摘要。",
+    "resource":"精确受保护资源 URI。",
+    "oauth_scope":"核准 OAuth 权限范围。",
+    "oauth_state":"客户端发起授权的关联参数。",
+    "pkce_challenge":"S256 PKCE公开挑战。",
+    "expires_sec":"UTC epoch秒过期时间。",
+    "created_sec":"UTC epoch秒创建时间。",
+    "revoked_sec":"UTC epoch秒撤销时间。",
+    "consumed_sec":"UTC epoch秒首次消费时间。",
+    "grant_id":"一次独立授权家族不透明标识。",
+    "token_digest":"令牌的SHA256单向摘要。",
+    "token_kind":"授权码、访问或刷新令牌类型。",
+    "window_sec":"登录限流UTC epoch秒窗口。",
+    "attempt_count":"当前窗口尝试数。",
+    "event_name":"仅记录明确操作类型。",
+    "singleton":"固定为1的单行约束。",
+    "workspace_cleanup_attempts":"结束执行的工作区清理临时故障计数，至多六次；超过后交人工检查。",
+    "workspace_cleanup_after_ms":"下一次允许清理的毫秒时间；幂等 CAS 与指数退避避免热循环。",
+    "workspace_phase":"受管 Git 工作区状态：等待创建、已就绪、安全回收、保留待人工检查；历史执行为空。",
+    "workspace_path":"服务端生成的实际执行路径，不接收客户端输入；清理后仅为审计历史。",
+    "repository_base_json":"需求版本所选择、运行激活时冻结的受信仓库和完整分支；NULL 使用原项目默认。",
+    "phase_required_capabilities_json":"只读冻结阶段能力矩阵，包含 DEVELOP、VALIDATE、REVIEW、DELIVER；NULL 表示沿用原通用清单。",
     "generation":"受信部署配置代际，正整数且严格单调逐代CAS。",
     "registry_digest":"规范全局资源注册及项目授权列表SHA256摘要，64位小写十六进制。",
     "singleton": "单例常量 1；保证同一数据库所有进程使用相同签名密钥。",
@@ -187,6 +260,14 @@ TIME = {
     "purge_after_ms":"幂等回执允许清理", "occurred_at_ms":"审计事实发生",
 }
 ENUM = {
+    "COMPLETED":"外部已完成，非本系统DONE",
+    "CANDIDATE_DELIVERED":"候选已交付，非正式上线",
+    "DEVICE_UNVERIFIED":"设备尚未实际验收",
+    "PARTIAL":"外部部分完成",
+
+    "HUMAN_CONSOLE":"本人预登记的本地控制台客户端，不供代理共享。",
+"WORKBENCH":"内置真人工作台","PUBLIC":"公开客户端","CONFIDENTIAL":"机密授权码客户端","SERVICE":"机密服务客户端","CODE":"一次性授权码","ACCESS":"短期访问令牌","REFRESH":"旋转刷新令牌",
+    "RETIRED":"工作区已安全回收（保留 Git 引用）","RETAINED":"有未保存文件或归属不能核实，已保留待人工复核",
     "CONFLICT":"同一权威版本出现矛盾结论，禁止通过门禁",
     "HUMAN":"人工认证主体", "EXECUTOR":"执行器主体", "SCHEDULER":"调度主体", "SYSTEM":"系统服务主体",
     "OWNER":"项目所有者", "EDITOR":"需求维护者", "DISPATCHER":"调度协调者",
@@ -216,6 +297,18 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "ix_web_session_principal":"浏览器本人会话、到期及撤销的有限分页。",
+    "ix_historical_preview_actor":"真实管理员的有界预览与到期。",
+    "ix_historical_tasks_project_status":"历史项目、外部状态及归档分页。",
+
+    "uq_oauth_pending_invite_login":"每个登录名同一时刻只有一条未消费未撤销的邀请。",
+    "uq_oauth_live_client_actor":"每个主体仅有一个有效独立客户端；撤销后仅允许新ID重新登记。",
+    "ix_oauth_pending_expiry":"查找过期授权交互。",
+    "ix_oauth_grants_expiry":"查找绝对到期授权家族。",
+    "ix_oauth_grants_actor":"限制同客户端主体活动授权数量。",
+    "ix_oauth_tokens_grant":"核对授权家族下令牌。",
+    "idx_execution_worktree_next_cleanup": "按退避截止时刻索引已结束执行的待清理工作区，公平分页，不扫描活跃租约",
+    "idx_execution_worktree_retirement":"按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。",
     "ix_project_page":"项目全局稳定创建时间与标识分页",
     "ix_principal_page":"认证主体创建时间与标识分页",
     "ix_requirement_page":"需求按项目与创建时间稳定分页",
@@ -256,7 +349,43 @@ INDEX = {
     "ix_audit_project_seq":"按项目全局序号增量审计",
     "ix_audit_aggregate":"按聚合读取其审计历史",
 }
+# Historical migration names remain only to annotate the independent design chain.
+for _suffix in ("accounts","configuration","admin_events","login_rate","account_rate","web_setup","web_invites","web_receipts"):
+    TABLE["identity_"+_suffix]=TABLE["oauth_"+_suffix].replace("原生OAuth：","本地身份：")
+TABLE.update({"mcp_invitations":"机器登记邀请：授权者绑定接入主体及权限上限，单次领取。","mcp_clients":"已登记客户端：所属邀请及独立停用状态。","mcp_access_keys":"客户端访问密钥：仅存高熵随机密钥摘要，不可导出。"})
+INDEX.update({"uq_identity_pending_invite_login":"每个真人登录名最多一个待领取邀请","ix_mcp_invitation_time":"分页查询最近邀请","ix_mcp_keys_client":"按客户端列出访问密钥"})
 def meaning(name, field):
+    if name == "identity_admin_events":
+        details = {"key_id":"密钥变更后的公开UUID（撤销或删除时指被操作的密钥）；不含秘密或摘要。", "previous_key_id":"轮换前密钥的公开UUID；非轮换事件为空。", "client_id":"事件所涉及客户端的公开标识符；密钥事件记录已登记客户端，不以密钥ID冒充。", "principal_id":"实际通过认证的管理员或邀请/回执绑定的执行主体UUID；非身份事件可为空。"}
+        if field in details: return details[field]
+    if name.startswith("mcp_"):
+        m={"id":"服务端生成的公开标识符，不是授权凭据。","client_id":"密钥所属的已登记客户端。","digest":"随机秘密的单向摘要；不保存明文。","actor_id":"管理员指定的现有执行者。","grantor_id":"签发邀请的人类管理员。","read_only":"为1时禁止此客户端执行写入工具。","name":"客户端展示名称。","version":"客户端自行声明的版本，不参与鉴权。","invitation_id":"完成登记时消费的唯一邀请。","receipt_digest":"仅限领取首个密钥的短时回执摘要。","receipt_expires_sec":"领取回执失效的UTC秒数。","last_used_sec":"最后一次使用的UTC秒数，精度为一分钟。","label":"用户指定的密钥名称。"}
+        if field in m:return m[field]
+
+    if name.startswith("web_jwt_"):
+        special = {
+            "singleton":"固定1，唯一当前Web签发密钥。",
+            "key_id":"Web JWT 签发密钥唯一随机版本；不是密钥本身。",
+            "signing_key":"本机独立256位密码学随机签发密钥，私有库保护且不得输出或作为 OAuth 令牌。",
+            "created_sec":"真实创建时刻UTC epoch 秒。",
+            "expires_sec":"Web JWT 固定七日绝对到期UTC epoch 秒。",
+            "jti_digest":"独立随机 jti 的 SHA256 摘要，绑定会话与黑名单。",
+            "csrf_digest":"同源写入CSRF随机证明SHA256摘要，非身份凭据。",
+            "is_admin":"会话签发时的管理员状态，必须与当前真人状态一致。",
+            "revoked_sec":"真实撤销UTC epoch秒；保留至绝对有效期。",
+            "revoke_reason":"服务端限定撤销原因；不含凭据。",
+            "target_id":"此次审计涉及的真人主体UUID，允许全局轮换为NULL。",
+            "session_id":"公开可撤销会话 UUID，非 JWT 或 jti。",
+        }
+        if field in special: return special[field]
+
+    if name.startswith("historical_"):
+        if field=="request_digest": return "规范外部历史请求SHA256，绑定预览、确认与幂等。"
+        if name=="historical_tasks" and field=="payload_json": return "不可变外部证据JSON，保留来源、提交、CI与有据时间。"
+        if name=="historical_projects" and field=="repository_url": return "历史仓库URL元数据，绝不构成可访问Git目录的信任。"
+
+    specific={"operation_id":"客户端幂等意图ID，不含秘密。","ticket_digest":"高熵一次性授权的SHA256摘要，不存原值。","invited_by":"真实签发邀请的人类管理员主体UUID。","archived_at_ms":"逻辑归档时间，空为活跃；永不抹除历史。","archived_by":"执行归档的真实授权主体UUID。"}
+    if field in specific: return specific[field]
     if field in TIME:
         return TIME[field] + "时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。"
     if name=="resource_registry" and field=="singleton":
@@ -288,7 +417,7 @@ def annotate(source):
             seen_indexes.add(m[1])
             lines.append("-- 字典：" + INDEX[m[1]])
         lines.append(line)
-    assert seen_tables == set(TABLE), "table dictionary coverage"
+    assert seen_tables == {n for n in TABLE if not n.startswith("identity_")}, "table dictionary coverage"
     assert seen_indexes == set(INDEX), "index dictionary coverage"
     return "\n".join(lines).rstrip() + "\n"
 
@@ -297,14 +426,16 @@ def render(source):
         conn = sqlite3.connect(Path(tmp) / "dictionary.db")
         conn.executescript(source)
         lines = ["# Co-Partner SQLite 数据字典（中文）", "",
-                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间均为 epoch 毫秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
-        for name, desc in TABLE.items():
+                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；身份授权模块明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
+        for name, desc in ((n,d) for n,d in TABLE.items() if not n.startswith("oauth_")):
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
             lines += [f"## `{name}`", "", desc, "",
                       "| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |",
                       "|---|---|---|---|---|---|"]
             for _, field, typ, required, default, pk in conn.execute(f"PRAGMA table_info({name})"):
                 info = meaning(name, field)
+                if field=="singleton" and name=="identity_configuration": info="固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。"
+                if field=="singleton" and name=="identity_login_rate": info="固定1，持久全局登录限速窗口；不含签名密钥。"
                 matched = re.search(rf"\b{field}\s+IN\s*\((('[^']+'\s*,?\s*)+)\)", sql)
                 if matched:
                     values = re.findall(r"'([^']+)'", matched[1])

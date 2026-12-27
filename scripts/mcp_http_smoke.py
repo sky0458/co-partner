@@ -1,176 +1,330 @@
-"""Actual standard Streamable HTTP + cryptographic access token verification.
-Test-only local issuer with generated RSA keys; no production IdP or external TLS access.
+"""Actual Streamable HTTP protocol, business permissions and slow-request gate.
+
+Disposable fixture created through real administrator/login/invitation APIs, with
+a local TLS proxy. No deployed identity, network service or repository is used.
 """
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import argparse
-import base64
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+from pathlib import Path
 import re
+import secrets
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
-import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
-from mcp_stdio_smoke import ADMIN, OWNER, STRANGER, key, policy
+import uuid
 
-ISSUER="https://issuer.example.invalid"
-RESOURCE="https://co-partner.example.invalid/mcp"
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+import pexpect
+
+from loopback_tls_bridge import start as tls_start
+from mcp_stdio_smoke import key, policy
+from web_admin_e2e import port as free_port, web_login
 
 
-def b64int(n):
-    return base64.urlsafe_b64encode(n.to_bytes((n.bit_length()+7)//8,"big")).decode().rstrip("=")
+def fixture_account(binary, db, env, login, admin):
+    """CLI entry uses the actual operator's enrollment, not direct DB seeding."""
+    password = secrets.token_urlsafe(28)
+    command = "account-enroll-admin" if admin else "account-enroll-human"
+    p = pexpect.spawn(binary, [command, db, login, login], env=env, encoding="utf-8", timeout=45)
+    try:
+        p.expect_exact("Type exactly ENROLL "+login+" to confirm the inspected local action.")
+        p.sendline("ENROLL "+login)
+        p.expect_exact("New account password (minimum 14 characters): ")
+        p.sendline(password)
+        p.expect_exact("Repeat new account password: ")
+        p.sendline(password)
+        p.expect(pexpect.EOF)
+        ident = re.search(r"Principal UUID: ([0-9a-f-]{36})", p.before)[1]
+        p.close()
+        assert p.exitstatus == 0, "isolated enrollment failed"
+        return ident, password
+    finally:
+        if p.isalive():
+            p.terminate(force=True)
 
 
 def main():
-    parser=argparse.ArgumentParser()
+    parser = argparse.ArgumentParser()
     parser.add_argument("binary")
-    args=parser.parse_args()
-    binary=str(Path(args.binary).resolve())
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
     with tempfile.TemporaryDirectory(prefix="co-partner-http-") as tmp:
-        db=str(Path(tmp)/"http.db")
-        private=rsa.generate_private_key(public_exponent=65537,key_size=2048)
-        wrong_key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
-        public=private.public_key().public_numbers()
-        jwks=Path(tmp)/"public-jwks.json"
-        jwks.write_text(json.dumps({"keys":[{"kid":"fixture-key","kty":"RSA","alg":"RS256","use":"sig","n":b64int(public.n),"e":b64int(public.e)}]}))
-        jwks.chmod(0o600)
-        env={**os.environ,"CO_PARTNER_LOCAL_OPERATOR":"1"}
-        for ident,sub in ((ADMIN,"admin"),(OWNER,"owner"),(STRANGER,"stranger")):
-            subprocess.run([binary,"provision-human",db,ident,ISSUER,sub,sub],env=env,check=True,capture_output=True)
-        server=subprocess.Popen([binary,"serve-http",db],env={**env,"CO_PARTNER_HTTP_ENABLED":"1","CO_PARTNER_HTTP_BIND":"127.0.0.1:0","CO_PARTNER_OAUTH_ISSUER":ISSUER,"CO_PARTNER_OAUTH_RESOURCE":RESOURCE,"CO_PARTNER_OAUTH_JWKS_FILE":str(jwks),"CO_PARTNER_OAUTH_ADMIN_SUBJECTS":"admin"},stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        root = Path(tmp)
+        db = str(root/"http.db")
+        outer = free_port()
+        origin = f"https://127.0.0.1:{outer}"
+        host = f"127.0.0.1:{outer}"
+        repo = root/"repo"
+        repo.mkdir(mode=0o700)
+        repo_url = "https://example.invalid/co-partner-http-fixture"
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, text=True).strip()
+        git("init", "-b", "main")
+        git("remote", "add", "origin", repo_url)
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "base")
+        workspaces = root/"workspaces"
+        workspaces.mkdir(mode=0o700)
+        registry = root/"trusted-git.json"
+        registry.write_text(json.dumps([{"repository_url":repo_url,"checkout":str(repo),"workspace_root":str(workspaces),"projects":[str(uuid.uuid4())]}]))
+        registry.chmod(0o600)
+        # Only API entry points are under test here. Actual UI/browser assets are
+        # independently tested by observation, Web admin and history gates.
+        assets = root/"assets"
+        assets.mkdir()
+        (assets/"index.html").write_text("<!doctype html><title>HTTP qualification fixture</title>")
+        env = {**os.environ, "CO_PARTNER_LOCAL_OPERATOR":"1",
+               "CO_PARTNER_ORIGIN":origin,"CO_PARTNER_HTTP_ENABLED":"1",
+               "CO_PARTNER_HTTP_BIND":"127.0.0.1:0",
+               "CO_PARTNER_GIT_REGISTRY":str(registry),
+               "CO_PARTNER_WORKBENCH_ASSETS":str(assets),
+               "TOKIO_WORKER_THREADS":"2"}
+        env.pop("CO_PARTNER_TRUSTED_GIT_URL",None)
+        env.pop("CO_PARTNER_TRUSTED_GIT_CHECKOUT",None)
+        p = pexpect.spawn(binary, ["account-init",db], env=env, encoding="utf-8", timeout=30)
         try:
-            line=server.stderr.readline()
-            match=re.search(r"listening at 127\.0\.0\.1:(\d+)",line)
-            assert match,line
-            port=int(match.group(1))
-            now=int(time.time())
-            def token(sub="owner",scope="co-partner:mcp",signer=private,typ="at+jwt",kid="fixture-key",**override):
-                claims={"iss":ISSUER,"aud":RESOURCE,"sub":sub,"iat":now,"exp":now+300,"scope":scope,**override}
-                return jwt.encode(claims,signer,algorithm="RS256",headers={"kid":kid,"typ":typ})
-            admin=token("admin","co-partner:mcp co-partner:admin")
-            owner=token("owner")
-            stranger=token("stranger")
-            def request_http(method,path,body=None,bearer=None,extra=None):
-                headers={"Accept":"application/json, text/event-stream","MCP-Protocol-Version":"2025-11-25"}
-                if body is not None:headers["Content-Type"]="application/json"
-                if bearer:headers["Authorization"]="Bearer "+bearer
-                headers.update(extra or {})
-                con=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
-                try:
-                    con.request(method,path,body=json.dumps(body).encode() if body is not None else None,headers=headers)
-                    r=con.getresponse()
-                    data=r.read()
-                    return r.status,dict(r.getheaders()),data
-                finally: con.close()
-            def rpc(method,params=None,bearer=owner,request_id=1):
-                msg={"jsonrpc":"2.0","id":request_id,"method":method}
-                if params is not None:msg["params"]=params
-                for _ in range(5):
-                    status,headers,data=request_http("POST","/mcp",msg,bearer)
-                    if status!=429:break
-                    time.sleep(.1)
-                assert status==200,(status,data[:300])
-                assert not any(k.lower()=="mcp-session-id" for k in headers),headers
-                if "text/event-stream" in headers.get("content-type",headers.get("Content-Type","")):
-                    data=next(line[6:] for line in data.decode().splitlines() if line.startswith("data: ")).encode()
-                return json.loads(data)
-            def tool(name,params,bearer=owner):
-                response=rpc("tools/call",{"name":name,"arguments":params},bearer)
-                assert "result" in response,response
-                result=response["result"]["structuredContent"]
-                assert response["result"]["isError"]!=result["ok"]
-                return result
-            status,_,data=request_http("GET","/.well-known/oauth-protected-resource/mcp")
-            assert status==200 and json.loads(data)["resource"]==RESOURCE
-            assert json.loads(data)["authorization_servers"]==[ISSUER]
-            body={"jsonrpc":"2.0","id":1,"method":"tools/list"}
-            status,headers,_=request_http("POST","/mcp",body)
-            assert status==401 and "resource_metadata" in headers.get("www-authenticate",headers.get("WWW-Authenticate",""))
-            invalid={
-                "signature":token(signer=wrong_key),
-                "audience":token(aud="https://other.invalid/mcp"),
-                "multiple_audiences":token(aud=[RESOURCE,"https://other.invalid"]),
-                "issuer":token(iss="https://other.invalid"),
-                "expired":token(exp=now-1),
-                "future_nbf":token(nbf=now+300),
-                "future_iat":token(iat=now+120),
-                "wrong_type":token(typ="JWT"),
-                "unknown_kid":token(kid="missing"),
-                "unknown_subject":token(sub="unknown"),
-            }
-            for case,bad in invalid.items():
-                if case=="future_iat":
-                    # Cross a wall-clock second deliberately; now+1 would become
-                    # a valid issuance timestamp before the actual HTTP request.
-                    time.sleep(1.1)
-                status=request_http("POST","/mcp",body,bad)[0]
-                assert status==401,(case,status)
-            # A token issued at or before the server's current second is valid.
-            # Do not extend the future-iat clock skew to satisfy the test fixture.
-            assert request_http("POST","/mcp",body,token(iat=int(time.time())))[0]==200
-            assert request_http("POST","/mcp",body,token(scope="other"))[0]==403
-            assert request_http("POST","/mcp",body,owner,{"Origin":"https://evil.example.invalid"})[0] in (400,403)
-            assert request_http("POST","/mcp",body,owner,{"Host":"evil.example.invalid"})[0] in (400,403,421)
-            initialize=rpc("initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"independent-http-client","version":"1"}})
-            assert initialize["result"]["serverInfo"]["name"]=="co-partner" and initialize["result"]["protocolVersion"]=="2025-11-25",initialize
-            assert len(rpc("tools/list")["result"]["tools"])==41
-            registration={"idempotency_key":key(1),"slug":"http-fixture","name":"HTTP fixture","repository_url":"https://example.invalid/repo","target_ref":"refs/heads/main","owner_principal_id":OWNER,"policy":policy()}
-            assert tool("co_partner_project_register",registration,token("stranger","co-partner:mcp co-partner:admin"))["error"]["code"]=="FORBIDDEN"
-            registered=tool("co_partner_project_register",registration,admin)
-            assert registered["ok"],registered
-            project=registered["result"]["project"]["id"]
-            assert tool("co_partner_project_register",registration,admin)==registered
-            assert tool("co_partner_project_get",{"project_id":project},owner)["ok"]
-            assert tool("co_partner_project_get",{"project_id":project},stranger)["error"]["code"]=="NOT_FOUND"
-            assert tool("co_partner_project_get",{"project_id":project,"actor_id":OWNER},stranger)["error"]["code"]=="INVALID_ARGUMENT"
-            assert tool("co_partner_project_get",{"project_id":project},admin)["error"]["code"]=="NOT_FOUND"
-            with ThreadPoolExecutor(max_workers=16) as pool:
-                results=list(pool.map(lambda i:tool("co_partner_project_get",{"project_id":project},owner if i%2==0 else stranger),range(32)))
-            assert all(r["ok"]==(i%2==0) and (r["ok"] or r["error"]["code"]=="NOT_FOUND") for i,r in enumerate(results))
-            # Eight partial authenticated requests hold the per-subject permit; the
-            # ninth is rejected with 429 while an independent subject still gets service.
-            import socket
-            slow=[]
-            try:
-                for _ in range(8):
-                    sock=socket.create_connection(("127.0.0.1",port),timeout=3)
-                    slow.append(sock)
-                    header=f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {owner}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: 1000\r\n\r\n{{"
-                    sock.sendall(header.encode())
-                time.sleep(.4)
-                assert request_http("POST","/mcp",body,owner)[0]==429
-                assert tool("co_partner_project_get",{"project_id":project},stranger)["error"]["code"]=="NOT_FOUND"
-            finally:
-                for sock in slow:sock.close()
-            assert tool("co_partner_project_get",{"project_id":project},owner)["ok"]
-            # A JWT valid at header arrival but expired before complete body must not
-            # start any mutation; verify content remains absent via a different current token.
-            short=token("owner",exp=int(time.time())+2)
-            slow_payload=json.dumps({"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"co_partner_requirement_create","arguments":{"project_id":project,"idempotency_key":key(55),"external_ref":"must-not-create","title":"expiry test","body_markdown":"fixture","acceptance_criteria":[]}}}).encode()
-            sock=socket.create_connection(("127.0.0.1",port),timeout=5)
-            try:
-                headers=f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {short}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {len(slow_payload)}\r\n\r\n"
-                sock.sendall(headers.encode()+slow_payload[:5])
-                time.sleep(2.2)
-                try: sock.sendall(slow_payload[5:])
-                except (BrokenPipeError,ConnectionResetError): pass
-                result=sock.recv(4096)
-                assert b"408" in result or b"401" in result or not result,result[:100]
-            finally:sock.close()
-            absent=tool("co_partner_requirement_list",{"project_id":project,"external_ref":"must-not-create"},owner)
-            assert absent["ok"] and absent["result"]["items"]==[],absent
-            oversized={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":"x"*1_100_000}}}
-            assert request_http("POST","/mcp",oversized,owner)[0] in (400,413)
-            print("Actual loopback Streamable HTTP: RSA access-token signature/type/issuer/audience/expiry/nbf/scope/subject validation; resource discovery; native initialize+41 tools/list; persistent admin and member boundaries; 32 HTTP requests via 16 parallel workers; Origin/Host/body-size rejection.")
+            p.expect_exact("Type exactly INITIALIZE LOCAL IDENTITY to confirm the inspected local action.")
+            p.sendline("INITIALIZE LOCAL IDENTITY")
+            p.expect(pexpect.EOF)
+            p.close()
+            assert p.exitstatus == 0
         finally:
+            if p.isalive():
+                p.terminate(force=True)
+        _admin_id, admin_password = fixture_account(binary,db,env,"smokeadmin",True)
+        owner_id, owner_password = fixture_account(binary,db,env,"smokeowner",False)
+        cert, priv = root/"ca.pem", root/"tls.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1","-keyout",str(priv),"-out",str(cert)],check=True,capture_output=True)
+        tls = ssl.create_default_context(cafile=str(cert))
+        server = subprocess.Popen([binary,"serve-http",db],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+        bridge = None
+        credentials = [admin_password,owner_password]
+        try:
+            match = re.search(r"listening at 127\.0\.0\.1:(\d+)",server.stderr.readline())
+            assert match, "fixture server failed to start"
+            port = int(match.group(1))
+            bridge = tls_start(port,outer,cert,priv)
+            with httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=15) as h:
+                admin_headers = web_login(h,"smokeadmin",admin_password,origin)
+                credentials.append(admin_headers["Cookie"].split("=",1)[1])
+                def manage(command):
+                    response = h.post("/ui/manage/identity",headers=admin_headers,json={"operation_id":str(uuid.uuid4()),"command":command})
+                    assert response.status_code == 200, (command["action"],response.status_code)
+                    return response.json()
+
+                editor_id = manage({"action":"createExecutor","display":"HTTP editor"})["id"]
+                stranger_id = manage({"action":"createExecutor","display":"HTTP stranger"})["id"]
+                def enrol(actor, read_only=False):
+                    link = manage({"action":"inviteClient","actor_id":actor,"read_only":read_only})["invitation_url"]
+                    ticket = link.split("#invite=",1)[1]
+                    credentials.append(ticket)
+                    reg = h.post("/api/clients/register",json={"invitation":ticket,"name":"HTTP fixture","version":"1","defer_key":False})
+                    assert reg.status_code == 201, reg.status_code
+                    result=reg.json()
+                    credentials.append(result["key"]["access_key"])
+                    assert result["mcp_url"] == origin+"/mcp"
+                    return result["client_id"],result["key"]["access_key"]
+
+                editor_client, editor = enrol(editor_id)
+                _, reader = enrol(editor_id, True)  # same principal and role; only key grant differs
+                _, stranger = enrol(stranger_id)
+                def web_business(action, inputs, headers):
+                    return h.post("/ui/manage/business",headers=headers,json={"action":action,"input":inputs})
+                registration = {"idempotency_key":key(1),"slug":"http-fixture","name":"HTTP fixture",
+                    "repository_url":repo_url,"target_ref":"refs/heads/main","owner_principal_id":owner_id,"policy":policy()}
+                reg = web_business("projectCreate", registration, admin_headers)
+                assert reg.status_code == 200, reg.status_code
+                registered = reg.json()
+                project = registered["project"]["id"]
+                assert web_business("projectCreate",registration,admin_headers).json() == registered
+                membership = {"project_id":project,"idempotency_key":key(2),"expected_revision":registered["project"]["revision"],
+                    "principal_id":editor_id,"roles":["EDITOR"],"enabled":True,"reason":"HTTP smoke fixture membership"}
+                # Global HUMAN administrator does not automatically gain per-project ownership.
+                assert web_business("memberSet",membership,admin_headers).status_code == 404
+                with httpx.Client(base_url=origin,verify=tls,trust_env=False,timeout=15) as owner_http:
+                    owner_headers = web_login(owner_http,"smokeowner",owner_password,origin)
+                    credentials.append(owner_headers["Cookie"].split("=",1)[1])
+                    denied = owner_http.post("/ui/manage/business",headers=owner_headers,json={"action":"projectCreate","input":registration})
+                    assert denied.status_code == 403
+                    member = owner_http.post("/ui/manage/business",headers=owner_headers,json={"action":"memberSet","input":membership})
+                    assert member.status_code == 200, member.status_code
+
+                def request_http(method,path,body=None,bearer=None,extra=None):
+                    headers={"Host":host,"Accept":"application/json, text/event-stream","MCP-Protocol-Version":"2025-11-25"}
+                    if body is not None: headers["Content-Type"]="application/json"
+                    if bearer: headers["Authorization"]="Bearer "+bearer
+                    headers.update(extra or {})
+                    # Use the explicitly configured local reverse-proxy authority
+                    # over the isolated backend socket. The SDK below uses actual TLS.
+                    con=http.client.HTTPConnection("127.0.0.1",port,timeout=15)
+                    try:
+                        con.request(method,path,body=json.dumps(body).encode() if body is not None else None,headers=headers)
+                        r=con.getresponse()
+                        return r.status,{k.lower():v for k,v in r.getheaders()},r.read()
+                    finally:
+                        con.close()
+                def rpc(method,params=None,bearer=editor,request_id=1):
+                    msg={"jsonrpc":"2.0","id":request_id,"method":method}
+                    if params is not None: msg["params"]=params
+                    for _ in range(5):
+                        status,headers,data=request_http("POST","/mcp",msg,bearer)
+                        if status!=429: break
+                        time.sleep(.1)
+                    assert status==200,(status,data[:300])
+                    assert "mcp-session-id" not in headers,headers
+                    if "text/event-stream" in headers.get("content-type",""):
+                        data=next(line[6:] for line in data.decode().splitlines() if line.startswith("data: ")).encode()
+                    return json.loads(data)
+                def tool(name,params,bearer=editor):
+                    response=rpc("tools/call",{"name":name,"arguments":params},bearer)
+                    assert "result" in response,response
+                    result=response["result"]["structuredContent"]
+                    assert response["result"]["isError"]!=result["ok"]
+                    return result
+
+                body={"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                assert request_http("GET","/.well-known/oauth-protected-resource/mcp")[0]==404
+                assert request_http("GET","/.well-known/oauth-authorization-server")[0]==404
+                assert request_http("POST","/oauth/token",{})[0] in (404,405)
+                status,headers,_=request_http("POST","/mcp",body)
+                assert status==401 and headers.get("www-authenticate")=="Bearer realm=\"Co-Partner\""
+                assert "resource_metadata" not in headers.get("www-authenticate","")
+                invalid={
+                    "unknown_key":"cpk_"+secrets.token_urlsafe(32),
+                    "changed_key":editor[:-1]+("A" if editor[-1]!="A" else "B"),
+                    "wrong_prefix":"cpi_"+secrets.token_urlsafe(32),
+                    "missing_secret":"cpk_",
+                    "too_long":editor+"a",
+                    "embedded_whitespace":editor[:8]+" "+editor[8:],
+                    # A genuine signed Web JWT is audience/identity-bound to Web,
+                    # never accepted on the sole machine-authentication lane.
+                    "web_jwt":admin_headers["Cookie"].split("=",1)[1],
+                    "legacy_jwt_shape":"eyJ0eXAiOiJhdCtqd3QifQ.eyJzdWIiOiJvbGQifQ.fixture",
+                }
+                for case,bad in invalid.items():
+                    assert request_http("POST","/mcp",body,bad)[0]==401,case
+                assert request_http("POST","/mcp",body,extra={"Authorization":"Basic Zml4dHVyZTo="})[0]==401
+                assert request_http("POST","/mcp",body,editor,{"Origin":"https://evil.example.invalid"})[0] in (400,403)
+                assert request_http("POST","/mcp",body,editor,{"Host":"evil.example.invalid"})[0] in (400,403,421)
+                assert request_http("POST","/mcp",body,editor,{"Origin":origin})[0]==200
+
+                initialize=rpc("initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"independent-http-client","version":"1"}})
+                assert initialize["result"]["serverInfo"]["name"]=="co-partner" and initialize["result"]["protocolVersion"]=="2025-11-25",initialize
+                assert len(rpc("tools/list")["result"]["tools"])==41
+                assert tool("co_partner_project_register",registration,stranger)["error"]["code"]=="FORBIDDEN"
+                assert tool("co_partner_project_register",registration,editor)["error"]["code"]=="FORBIDDEN"
+                assert tool("co_partner_project_get",{"project_id":project},editor)["ok"]
+                assert tool("co_partner_project_get",{"project_id":project},reader)["ok"]
+                assert tool("co_partner_project_get",{"project_id":project},stranger)["error"]["code"]=="NOT_FOUND"
+                assert tool("co_partner_project_get",{"project_id":project,"actor_id":editor_id},stranger)["error"]["code"]=="INVALID_ARGUMENT"
+
+                req={"project_id":project,"idempotency_key":key(3),"external_ref":"actual-write-check","title":"HTTP write fixture",
+                     "body_markdown":"Verify real parameters, not an invalid argument rejection.",
+                     "acceptance_criteria":[{"id":"c1","text":"Permitted editor creates exactly one draft."}]}
+                async def sdk_checks():
+                    async def verify(access_key, should_write):
+                        async with httpx.AsyncClient(verify=tls,trust_env=False,headers={"Authorization":"Bearer "+access_key}) as http:
+                            async with streamable_http_client(origin+"/mcp",http_client=http) as (r,w,_):
+                                async with ClientSession(r,w) as s:
+                                    await s.initialize()
+                                    assert len((await s.list_tools()).tools)==41
+                                    view=await s.call_tool("co_partner_project_get",{"project_id":project})
+                                    assert not view.isError and view.structuredContent["ok"]
+                                    mut=await s.call_tool("co_partner_requirement_create",req)
+                                    assert mut.isError != should_write
+                                    if should_write:
+                                        assert mut.structuredContent["ok"]
+                                        again=await s.call_tool("co_partner_requirement_create",req)
+                                        assert again.structuredContent == mut.structuredContent
+                                    else:
+                                        assert mut.structuredContent["error"]["code"] == "FORBIDDEN"
+                    await verify(reader,False)
+                    absent=tool("co_partner_requirement_list",{"project_id":project,"external_ref":"actual-write-check"},editor)
+                    assert absent["ok"] and not absent["result"]["items"]
+                    await verify(editor,True)
+                asyncio.run(sdk_checks())
+                one=tool("co_partner_requirement_list",{"project_id":project,"external_ref":"actual-write-check"},editor)
+                assert one["ok"] and len(one["result"]["items"])==1
+
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    results=list(pool.map(lambda i:tool("co_partner_project_get",{"project_id":project},editor if i%2==0 else stranger),range(32)))
+                assert all(r["ok"]==(i%2==0) and (r["ok"] or r["error"]["code"]=="NOT_FOUND") for i,r in enumerate(results))
+                # Eight authenticated incomplete requests exhaust a principal's
+                # permit across its keys, but a different principal still gets service.
+                slow=[]
+                try:
+                    for i in range(8):
+                        sock=socket.create_connection(("127.0.0.1",port),timeout=3)
+                        slow.append(sock)
+                        access=editor if i%2==0 else reader
+                        header=f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: 1000\r\n\r\n{{"
+                        sock.sendall(header.encode())
+                    time.sleep(.4)
+                    assert request_http("POST","/mcp",body,editor)[0]==429
+                    assert request_http("POST","/mcp",body,reader)[0]==429
+                    assert tool("co_partner_project_get",{"project_id":project},stranger)["error"]["code"]=="NOT_FOUND"
+                finally:
+                    for sock in slow: sock.close()
+                assert tool("co_partner_project_get",{"project_id":project},editor)["ok"]
+
+                def partial_mutation(access, external_ref, idx, while_waiting):
+                    payload=json.dumps({"jsonrpc":"2.0","id":idx,"method":"tools/call","params":{"name":"co_partner_requirement_create","arguments":{**req,"idempotency_key":key(idx),"external_ref":external_ref}}}).encode()
+                    sock=socket.create_connection(("127.0.0.1",port),timeout=7)
+                    try:
+                        headers=f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {access}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {len(payload)}\r\n\r\n"
+                        sock.sendall(headers.encode()+payload[:5])
+                        time.sleep(.25)
+                        while_waiting()
+                        try: sock.sendall(payload[5:])
+                        except (BrokenPipeError,ConnectionResetError): pass
+                        # Read HTTP framing, not an arbitrary TCP segment: a 200
+                        # JSON-RPC rejection may arrive after the headers.
+                        try:
+                            response=http.client.HTTPResponse(sock)
+                            response.begin()
+                            status=response.status
+                            data=response.read()
+                            assert status in (408,401) or (
+                                status==200 and b"authorization is no longer current" in data.lower()
+                            ), (status,data[:500])
+                        except (http.client.RemoteDisconnected,ConnectionResetError):
+                            pass  # Server may already have closed the expired request.
+                    finally:
+                        sock.close()
+                    absent=tool("co_partner_requirement_list",{"project_id":project,"external_ref":external_ref},editor)
+                    assert absent["ok"] and absent["result"]["items"]==[],absent
+
+                expires=int(time.time())+4
+                short=manage({"action":"createKey","client_id":editor_client,"label":"Expiry smoke","expires_sec":expires})["access_key"]
+                credentials.append(short)
+                assert request_http("POST","/mcp",body,short)[0]==200
+                partial_mutation(short,"must-not-create-expired",55,lambda:time.sleep(max(0,expires-time.time()+.2)))
+                assert request_http("POST","/mcp",body,short)[0]==401
+                revoked=manage({"action":"createKey","client_id":editor_client,"label":"Revocation smoke","expires_sec":None})
+                revoke_access=revoked["access_key"]
+                credentials.append(revoke_access)
+                assert request_http("POST","/mcp",body,revoke_access)[0]==200
+                partial_mutation(revoke_access,"must-not-create-revoked",56,
+                    lambda:manage({"action":"revokeKey","client_id":editor_client,"id":revoked["id"]}))
+                assert request_http("POST","/mcp",body,revoke_access)[0]==401
+                oversized={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":"x"*1_100_000}}}
+                assert request_http("POST","/mcp",oversized,editor)[0] in (400,413)
+            print("PASS actual Streamable HTTP: sole Bearer Key, old credentials/discovery rejected, real Web JWT human admin + owner boundaries, TLS official SDK 41 tools, identical valid read-only/full mutation negative/positive, idempotency, concurrent actor isolation, slow-request expiry/revocation, Host/Origin and size gates.")
+        finally:
+            if bridge is not None:
+                bridge.shutdown()
+                bridge.server_close()
             server.terminate()
             server.wait(timeout=10)
             diagnostics=server.stderr.read()
-            for credential in [locals().get("admin"),locals().get("owner"),locals().get("stranger")]:
-                if credential: assert credential not in diagnostics
+            assert all(credential not in diagnostics for credential in credentials),"credential leaked into server diagnostics"
 
 
 if __name__=="__main__":

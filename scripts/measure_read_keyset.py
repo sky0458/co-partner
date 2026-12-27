@@ -54,7 +54,7 @@ def main():
         conn.execute("INSERT INTO projects VALUES('project','fixture','fixture','https://example.invalid/repo','refs/heads/main',1,1,1,1,1)")
         conn.execute("INSERT INTO project_policies VALUES('project',1,'{}',?,'owner',1)",("0"*64,))
         conn.executemany("INSERT INTO requirements VALUES(?,'project',NULL,1,1,'owner',?,?)",((f"r{i:09d}",i,i) for i in range(args.rows)))
-        conn.executemany("INSERT INTO requirement_versions VALUES('project',?,1,'fixture','x','[]','[]',50,?,'owner',?)",((f"r{i:09d}","0"*64,i) for i in range(args.rows)))
+        conn.executemany("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES('project',?,1,'fixture','x','[]','[]',50,?,'owner',?)",((f"r{i:09d}","0"*64,i) for i in range(args.rows)))
         conn.commit()
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         sql=actual_requirement_query()
@@ -82,7 +82,7 @@ def main():
                 native.execute("PRAGMA foreign_keys=ON")
                 native.execute("BEGIN")
                 native.executemany("INSERT INTO requirements VALUES(?,?,NULL,1,1,?,?,?)",((id,project,OWNER,i,i) for i,id in enumerate(ids)))
-                native.executemany("INSERT INTO requirement_versions VALUES(?,?,1,'fixture','x','[]','[]',50,?,?,?)",((project,id,"0"*64,OWNER,i) for i,id in enumerate(ids)))
+                native.executemany("INSERT INTO requirement_versions(project_id,requirement_id,version,title,body_markdown,acceptance_json,references_json,priority,content_sha256,created_by,created_at_ms) VALUES(?,?,1,'fixture','x','[]','[]',50,?,?,?)",((project,id,"0"*64,OWNER,i) for i,id in enumerate(ids)))
                 assert not native.execute("PRAGMA foreign_key_check").fetchall()
             with Client(binary,db,OWNER) as client:
                 params={"project_id":project,"limit":50,"status":"DRAFT"}

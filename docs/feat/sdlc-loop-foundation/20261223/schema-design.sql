@@ -867,3 +867,487 @@ CREATE TABLE resource_registry (
     -- 字典：updated_at_ms — 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
     updated_at_ms INTEGER NOT NULL
 ) STRICT;
+
+-- 可空的冻结阶段能力矩阵；旧行 NULL，保留其每阶段共用能力的语义。
+ALTER TABLE work_items ADD COLUMN phase_required_capabilities_json TEXT
+    CHECK (phase_required_capabilities_json IS NULL OR
+      (json_valid(phase_required_capabilities_json) AND json_type(phase_required_capabilities_json)='object'));
+
+-- 不回填历史快照；旧版本与活跃运行保持原项目基线。快照创建后业务入口不可修改。
+ALTER TABLE requirement_versions ADD COLUMN repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object'));
+ALTER TABLE requirement_runs ADD COLUMN repository_base_json TEXT
+  CHECK(repository_base_json IS NULL OR (json_valid(repository_base_json) AND json_type(repository_base_json)='object'));
+
+-- 工作区生命周期和实际路径只记录新绑定的执行，历史记录原样保留。
+ALTER TABLE executions ADD COLUMN workspace_phase TEXT CHECK(workspace_phase IS NULL OR workspace_phase IN ('PENDING','ACTIVE','RETIRED','RETAINED'));
+ALTER TABLE executions ADD COLUMN workspace_path TEXT;
+-- 字典：按工作区状态、执行状态定位需要安全回收的执行，避免扫描历史。
+CREATE INDEX idx_execution_worktree_retirement ON executions(workspace_phase,state,id) WHERE workspace_phase IN ('PENDING','ACTIVE');
+
+-- 有限重试只针对已结束执行上的临时故障；未知身份、脏工作区绝不删除。
+ALTER TABLE executions ADD COLUMN workspace_cleanup_attempts INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_attempts BETWEEN 0 AND 6);
+ALTER TABLE executions ADD COLUMN workspace_cleanup_after_ms INTEGER NOT NULL DEFAULT 0 CHECK(workspace_cleanup_after_ms>=0);
+-- 字典：按退避截止时刻索引已结束执行的待清理工作区，公平分页，不扫描活跃租约
+CREATE INDEX idx_execution_worktree_next_cleanup ON executions(workspace_cleanup_after_ms,id)
+    WHERE workspace_phase IN ('PENDING','ACTIVE') AND state NOT IN ('LEASED','RUNNING');
+
+-- Native first-party OAuth 2.1 authorization server, separated from legacy principal credentials.
+-- 字典：原生OAuth：唯一固定签发方（singleton 固定1，原生使用不透明令牌摘要，不保存签名密钥）。
+CREATE TABLE oauth_configuration (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：issuer — 认证签发方的稳定标识；与 subject 组成真实身份。
+    issuer TEXT NOT NULL UNIQUE
+) STRICT;
+-- 字典：原生OAuth：真人登录名及Argon2id口令摘要，独立角色绑定。
+CREATE TABLE oauth_accounts (
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT PRIMARY KEY REFERENCES principals(id),
+    -- 字典：login_name — 明确登记的本地登录名。
+    login_name TEXT NOT NULL UNIQUE,
+    -- 字典：password_phc — Argon2id加盐口令摘要，禁止回显。
+    password_phc TEXT NOT NULL,
+    -- 字典：is_admin — 是否由本机明确登记为独立全局管理员，不继承项目角色。
+    is_admin INTEGER NOT NULL CHECK(is_admin IN (0,1)),
+    -- 字典：enabled — 启用标志，0=禁用、1=启用；具体影响由领域规则决定。
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+-- 字典：原生OAuth：独立预登记客户端与授权者、执行主体关系。
+CREATE TABLE oauth_clients (
+    -- 字典：client_id — 预登记OAuth客户端唯一标识。
+    client_id TEXT PRIMARY KEY,
+    -- 字典：redirect_uri — 精确核准回调 URI。
+    redirect_uri TEXT,
+    -- 字典：grantor_id — 实际登录并授权的本地真人主体。
+    grantor_id TEXT REFERENCES oauth_accounts(principal_id),
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT REFERENCES principals(id),
+    -- 字典：secret_digest — 高熵客户端秘密的SHA256摘要。
+    secret_digest TEXT,
+    -- 字典：client_type — 客户端类型及可用授权方式。
+    client_type TEXT NOT NULL CHECK(client_type IN ('WORKBENCH','PUBLIC','CONFIDENTIAL','SERVICE','HUMAN_CONSOLE')),
+    -- 字典：enabled — 启用标志，0=禁用、1=启用；具体影响由领域规则决定。
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    CHECK ((client_type='WORKBENCH' AND redirect_uri IS NOT NULL AND actor_id IS NULL AND grantor_id IS NULL AND secret_digest IS NULL)
+        OR (client_type='HUMAN_CONSOLE' AND redirect_uri IS NOT NULL AND actor_id=grantor_id AND grantor_id IS NOT NULL AND secret_digest IS NULL)
+        OR (client_type='PUBLIC' AND redirect_uri IS NOT NULL AND actor_id IS NOT NULL AND grantor_id IS NOT NULL AND secret_digest IS NULL)
+        OR (client_type='CONFIDENTIAL' AND redirect_uri IS NOT NULL AND actor_id IS NOT NULL AND grantor_id IS NOT NULL AND secret_digest IS NOT NULL)
+        OR (client_type='SERVICE' AND redirect_uri IS NULL AND actor_id IS NOT NULL AND grantor_id IS NULL AND secret_digest IS NOT NULL))
+) STRICT;
+-- 字典：每个主体仅有一个有效独立客户端；撤销后仅允许新ID重新登记。
+CREATE UNIQUE INDEX uq_oauth_live_client_actor ON oauth_clients(actor_id) WHERE enabled=1 AND actor_id IS NOT NULL;
+-- 字典：原生OAuth：有界、一次性短期授权交互记录。
+CREATE TABLE oauth_pending (
+    -- 字典：request_digest — 授权页面绑定随机值摘要。
+    request_digest TEXT PRIMARY KEY,
+    -- 字典：csrf_digest — 跨站伪造防护一次性随机值摘要。
+    csrf_digest TEXT NOT NULL,
+    -- 字典：client_id — 预登记OAuth客户端唯一标识。
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
+    -- 字典：redirect_uri — 精确核准回调 URI。
+    redirect_uri TEXT NOT NULL,
+    -- 字典：resource — 精确受保护资源 URI。
+    resource TEXT NOT NULL,
+    -- 字典：oauth_scope — 核准 OAuth 权限范围。
+    oauth_scope TEXT NOT NULL,
+    -- 字典：oauth_state — 客户端发起授权的关联参数。
+    oauth_state TEXT NOT NULL,
+    -- 字典：pkce_challenge — S256 PKCE公开挑战。
+    pkce_challenge TEXT NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL
+) STRICT;
+-- 字典：查找过期授权交互。
+CREATE INDEX ix_oauth_pending_expiry ON oauth_pending(expires_sec);
+-- 字典：原生OAuth：按客户端/授权人/资源隔离的授权家族。
+CREATE TABLE oauth_grants (
+    -- 字典：grant_id — 一次独立授权家族不透明标识。
+    grant_id TEXT PRIMARY KEY,
+    -- 字典：client_id — 预登记OAuth客户端唯一标识。
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：grantor_id — 实际登录并授权的本地真人主体。
+    grantor_id TEXT REFERENCES oauth_accounts(principal_id),
+    -- 字典：resource — 精确受保护资源 URI。
+    resource TEXT NOT NULL,
+    -- 字典：oauth_scope — 核准 OAuth 权限范围。
+    oauth_scope TEXT NOT NULL,
+    -- 字典：redirect_uri — 精确核准回调 URI。
+    redirect_uri TEXT,
+    -- 字典：pkce_challenge — S256 PKCE公开挑战。
+    pkce_challenge TEXT,
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER
+) STRICT;
+-- 字典：查找绝对到期授权家族。
+CREATE INDEX ix_oauth_grants_expiry ON oauth_grants(expires_sec);
+-- 字典：限制同客户端主体活动授权数量。
+CREATE INDEX ix_oauth_grants_actor ON oauth_grants(client_id,actor_id);
+-- 字典：原生OAuth：授权码与不透明令牌的不可逆摘要、消费和有效期。
+CREATE TABLE oauth_tokens (
+    -- 字典：token_digest — 令牌的SHA256单向摘要。
+    token_digest TEXT PRIMARY KEY,
+    -- 字典：grant_id — 一次独立授权家族不透明标识。
+    grant_id TEXT NOT NULL REFERENCES oauth_grants(grant_id) ON DELETE CASCADE,
+    -- 字典：token_kind — 授权码、访问或刷新令牌类型。
+    token_kind TEXT NOT NULL CHECK(token_kind IN ('CODE','ACCESS','REFRESH')),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL,
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER
+) STRICT;
+-- 字典：核对授权家族下令牌。
+CREATE INDEX ix_oauth_tokens_grant ON oauth_tokens(grant_id);
+-- 字典：原生OAuth：有界持久登录速率保护（singleton 固定1，限速窗口，无签名密钥）。
+CREATE TABLE oauth_login_rate (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：window_sec — 登录限流UTC epoch秒窗口。
+    window_sec INTEGER NOT NULL,
+    -- 字典：attempt_count — 当前窗口尝试数。
+    attempt_count INTEGER NOT NULL CHECK(attempt_count>=0)
+) STRICT;
+-- 字典：原生OAuth：账号摘要对应的短期限速窗口。
+CREATE TABLE oauth_account_rate (
+    -- 字典：login_digest — 用于限速的登录名摘要，不存放原始输入。
+    login_digest TEXT PRIMARY KEY,
+    -- 字典：window_sec — 登录限流UTC epoch秒窗口。
+    window_sec INTEGER NOT NULL,
+    -- 字典：attempt_count — 当前窗口尝试数。
+    attempt_count INTEGER NOT NULL CHECK(attempt_count>=0)
+) STRICT;
+-- 字典：原生OAuth：管理员操作、授权与撤销审计，不含秘密。
+CREATE TABLE oauth_admin_events (
+    -- 字典：id — 原生OAuth UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT REFERENCES principals(id),
+    -- 字典：client_id — 预登记OAuth客户端唯一标识。
+    client_id TEXT,
+    -- 字典：event_name — 仅记录明确操作类型。
+    event_name TEXT NOT NULL,
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+-- Original native accounts without an independent recovery credential remain NULL.
+-- Enrollment is only during authenticated self-change or genuine new account enrollment.
+ALTER TABLE oauth_accounts ADD COLUMN recovery_digest TEXT CHECK(recovery_digest IS NULL OR length(recovery_digest)=64);
+ALTER TABLE oauth_accounts ADD COLUMN credential_revision INTEGER NOT NULL DEFAULT 1 CHECK(credential_revision>=1);
+ALTER TABLE oauth_accounts ADD COLUMN credential_checkpoint TEXT;
+ALTER TABLE oauth_accounts ADD COLUMN restore_locked INTEGER NOT NULL DEFAULT 0 CHECK(restore_locked IN (0,1));
+ALTER TABLE oauth_admin_events ADD COLUMN credential_checkpoint TEXT;
+
+-- Web-first administration: operator-created one-time enrollment, never first visitor wins.
+-- 字典：一次性Web初始化授权：本机可信操作员签发、消费后永久关闭、持久限速。
+CREATE TABLE oauth_web_setup (
+    -- 字典：singleton — 单例常量 1；保证同一数据库所有进程使用相同签名密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：ticket_digest — 高熵一次性授权的SHA256摘要，不存原值。
+    ticket_digest TEXT CHECK(ticket_digest IS NULL OR length(ticket_digest)=64),
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL DEFAULT 0,
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER,
+    -- 字典：window_sec — 登录限流UTC epoch秒窗口。
+    window_sec INTEGER NOT NULL DEFAULT 0,
+    -- 字典：attempt_count — 当前窗口尝试数。
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0)
+) STRICT;
+INSERT INTO oauth_web_setup(singleton) VALUES(1);
+-- 字典：人类独立登记邀请：真实管理员签发，本人设置密码，短时可撤销。
+CREATE TABLE oauth_web_invites (
+    -- 字典：id — 人类独立登记邀请 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：ticket_digest — 高熵一次性授权的SHA256摘要，不存原值。
+    ticket_digest TEXT NOT NULL UNIQUE CHECK(length(ticket_digest)=64),
+    -- 字典：login_name — 明确登记的本地登录名。
+    login_name TEXT NOT NULL,
+    -- 字典：display_name — 便于人阅读的主体显示名称，不用作认证凭证。
+    display_name TEXT NOT NULL,
+    -- 字典：is_admin — 是否由本机明确登记为独立全局管理员，不继承项目角色。
+    is_admin INTEGER NOT NULL CHECK(is_admin IN(0,1)),
+    -- 字典：invited_by — 真实签发邀请的人类管理员主体UUID。
+    invited_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL,
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER
+) STRICT;
+-- 字典：每个登录名同一时刻只有一条未消费未撤销的邀请。
+CREATE UNIQUE INDEX uq_oauth_pending_invite_login ON oauth_web_invites(login_name) WHERE consumed_sec IS NULL AND revoked_sec IS NULL;
+ALTER TABLE requirements ADD COLUMN archived_at_ms INTEGER;
+ALTER TABLE requirements ADD COLUMN archived_by TEXT REFERENCES principals(id);
+
+-- 字典：授权管理幂等凭据：仅非秘密结果及请求摘要，重试不得重复签发秘密。
+CREATE TABLE oauth_web_receipts (
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：operation_id — 客户端幂等意图ID，不含秘密。
+    operation_id TEXT NOT NULL,
+    -- 字典：request_digest — 授权页面绑定随机值摘要。
+    request_digest TEXT NOT NULL,
+    -- 字典：result_json — 已提交业务响应的 JSON 对象，用于丢包重放。
+    result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    PRIMARY KEY(principal_id,operation_id)
+) STRICT;
+
+-- External historical evidence: never creates or substitutes a Run, Lease or Review.
+-- 字典：外部历史补录预览：真实管理员、批次、内容和计划短时绑定。
+CREATE TABLE historical_import_previews (
+    -- 字典：id — 外部历史补录预览 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL,
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：plan_digest — 实际预览计划和匹配状态SHA256。
+    plan_digest TEXT NOT NULL CHECK(length(plan_digest)=64),
+    -- 字典：expires_at_ms — 实际到期UTC毫秒时间。
+    expires_at_ms INTEGER NOT NULL,
+    -- 字典：consumed_at_ms — 预览实际确认UTC毫秒时间。
+    consumed_at_ms INTEGER
+) STRICT;
+-- 字典：真实管理员的有界预览与到期。
+CREATE INDEX ix_historical_preview_actor ON historical_import_previews(actor_id,expires_at_ms);
+-- 字典：真实历史补录批次：不可变请求及响应摘要。
+CREATE TABLE historical_import_batches (
+    -- 字典：id — 真实历史补录批次 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：result_json — 已提交业务响应的 JSON 对象，用于丢包重放。
+    result_json TEXT NOT NULL CHECK(json_valid(result_json) AND json_type(result_json)='object'),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+-- 字典：独立历史项目元数据：无关联则不具运行权限。
+CREATE TABLE historical_projects (
+    -- 字典：id — 独立历史项目元数据 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：external_key — 外部事实稳定键，不可重复覆盖。
+    external_key TEXT NOT NULL UNIQUE,
+    -- 字典：name — 项目显示名称。
+    name TEXT NOT NULL,
+    -- 字典：repository_url — 历史仓库URL元数据，绝不构成可访问Git目录的信任。
+    repository_url TEXT,
+    -- 字典：owner_principal_id — 实际明确选择且可登录的真人UUID。
+    owner_principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：linked_project_id — 明确关联真实项目UUID；空为独立不可执行。
+    linked_project_id TEXT UNIQUE REFERENCES projects(id),
+    -- 字典：linked_batch_id — 实际明确建立关联的真实补录批次UUID。
+    linked_batch_id TEXT REFERENCES historical_import_batches(id),
+    -- 字典：created_by — 创建记录的真实认证主体 UUID。
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL REFERENCES historical_import_batches(id),
+    -- 字典：imported_at_ms — 真实补录时间，不表示外部完成。
+    imported_at_ms INTEGER NOT NULL,
+    CHECK((linked_project_id IS NULL)=(linked_batch_id IS NULL))
+) STRICT;
+-- 字典：外部历史事实：永不创建虚假执行状态。
+CREATE TABLE historical_tasks (
+    -- 字典：id — 外部历史事实 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：history_project_id — 独立历史项目UUID。
+    history_project_id TEXT NOT NULL REFERENCES historical_projects(id),
+    -- 字典：external_key — 外部事实稳定键，不可重复覆盖。
+    external_key TEXT NOT NULL,
+    -- 字典：external_status — 明确外部证据状态，绝非本系统执行DONE。
+    external_status TEXT NOT NULL CHECK(external_status IN('COMPLETED','CANDIDATE_DELIVERED','DEVICE_UNVERIFIED','PARTIAL','UNKNOWN')),
+    -- 字典：payload_json — 不可变外部证据JSON，保留来源、提交、CI与有据时间。
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json) AND json_type(payload_json)='object'),
+    -- 字典：batch_id — 真实补录批次UUID，不是运行轮次。
+    batch_id TEXT NOT NULL REFERENCES historical_import_batches(id),
+    -- 字典：imported_by — 实际确认补录的管理员UUID。
+    imported_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：imported_at_ms — 真实补录时间，不表示外部完成。
+    imported_at_ms INTEGER NOT NULL,
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),
+    -- 字典：archived_at_ms — 逻辑归档时间，空为活跃；永不抹除历史。
+    archived_at_ms INTEGER,
+    UNIQUE(history_project_id,external_key),
+    CHECK(coalesce(json_extract(payload_json,'$.external_status')=external_status AND json_extract(payload_json,'$.key')=external_key,0))
+) STRICT;
+-- 字典：历史项目、外部状态及归档分页。
+CREATE INDEX ix_historical_tasks_project_status ON historical_tasks(history_project_id,external_status,archived_at_ms,imported_at_ms,id);
+-- 字典：外部历史归档恢复追加审计。
+CREATE TABLE historical_archive_events (
+    -- 字典：operation_id — 客户端幂等意图ID，不含秘密。
+    operation_id TEXT PRIMARY KEY,
+    -- 字典：task_id — 独立历史任务UUID，不可领取。
+    task_id TEXT NOT NULL REFERENCES historical_tasks(id),
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：request_digest — 规范外部历史请求SHA256，绑定预览、确认与幂等。
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+    -- 字典：reason — 授权、失败或其他操作原因，结构化记录事实。
+    reason TEXT NOT NULL,
+    -- 字典：archived — 历史归档状态，不抹除事实。
+    archived INTEGER NOT NULL CHECK(archived IN(0,1)),
+    -- 字典：revision — 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。
+    revision INTEGER NOT NULL CHECK(revision>=2),
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(task_id,revision)
+) STRICT;
+
+-- 0016 independent browser sessions
+-- 字典：独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。
+CREATE TABLE web_jwt_signing (
+    -- 字典：singleton — 固定1，唯一当前Web签发密钥。
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    -- 字典：key_id — Web JWT 签发密钥唯一随机版本；不是密钥本身。
+    key_id TEXT NOT NULL UNIQUE,
+    -- 字典：signing_key — 本机独立256位密码学随机签发密钥，私有库保护且不得输出或作为 OAuth 令牌。
+    signing_key BLOB NOT NULL CHECK(length(signing_key)=32),
+    -- 字典：created_sec — 真实创建时刻UTC epoch 秒。
+    created_sec INTEGER NOT NULL
+) STRICT;
+-- 字典：浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。
+CREATE TABLE web_jwt_sessions (
+    -- 字典：id — 浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：key_id — Web JWT 签发密钥唯一随机版本；不是密钥本身。
+    key_id TEXT NOT NULL,
+    -- 字典：principal_id — 认证主体 UUID，来自受信任注册而非请求自称。
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：jti_digest — 独立随机 jti 的 SHA256 摘要，绑定会话与黑名单。
+    jti_digest TEXT NOT NULL UNIQUE CHECK(length(jti_digest)=64),
+    -- 字典：csrf_digest — 同源写入CSRF随机证明SHA256摘要，非身份凭据。
+    csrf_digest TEXT NOT NULL CHECK(length(csrf_digest)=64),
+    -- 字典：credential_revision — 每次真实凭据换入的正整数代次。
+    credential_revision INTEGER NOT NULL,
+    -- 字典：is_admin — 会话签发时的管理员状态，必须与当前真人状态一致。
+    is_admin INTEGER NOT NULL CHECK(is_admin IN(0,1)),
+    -- 字典：created_sec — 真实创建时刻UTC epoch 秒。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — Web JWT 固定七日绝对到期UTC epoch 秒。
+    expires_sec INTEGER NOT NULL CHECK(expires_sec=created_sec+604800),
+    -- 字典：revoked_sec — 真实撤销UTC epoch秒；保留至绝对有效期。
+    revoked_sec INTEGER,
+    -- 字典：revoke_reason — 服务端限定撤销原因；不含凭据。
+    revoke_reason TEXT,
+    CHECK((revoked_sec IS NULL)=(revoke_reason IS NULL))
+) STRICT;
+-- 字典：浏览器本人会话、到期及撤销的有限分页。
+CREATE INDEX ix_web_session_principal ON web_jwt_sessions(principal_id,expires_sec,revoked_sec);
+-- 字典：浏览器会话新增、撤销、密钥轮换的独立追加审计。
+CREATE TABLE web_jwt_events (
+    -- 字典：id — 浏览器会话新增、撤销、密钥轮换的独立追加审计。 UUID；服务端生成规范小写字符串。
+    id TEXT PRIMARY KEY,
+    -- 字典：actor_id — 真实触发操作的认证主体 UUID。
+    actor_id TEXT REFERENCES principals(id),
+    -- 字典：target_id — 此次审计涉及的真人主体UUID，允许全局轮换为NULL。
+    target_id TEXT REFERENCES principals(id),
+    -- 字典：session_id — 公开可撤销会话 UUID，非 JWT 或 jti。
+    session_id TEXT,
+    -- 字典：event_name — 仅记录明确操作类型。
+    event_name TEXT NOT NULL,
+    -- 字典：created_at_ms — 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+-- Hard cut-over: no copying/converting bearer secrets, grants or machine clients.
+DROP TABLE oauth_pending;
+DROP TABLE oauth_tokens;
+DROP TABLE oauth_grants;
+DROP TABLE oauth_clients;
+ALTER TABLE oauth_configuration RENAME TO identity_configuration;
+ALTER TABLE oauth_accounts RENAME TO identity_accounts;
+ALTER TABLE oauth_admin_events RENAME TO identity_admin_events;
+ALTER TABLE identity_admin_events ADD COLUMN key_id TEXT;
+ALTER TABLE identity_admin_events ADD COLUMN previous_key_id TEXT;
+ALTER TABLE oauth_login_rate RENAME TO identity_login_rate;
+ALTER TABLE oauth_account_rate RENAME TO identity_account_rate;
+ALTER TABLE oauth_web_setup RENAME TO identity_web_setup;
+ALTER TABLE oauth_web_invites RENAME TO identity_web_invites;
+ALTER TABLE oauth_web_receipts RENAME TO identity_web_receipts;
+DROP INDEX uq_oauth_pending_invite_login;
+-- 字典：每个真人登录名最多一个待领取邀请
+CREATE UNIQUE INDEX uq_identity_pending_invite_login ON identity_web_invites(login_name) WHERE consumed_sec IS NULL AND revoked_sec IS NULL;
+-- 字典：机器登记邀请：授权者绑定接入主体及权限上限，单次领取。
+CREATE TABLE mcp_invitations (
+    -- 字典：id — 服务端生成的公开标识符，不是授权凭据。
+    id TEXT PRIMARY KEY,
+    -- 字典：digest — 随机秘密的单向摘要；不保存明文。
+    digest TEXT NOT NULL UNIQUE CHECK(length(digest)=64),
+    -- 字典：actor_id — 管理员指定的现有执行者。
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：grantor_id — 签发邀请的人类管理员。
+    grantor_id TEXT NOT NULL REFERENCES identity_accounts(principal_id),
+    -- 字典：read_only — 为1时禁止此客户端执行写入工具。
+    read_only INTEGER NOT NULL CHECK(read_only IN(0,1)),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER NOT NULL CHECK(expires_sec>created_sec AND expires_sec<=created_sec+1800),
+    -- 字典：consumed_sec — UTC epoch秒首次消费时间。
+    consumed_sec INTEGER,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER
+) STRICT;
+-- 字典：分页查询最近邀请
+CREATE INDEX ix_mcp_invitation_time ON mcp_invitations(created_sec DESC,id);
+-- 字典：已登记客户端：所属邀请及独立停用状态。
+CREATE TABLE mcp_clients (
+    -- 字典：id — 服务端生成的公开标识符，不是授权凭据。
+    id TEXT PRIMARY KEY,
+    -- 字典：invitation_id — 完成登记时消费的唯一邀请。
+    invitation_id TEXT NOT NULL UNIQUE REFERENCES mcp_invitations(id),
+    -- 字典：name — 客户端展示名称。
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 96),
+    -- 字典：version — 客户端自行声明的版本，不参与鉴权。
+    version TEXT NOT NULL CHECK(length(version)<=64),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER,
+    -- 字典：receipt_digest — 仅限领取首个密钥的短时回执摘要。
+    receipt_digest TEXT UNIQUE CHECK(receipt_digest IS NULL OR length(receipt_digest)=64),
+    -- 字典：receipt_expires_sec — 领取回执失效的UTC秒数。
+    receipt_expires_sec INTEGER,
+ CHECK((receipt_digest IS NULL)=(receipt_expires_sec IS NULL))
+) STRICT;
+-- 字典：客户端访问密钥：仅存高熵随机密钥摘要，不可导出。
+CREATE TABLE mcp_access_keys (
+    -- 字典：id — 服务端生成的公开标识符，不是授权凭据。
+    id TEXT PRIMARY KEY,
+    -- 字典：client_id — 密钥所属的已登记客户端。
+    client_id TEXT NOT NULL REFERENCES mcp_clients(id),
+    -- 字典：digest — 随机秘密的单向摘要；不保存明文。
+    digest TEXT NOT NULL UNIQUE CHECK(length(digest)=64),
+    -- 字典：label — 用户指定的密钥名称。
+    label TEXT NOT NULL CHECK(length(label) BETWEEN 1 AND 96),
+    -- 字典：created_sec — UTC epoch秒创建时间。
+    created_sec INTEGER NOT NULL,
+    -- 字典：expires_sec — UTC epoch秒过期时间。
+    expires_sec INTEGER CHECK(expires_sec IS NULL OR expires_sec>created_sec),
+    -- 字典：last_used_sec — 最后一次使用的UTC秒数，精度为一分钟。
+    last_used_sec INTEGER,
+    -- 字典：revoked_sec — UTC epoch秒撤销时间。
+    revoked_sec INTEGER
+) STRICT;
+-- 字典：按客户端列出访问密钥
+CREATE INDEX ix_mcp_keys_client ON mcp_access_keys(client_id,created_sec DESC,id);

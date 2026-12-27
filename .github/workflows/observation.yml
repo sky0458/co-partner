@@ -1,0 +1,31 @@
+name: Workbench entry qualification
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  static-and-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: {node-version: '24', cache: npm, cache-dependency-path: frontend-svelte/package-lock.json}
+      - name: Frontend quality and static build
+        working-directory: frontend-svelte
+        run: |
+          npm ci
+          npm run check
+          npm run lint
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Browser navigation, actor search and history UI
+        working-directory: frontend-svelte
+        run: OBSERVER_CHROME="$(node -e 'console.log(require("playwright").chromium.executablePath())')" node tests/web-ui.mjs
+      - name: Real TLS Chromium, two JWT principals, access-key MCP, 10k rows and original performance budgets
+        run: |
+          cargo build --release --locked -p co-partner-bootstrap
+          CARGO_TARGET_DIR="$RUNNER_TEMP/observer-fixture" cargo build --locked -p co-partner-bootstrap --features qualification-fixtures
+          python3 -m venv "$RUNNER_TEMP/observer-python"
+          "$RUNNER_TEMP/observer-python/bin/pip" install jsonschema==4.26.0 cryptography==50.0.0 pexpect==4.9.0
+          OBSERVER_CHROME="$(cd frontend-svelte && node -e 'console.log(require("playwright").chromium.executablePath())')" "$RUNNER_TEMP/observer-python/bin/python" scripts/observer_browser_e2e.py target/release/co-partner --fixture-binary "$RUNNER_TEMP/observer-fixture/debug/co-partner" --performance

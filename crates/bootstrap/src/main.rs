@@ -31,6 +31,20 @@ async fn start() -> Result<(), String> {
         .await
         .map_err(|_| "Trusted resource registry generation rejected.")?;
     let mut domain = ControlDomain::new(Arc::new(repository.clone()));
+    if let Some(raw) = std::env::var_os("CO_PARTNER_ORIGIN") {
+        let origin = raw
+            .into_string()
+            .map_err(|_| "Invalid native origin encoding.")?;
+        domain = domain.with_identity(Arc::new(
+            co_partner_infrastructure::LocalIdentityStore::connect(
+                repository.clone(),
+                &origin,
+                invocation.identity_bootstrap,
+            )
+            .await
+            .map_err(|_| "Local identity origin/init rejected.")?,
+        ));
+    }
     if let Some((url, checkout)) = invocation.trusted_git.as_ref() {
         let git = Arc::new(
             LocalGitManager::new(url.clone(), checkout.clone())
@@ -40,6 +54,19 @@ async fn start() -> Result<(), String> {
         if invocation.local_verified_merge {
             domain = domain.with_trusted_delivery(git);
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(file) = std::env::var_os("CO_PARTNER_GIT_REGISTRY") {
+        let legacy = invocation
+            .trusted_git
+            .as_ref()
+            .map(|(u, p)| LocalGitManager::new(u.clone(), p.clone()))
+            .transpose()
+            .map_err(|_| "Legacy Git checkout rejected.")?;
+        domain = domain.with_trusted_git(Arc::new(
+            co_partner_infrastructure::LocalGitRegistry::load(std::path::Path::new(&file), legacy)
+                .map_err(|_| "Trusted Git registry rejected.")?,
+        ));
     }
     if let Some(root) = invocation.trusted_evidence_root.as_ref() {
         domain = domain.with_trusted_evidence(Arc::new(

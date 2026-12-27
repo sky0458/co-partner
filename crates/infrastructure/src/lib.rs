@@ -42,3 +42,13 @@ pub use github_manager::{
 
 mod resource_manager;
 pub use resource_manager::TrustedResourceManager;
+
+#[cfg(target_os = "linux")]
+pub use git_manager::LocalGitRegistry;
+
+mod identity;
+mod password_workers;
+pub use identity::LocalIdentityStore;
+
+#[cfg(unix)]
+mod private_file;

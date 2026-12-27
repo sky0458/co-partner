@@ -1,4 +1,5 @@
 //! Application use-case entry points, delegating behavior to Domain only.
+use co_partner_contracts::identity::*;
 use co_partner_contracts::v1::*;
 use co_partner_domain::ControlDomain;
 
@@ -8,8 +9,208 @@ pub struct ControlService {
     domain: ControlDomain,
 }
 impl ControlService {
+    pub async fn wait_observation(&self, seen: u64) -> u64 {
+        self.domain.wait_observation(seen).await
+    }
+    pub async fn observation_stamp(&self, actor: &AuthContext) -> ControlResult<(i64, i64)> {
+        self.domain.observation_stamp(actor).await
+    }
+    pub async fn observe(
+        &self,
+        actor: &AuthContext,
+        q: &co_partner_contracts::observer::Observation,
+    ) -> ControlResult<co_partner_contracts::observer::ObservationPage> {
+        let mut page = self.domain.observe(actor, q).await?;
+        if let (co_partner_contracts::observer::Topic::Detail, Some(project)) =
+            (q.topic, q.project.as_ref())
+        {
+            let eligible = self
+                .domain
+                .work_item_list(
+                    actor,
+                    WorkItemList {
+                        project_id: project.clone(),
+                        limit: Some(100),
+                        cursor: None,
+                        run_id: None,
+                        requirement_id: q.requirement.clone(),
+                        phase: None,
+                        state: None,
+                        eligible_only: Some(true),
+                        capabilities: None,
+                    },
+                )
+                .await?;
+            page.meta["claimability"] = if !eligible.items.is_empty() {
+                "ELIGIBLE"
+            } else if eligible.next_cursor.is_some() {
+                "UNKNOWN"
+            } else {
+                "NOT_ELIGIBLE"
+            }
+            .into();
+        }
+        Ok(page)
+    }
     pub fn new(domain: ControlDomain) -> Self {
         Self { domain }
+    }
+    pub async fn web_login(
+        &self,
+        login: &str,
+        password: String,
+        prior: Option<&str>,
+    ) -> IdentityResult<co_partner_contracts::web_session::WebLoginResult> {
+        self.domain.web_login(login, password, prior).await
+    }
+    pub async fn web_validate(
+        &self,
+        raw: &str,
+    ) -> IdentityResult<co_partner_contracts::web_session::WebSessionInfo> {
+        self.domain.web_validate(raw).await
+    }
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> IdentityResult<bool> {
+        self.domain.web_revoke(raw, sid).await
+    }
+    pub async fn web_rotate(&self, raw: &str, password: String) -> IdentityResult<()> {
+        self.domain.web_rotate(raw, password).await
+    }
+    pub fn identity_enabled(&self) -> bool {
+        self.domain.identity_enabled()
+    }
+    pub async fn issue_web_setup(&self) -> IdentityResult<String> {
+        self.domain.issue_web_setup().await
+    }
+    pub async fn web_setup_status(
+        &self,
+    ) -> IdentityResult<co_partner_contracts::web_admin::SetupStatus> {
+        self.domain.web_setup_status().await
+    }
+    pub async fn web_enroll(
+        &self,
+        input: co_partner_contracts::web_admin::WebEnrollment,
+        setup: bool,
+    ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+        self.domain.web_enroll(input, setup).await
+    }
+    pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {
+        self.domain.workbench_identity(token).await
+    }
+    pub async fn identity_mutate(
+        &self,
+        token: &str,
+        cmd: co_partner_contracts::web_admin::IdentityEnvelope,
+    ) -> IdentityResult<serde_json::Value> {
+        self.domain.identity_mutate(token, cmd).await
+    }
+    pub async fn history_preview(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryBatch,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_preview(actor, input).await
+    }
+    pub async fn history_commit(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryCommit,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_commit(actor, input).await
+    }
+    pub async fn history_archive(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::history::HistoryArchive,
+    ) -> ControlResult<serde_json::Value> {
+        self.domain.history_archive(actor, input).await
+    }
+    pub async fn web_business(
+        &self,
+        actor: &AuthContext,
+        cmd: co_partner_contracts::web_admin::BusinessMutation,
+    ) -> ControlResult<serde_json::Value> {
+        use co_partner_contracts::web_admin::BusinessMutation::*;
+        macro_rules! result {
+            ($method:ident,$input:expr) => {
+                serde_json::to_value(self.domain.$method(actor, $input).await?.result).map_err(
+                    |_| ControlError {
+                        code: ErrorCode::InternalError,
+                        message: "Result encoding failed.".into(),
+                        retryable: false,
+                        details: Default::default(),
+                    },
+                )
+            };
+        }
+        match cmd {
+            ProjectCreate(v) => result!(project_register, v),
+            ProjectRename(v) => result!(web_project_rename, v),
+            ProjectPolicy(v) => result!(project_policy_update, v),
+            ProjectEnabled(v) => result!(project_set_enabled, v),
+            MemberSet(v) => result!(project_member_set, v),
+            ExecutorRegister(v) => result!(executor_register, v),
+            PrincipalDisable(v) => result!(web_disable_principal, v),
+            RequirementCreate(v) => result!(requirement_create, v),
+            RequirementUpdate(v) => result!(requirement_update, v),
+            RequirementArchive(v) => result!(web_requirement_archive, v),
+            RequirementActivate(v) => result!(requirement_activate, v),
+            RunPause(v) => result!(requirement_pause, v),
+            RunResume(v) => result!(requirement_resume, v),
+            RunCancel(v) => result!(requirement_cancel, v),
+            WorkPause(v) => result!(work_item_pause, v),
+            WorkResume(v) => result!(work_item_resume, v),
+            WorkCancel(v) => result!(work_item_cancel, v),
+            DecisionResolve(v) => result!(decision_resolve, v),
+            Reconcile(v) => result!(execution_reconcile, v),
+            EvidenceAttest(v) => result!(evidence_attest, v),
+        }
+    }
+    pub async fn identity_initialize(&self) -> IdentityResult<()> {
+        self.domain.identity_initialize().await
+    }
+    pub async fn identity_owner_preview(&self, id: &str) -> IdentityResult<OwnerBinding> {
+        self.domain.identity_owner_preview(id).await
+    }
+    pub async fn identity_enroll(
+        &self,
+        input: LocalNativeAccount,
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.domain.identity_enroll(input).await
+    }
+    pub async fn identity_account_checkpoint(
+        &self,
+        login: &str,
+    ) -> IdentityResult<NativeCredentialCheckpoint> {
+        self.domain.identity_account_checkpoint(login).await
+    }
+    pub async fn identity_account_preview(
+        &self,
+        login: &str,
+        recover: bool,
+    ) -> IdentityResult<NativeAccountPreview> {
+        self.domain.identity_account_preview(login, recover).await
+    }
+    pub async fn identity_rotate_local(
+        &self,
+        input: LocalPasswordChange,
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.domain.identity_rotate_local(input).await
+    }
+    pub async fn identity_change_authenticated(
+        &self,
+        actor: &AuthContext,
+        current: String,
+        new: String,
+    ) -> IdentityResult<()> {
+        self.domain
+            .identity_change_authenticated(actor, current, new)
+            .await
+    }
+    pub async fn identity_restore_lock(&self) -> IdentityResult<()> {
+        self.domain.identity_restore_lock().await
+    }
+    pub async fn identity_disable_login(&self, login: &str) -> IdentityResult<()> {
+        self.domain.identity_disable_login(login).await
     }
     pub async fn provision_local_human(&self, human: LocalHuman) -> ControlResult<()> {
         self.domain.provision_local_human(human).await
@@ -33,6 +234,21 @@ impl ControlService {
     }
     pub async fn reap_expired(&self) -> ControlResult<(usize, usize)> {
         self.domain.reap_expired().await
+    }
+    pub async fn key_auth(&self, raw: &str) -> IdentityResult<KeyIdentity> {
+        self.domain.key_auth(raw).await
+    }
+    pub async fn register_access_client(
+        &self,
+        r: ClientRegistration,
+    ) -> IdentityResult<serde_json::Value> {
+        self.domain.register_access_client(r).await
+    }
+    pub async fn first_access_key(&self, r: FirstKeyRequest) -> IdentityResult<serde_json::Value> {
+        self.domain.first_access_key(r).await
+    }
+    pub fn site_profile(&self) -> Option<SiteProfile> {
+        self.domain.site_profile()
     }
     pub async fn authenticate_remote_subject(
         &self,
@@ -137,6 +353,13 @@ impl ControlService {
         input: EvidenceAttest,
     ) -> ControlResult<ApiSuccess<Evidence>> {
         self.domain.evidence_attest(actor, input).await
+    }
+    pub async fn check_human_reviewer(
+        &self,
+        actor: &AuthContext,
+        project: &str,
+    ) -> ControlResult<()> {
+        self.domain.check_human_reviewer(actor, project).await
     }
     pub async fn review_submit(
         &self,

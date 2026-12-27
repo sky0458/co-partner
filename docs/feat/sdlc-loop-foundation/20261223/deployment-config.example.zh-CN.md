@@ -1,16 +1,13 @@
 # 受信部署配置样例（占位符，不含真实凭据）
 
-本页只提供配置形状及边界，**不能直接复制至真实系统开启公网服务**。真实Linux账户、IdP、域名、TLS、GitHub仓库及权限、外部代理与物理资源需用户确认。生产验收前仅在隔离测试环境运行；不需要Codex或Python运行服务。
+本页只提供配置形状及边界，**不能直接复制至真实系统开启公网服务**。真实Linux账户、域名、TLS、GitHub仓库及权限、外部代理与物理资源需用户确认。生产验收前仅在隔离测试环境运行；不需要Codex或Python运行服务。
 
 ## 环境变量样例
 
 ```ini
 CO_PARTNER_HTTP_ENABLED=1
 CO_PARTNER_HTTP_BIND=127.0.0.1:8080
-CO_PARTNER_OAUTH_ISSUER=https://idp.example.invalid
-CO_PARTNER_OAUTH_RESOURCE=https://mcp.example.invalid/mcp
-CO_PARTNER_OAUTH_JWKS_FILE=/etc/co-partner/public-jwks.json
-CO_PARTNER_OAUTH_ADMIN_SUBJECTS=explicit-test-admin-subject
+CO_PARTNER_ORIGIN=https://mcp.example.invalid
 CO_PARTNER_TRUSTED_GIT_URL=https://github.com/example/placeholder
 CO_PARTNER_TRUSTED_GIT_CHECKOUT=/srv/co-partner/trusted-checkout
 CO_PARTNER_GITHUB_BINDINGS_FILE=/etc/co-partner/workflow-bindings.json
@@ -18,7 +15,7 @@ CO_PARTNER_GITHUB_DELIVERY_BINDINGS_FILE=/etc/co-partner/delivery-bindings.json
 CO_PARTNER_TRUSTED_RESOURCES_FILE=/etc/co-partner/resource-registry.json
 ```
 
-JWT公钥JSON由真实受信issuer提供，部署时独立核验；不要生成伪造issuer公钥或把私钥放入此文件。对于私有repo，只在用户授权的deployment secret管理中配置最小只读 CO_PARTNER_GITHUB_READ_TOKEN；此示例没有该变量值。真实制品验证若使用受信本地build authority，采用 CO_PARTNER_TRUSTED_EVIDENCE_ROOT 替代GITHUB_BINDINGS_FILE（不能同时启用两套证据manager），私有build目录中ARTIFACT PASS必须是实际文件与绑定候选的SHA256。GitHub CI-only配置上无法获得生产Release artifact证明，请勿因此改用假provider文件。
+Web 登录 JWT 与 MCP 访问密钥独立。机器接入仅使用[邀请、客户端登记与访问密钥](../../../access-keys.zh-CN.md)；不需要配置外部身份提供者。对于私有repo，只在用户授权的deployment secret管理中配置最小只读 CO_PARTNER_GITHUB_READ_TOKEN；此示例没有该变量值。真实制品验证若使用受信本地build authority，采用 CO_PARTNER_TRUSTED_EVIDENCE_ROOT 替代GITHUB_BINDINGS_FILE（不能同时启用两套证据manager），私有build目录中ARTIFACT PASS必须是实际文件与绑定候选的SHA256。GitHub CI-only配置上无法获得生产Release artifact证明，请勿因此改用假provider文件。
 
 ## GitHub authority binding 形状
 
@@ -95,6 +92,7 @@ WantedBy=multi-user.target
 # http context (values example only; tune to real traffic)
 limit_req_zone $binary_remote_addr zone=co_partner_rate:10m rate=10r/s;
 limit_conn_zone $binary_remote_addr zone=co_partner_conn:10m;
+map $http_upgrade $co_up_conn { default upgrade; '' close; }
 
 server {
     listen 443 ssl;
@@ -112,7 +110,7 @@ server {
     location = /mcp {
         proxy_pass http://127.0.0.1:8080/mcp;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header Connection "";
         proxy_set_header X-Forwarded-For "";
         proxy_set_header X-Forwarded-Proto "";
@@ -122,15 +120,26 @@ server {
         proxy_read_timeout 65s;
     }
 
-    location = /.well-known/oauth-protected-resource/mcp {
-        proxy_pass http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp;
-        proxy_set_header Host $host;
+    location = /observe {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $co_up_conn;
+        proxy_buffering off;
+    }
+    # Same-origin registration, credential-protected Web control plane and static UI.
+    # The application restricts its routes; removed machine-auth paths return 404.
+    location = /health { return 404; }
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
         proxy_set_header X-Forwarded-For "";
         proxy_set_header X-Forwarded-Proto "";
     }
-
-    location / { return 404; }
 }
 ```
 
-实际必须另外用独立default TLS server拒绝未知Host，配防火墙只开放443、确保8080不可公网直达，以真实证书/域名验证请求Host、MCP Origin、token签发、代理超时/速率、长请求及网络故障。不以示例中占位域名或仅本地认证fixture作为生产通过。证书私钥路径仅示意，不应读、复制或上传实际密钥。
+实际必须另外用独立default TLS server拒绝未知Host，配防火墙只开放443、确保8080不可公网直达，以真实证书/域名验证请求Host、MCP Origin、邀请登记及密钥撤销、代理超时/速率、长请求及网络故障。不以示例中占位域名或仅本地认证fixture作为生产通过。证书私钥路径仅示意，不应读、复制或上传实际密钥。

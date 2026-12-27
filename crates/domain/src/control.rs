@@ -1,6 +1,7 @@
 //! Durable project and requirement invariants. No SQLx, HTTP, MCP or external I/O.
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use co_partner_contracts::identity::*;
 use co_partner_contracts::v1::{records::*, *};
 use co_partner_infrastructure::{
     ControlStore, ControlTransaction, SummaryFacts, TrustedDelivery, TrustedEvidence, TrustedGit,
@@ -15,6 +16,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "history.rs"]
+mod history;
+const HUMAN_REVIEW: &str = "human-review";
 const REGISTER: &str = "co_partner_project_register";
 const CREATE: &str = "co_partner_requirement_create";
 const UPDATE: &str = "co_partner_requirement_update";
@@ -23,6 +27,8 @@ const UPDATE: &str = "co_partner_requirement_update";
 #[derive(Clone)]
 pub struct ControlDomain {
     store: Arc<dyn ControlStore>,
+
+    identity: Option<Arc<co_partner_infrastructure::LocalIdentityStore>>,
     git: Option<Arc<dyn TrustedGit>>,
     evidence_manager: Option<Arc<dyn TrustedEvidence>>,
     delivery_manager: Option<Arc<dyn TrustedDelivery>>,
@@ -31,6 +37,191 @@ pub struct ControlDomain {
     reaper_position: Arc<Mutex<Option<PagePosition>>>,
 }
 impl ControlDomain {
+    pub async fn wait_observation(&self, seen: u64) -> u64 {
+        self.store.wait_observation(seen).await
+    }
+    pub async fn observation_stamp(&self, actor: &AuthContext) -> ControlResult<(i64, i64)> {
+        let mut tx = self.store.begin_read().await?;
+        authenticate(&mut *tx, actor).await?;
+        tx.observation_stamp(&actor.principal_id).await
+    }
+    pub async fn observe(
+        &self,
+        actor: &AuthContext,
+        q: &co_partner_contracts::observer::Observation,
+    ) -> ControlResult<co_partner_contracts::observer::ObservationPage> {
+        use co_partner_contracts::observer::Topic;
+        if matches!(
+            q.topic,
+            Topic::HistoryProjects | Topic::HistoryTasks | Topic::HistoryDetail
+        ) {
+            return self.observe_history(actor, q).await;
+        }
+        if !(1..=100).contains(&q.limit)
+            || q.page > 100_000
+            || q.priority.is_some_and(|v| v > 100)
+            || q.keyword.as_ref().is_some_and(|v| v.len() > 200)
+            || q.agent.as_ref().is_some_and(|v| !canonical_uuid(v))
+            || q.status.as_deref().is_some_and(|s| {
+                !matches!(
+                    s,
+                    "DRAFT"
+                        | "READY"
+                        | "ACTIVE"
+                        | "PAUSED"
+                        | "CANCELLING"
+                        | "CANCELLED"
+                        | "DONE"
+                        | "ATTENTION"
+                ) && !(q.topic == Topic::ManageUsers
+                    && matches!(s, "ENABLED_EXECUTOR" | "ENABLED_HUMAN"))
+            })
+        {
+            return Err(invalid("query"));
+        }
+        if matches!(q.topic, Topic::Detail | Topic::Body | Topic::ActiveAgents)
+            && (q.project.is_none() || !q.requirement.as_deref().is_some_and(canonical_uuid))
+        {
+            return Err(invalid("requirement"));
+        }
+        if matches!(q.topic, Topic::Body | Topic::ActiveAgents) {
+            let version = q.version.as_deref().ok_or_else(|| invalid("version"))?;
+            positive_integer(version, "version")?;
+        } else if q.version.is_some() {
+            return Err(invalid("version"));
+        }
+        if q.topic == Topic::ProjectRef && q.project.is_none() {
+            return Err(invalid("project"));
+        }
+        if matches!(
+            q.topic,
+            Topic::WebSessions
+                | Topic::ManageMe
+                | Topic::ManageUsers
+                | Topic::ManageClients
+                | Topic::ManageInvites
+                | Topic::ManageKeys
+                | Topic::ManageClientInvitations
+        ) {
+            if q.project.is_some() || q.requirement.is_some() {
+                return Err(invalid("management_query"));
+            }
+            let p = self.identity.as_ref().ok_or_else(not_found)?;
+            let sid = actor.web_session_id.as_deref().ok_or_else(|| {
+                error(
+                    ErrorCode::AuthenticationRequired,
+                    "Browser session required.",
+                )
+            })?;
+            let result = if q.topic == Topic::WebSessions {
+                p.web_sessions(sid, &actor.principal_id, actor.global_admin, q)
+                    .await
+            } else {
+                p.management_read(sid, &actor.principal_id, actor.global_admin, q)
+                    .await
+            };
+            let mut page = result.map_err(|_| {
+                error(
+                    ErrorCode::Forbidden,
+                    "Management observation requires the authorized human scope.",
+                )
+            })?;
+            if q.topic == Topic::ManageMe {
+                for row in &mut page.rows {
+                    if row["admin"].as_bool() == Some(true) {
+                        row["trustedRepositories"] =
+                            json!(self.git.as_ref().map_or_else(Vec::new, |g| g
+                                .trusted_repositories()
+                                .into_iter()
+                                .filter(|r| validate_repository_ref(r, "refs/heads/main").is_ok())
+                                .collect::<Vec<_>>()));
+                    }
+                }
+            }
+            return Ok(page);
+        }
+        let mut tx = self.store.begin_read().await?;
+        if matches!(
+            q.topic,
+            Topic::ManageProject
+                | Topic::ManageMembers
+                | Topic::ManageRequirements
+                | Topic::ManageRequirement
+                | Topic::ManageReconcile
+                | Topic::ManageDecisions
+        ) {
+            let project = q.project.as_deref().ok_or_else(|| invalid("project"))?;
+            if matches!(q.topic, Topic::ManageRequirement)
+                && (!q.requirement.as_deref().is_some_and(canonical_uuid) || q.limit != 1)
+            {
+                return Err(invalid("requirement"));
+            }
+            if !matches!(q.topic, Topic::ManageRequirement) && q.requirement.is_some() {
+                return Err(invalid("requirement"));
+            }
+            authorize(
+                &mut *tx,
+                actor,
+                project,
+                if matches!(
+                    q.topic,
+                    Topic::ManageProject
+                        | Topic::ManageMembers
+                        | Topic::ManageReconcile
+                        | Topic::ManageDecisions
+                ) {
+                    &["OWNER"]
+                } else {
+                    &["OWNER", "EDITOR"]
+                },
+            )
+            .await?;
+            if !tx
+                .principal(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.kind == "HUMAN")
+            {
+                return Err(error(ErrorCode::Forbidden, "Human management required."));
+            }
+            let mut page = tx
+                .observe(&actor.principal_id, q, Utc::now().timestamp_millis())
+                .await?;
+            if matches!(
+                q.topic,
+                Topic::ManageProject | Topic::ManageRequirements | Topic::ManageRequirement
+            ) {
+                let urls = self.git.as_ref().map_or_else(Vec::new, |g| {
+                    g.trusted_repositories()
+                        .into_iter()
+                        .filter(|r| {
+                            g.allows_binding(project, r)
+                                && validate_repository_ref(r, "refs/heads/main").is_ok()
+                        })
+                        .collect::<Vec<_>>()
+                });
+                if q.topic == Topic::ManageProject {
+                    for row in &mut page.rows {
+                        row["boundRepositories"] = json!(urls);
+                    }
+                } else {
+                    // EDITOR may prepare a draft from actual project-bound repos without
+                    // being granted OWNER-only project policy and activation operations.
+                    let p = tx.project(project).await?.ok_or_else(not_found)?;
+                    page.meta["boundRepositories"] = json!(urls);
+                    page.meta["defaultRepository"] = json!(p.repository_url);
+                    page.meta["defaultBaseRef"] = json!(p.target_ref);
+                }
+            }
+            return Ok(page);
+        }
+        if let Some(project) = &q.project {
+            authorize(&mut *tx, actor, project, &[]).await?
+        } else {
+            authenticate(&mut *tx, actor).await?
+        }
+        tx.observe(&actor.principal_id, q, Utc::now().timestamp_millis())
+            .await
+    }
     /// Construct the domain independently of the concrete database implementation.
     pub fn new(store: Arc<dyn ControlStore>) -> Self {
         Self {
@@ -39,11 +230,244 @@ impl ControlDomain {
             evidence_manager: None,
             delivery_manager: None,
             resource_manager: None,
+
+            identity: None,
             scan_positions: Arc::new(Mutex::new(BTreeMap::new())),
             reaper_position: Arc::new(Mutex::new(None)),
         }
     }
 
+    pub fn with_identity(mut self, p: Arc<co_partner_infrastructure::LocalIdentityStore>) -> Self {
+        self.identity = Some(p);
+        self
+    }
+    pub async fn web_login(
+        &self,
+        login: &str,
+        password: String,
+        prior: Option<&str>,
+    ) -> IdentityResult<co_partner_contracts::web_session::WebLoginResult> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_login(login, password, prior)
+            .await
+    }
+    pub async fn web_validate(
+        &self,
+        raw: &str,
+    ) -> IdentityResult<co_partner_contracts::web_session::WebSessionInfo> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_validate(raw)
+            .await
+    }
+    pub async fn web_revoke(&self, raw: &str, sid: &str) -> IdentityResult<bool> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_revoke(raw, sid)
+            .await
+    }
+    pub async fn web_rotate(&self, raw: &str, password: String) -> IdentityResult<()> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_rotate(raw, password)
+            .await
+    }
+    pub fn identity_enabled(&self) -> bool {
+        self.identity.is_some()
+    }
+    pub fn site_profile(&self) -> Option<SiteProfile> {
+        self.identity.as_ref().map(|s| s.profile().clone())
+    }
+    pub async fn key_auth(&self, raw: &str) -> IdentityResult<KeyIdentity> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::AccessDenied)?
+            .verify_key(raw)
+            .await
+    }
+    pub async fn register_access_client(
+        &self,
+        r: ClientRegistration,
+    ) -> IdentityResult<serde_json::Value> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::AccessDenied)?
+            .register_access_client(r)
+            .await
+    }
+    pub async fn first_access_key(&self, r: FirstKeyRequest) -> IdentityResult<serde_json::Value> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::AccessDenied)?
+            .first_access_key(r)
+            .await
+    }
+    pub async fn issue_web_setup(&self) -> IdentityResult<String> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .issue_web_setup()
+            .await
+    }
+    pub async fn web_setup_status(
+        &self,
+    ) -> IdentityResult<co_partner_contracts::web_admin::SetupStatus> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_setup_status()
+            .await
+    }
+    pub async fn web_enroll(
+        &self,
+        input: co_partner_contracts::web_admin::WebEnrollment,
+        setup: bool,
+    ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .web_enroll(input, setup)
+            .await
+    }
+    pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .workbench_identity(token)
+            .await
+    }
+    pub async fn identity_mutate(
+        &self,
+        token: &str,
+        cmd: co_partner_contracts::web_admin::IdentityEnvelope,
+    ) -> IdentityResult<Value> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .identity_mutate(token, cmd)
+            .await
+    }
+    pub async fn identity_initialize(&self) -> IdentityResult<()> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .initialize()
+            .await
+    }
+    pub async fn identity_owner_preview(&self, id: &str) -> IdentityResult<OwnerBinding> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .owner_preview(id)
+            .await
+    }
+    pub async fn identity_enroll(
+        &self,
+        input: LocalNativeAccount,
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .enroll(input)
+            .await
+    }
+    pub async fn identity_account_checkpoint(
+        &self,
+        login: &str,
+    ) -> IdentityResult<NativeCredentialCheckpoint> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .account_checkpoint(login)
+            .await
+    }
+    pub async fn identity_account_preview(
+        &self,
+        login: &str,
+        recover: bool,
+    ) -> IdentityResult<NativeAccountPreview> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .account_preview(login, recover)
+            .await
+    }
+    pub async fn identity_rotate_local(
+        &self,
+        input: LocalPasswordChange,
+    ) -> IdentityResult<NativeEnrollmentReceipt> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .rotate_local(input)
+            .await
+    }
+    pub async fn identity_change_authenticated(
+        &self,
+        actor: &AuthContext,
+        current: String,
+        new: String,
+    ) -> IdentityResult<()> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .change_authenticated(
+                &actor.principal_id,
+                actor
+                    .web_session_id
+                    .as_deref()
+                    .ok_or(IdentityError::AccessDenied)?,
+                current,
+                new,
+            )
+            .await
+    }
+    pub async fn identity_restore_lock(&self) -> IdentityResult<()> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .restore_lock()
+            .await
+    }
+    pub async fn identity_disable_login(&self, login: &str) -> IdentityResult<()> {
+        self.identity
+            .as_ref()
+            .ok_or(IdentityError::TemporarilyUnavailable)?
+            .disable_login(login)
+            .await
+    }
+    fn validate_repository_base(
+        &self,
+        project: &str,
+        base: Option<RepositoryBase>,
+    ) -> ControlResult<Option<RepositoryBase>> {
+        if let Some(b) = &base {
+            validate_repository_ref(&b.repository_url, &b.base_ref)?;
+            if b.base_ref.len() > 1024
+                || b.base_ref.ends_with('.')
+                || b.base_ref.ends_with('/')
+                || b.base_ref.starts_with("refs/heads/co-partner/")
+            {
+                return Err(invalid("base_ref"));
+            }
+            if self
+                .git
+                .as_ref()
+                .is_none_or(|g| !g.allows_binding(project, &b.repository_url))
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "The deployment does not authorize this repository for this project.",
+                ));
+            }
+        }
+        Ok(base)
+    }
     pub fn with_trusted_git(mut self, git: Arc<dyn TrustedGit>) -> Self {
         self.git = Some(git);
         self
@@ -97,6 +521,30 @@ impl ControlDomain {
             .await
     }
 
+    async fn native_owner_required(&self, tx: &mut dyn ControlTransaction) -> ControlResult<bool> {
+        Ok(self.identity.is_some() || tx.web_native_initialized().await?)
+    }
+
+    // A concurrently demoted native administrator cannot use a previously
+    // authenticated admin flag to cross a later serialized domain write.
+    // A missing account is never authority in an initialized deployment.
+    async fn current_global_admin(
+        &self,
+        tx: &mut dyn ControlTransaction,
+        actor: &AuthContext,
+    ) -> ControlResult<bool> {
+        if !actor.global_admin {
+            return Ok(false);
+        }
+        if let Some(native) = self.identity.as_ref() {
+            return Ok(tx
+                .native_admin_current(&actor.principal_id, &native.profile().issuer)
+                .await?
+                == Some(true));
+        }
+        Ok(true)
+    }
+
     /// Register or revise a preprovisioned executor. Global admin cannot grant themselves project roles.
     pub async fn executor_register(
         &self,
@@ -105,7 +553,7 @@ impl ControlDomain {
     ) -> ControlResult<ApiSuccess<PrincipalProfile>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
-        if !actor.global_admin
+        if !self.current_global_admin(&mut *tx, actor).await?
             || !tx
                 .principal(&actor.principal_id)
                 .await?
@@ -131,7 +579,16 @@ impl ControlDomain {
         let principal = tx
             .principal(&input.principal_id)
             .await?
-            .filter(|p| p.enabled && p.kind == "EXECUTOR")
+            .filter(|p| {
+                p.enabled
+                    && if p.kind == "HUMAN" {
+                        input.engine == HUMAN_REVIEW
+                            && p.id != actor.principal_id
+                            && input.model_label.is_none()
+                    } else {
+                        p.kind == "EXECUTOR" && input.engine != HUMAN_REVIEW
+                    }
+            })
             .ok_or_else(|| invalid("principal_id"))?;
         bounded_nonempty(&input.engine, 256, "engine")?;
         if let Some(label) = &input.model_label {
@@ -241,7 +698,13 @@ impl ControlDomain {
         if requested.len() != input.roles.len() || input.enabled && requested.is_empty() {
             return Err(invalid("roles"));
         }
-        if input.enabled && requested.contains("OWNER") && principal.kind != "HUMAN" {
+        let strict = self.native_owner_required(&mut *tx).await?;
+        let can_login =
+            principal.enabled && (!strict || tx.native_login_active(&principal.id).await?);
+        if input.enabled
+            && requested.contains("OWNER")
+            && (principal.kind != "HUMAN" || (strict && !can_login))
+        {
             return Err(invalid("roles"));
         }
         let old: BTreeSet<String> = tx
@@ -254,10 +717,14 @@ impl ControlDomain {
         } else {
             BTreeSet::new()
         };
-        if principal.enabled
+        if can_login
             && old.contains("OWNER")
             && !new.contains("OWNER")
-            && tx.count_enabled_owners(&project.id).await? <= 1
+            && if strict {
+                tx.count_enabled_native_owners(&project.id).await?
+            } else {
+                tx.count_enabled_owners(&project.id).await?
+            } <= 1
         {
             return Err(error(
                 ErrorCode::InvalidTransition,
@@ -281,6 +748,15 @@ impl ControlDomain {
         revoke_executions(&mut *tx, &context, affected).await?;
         tx.set_member_roles(&project.id, &principal.id, &removed, &added, context.now)
             .await?;
+        if !removed.is_empty() && principal.kind == "HUMAN" {
+            tx.revoke_web_sessions(
+                &principal.id,
+                &actor.principal_id,
+                "WEB_PROJECT_PERMISSION_REVOKED",
+                context.now / 1000,
+            )
+            .await?;
+        }
         if removed
             .iter()
             .any(|r| matches!(r.as_str(), "OWNER" | "REVIEWER" | "VERIFIER"))
@@ -349,6 +825,7 @@ impl ControlDomain {
                     principal_id: LEASE_REAPER_PRINCIPAL.into(),
                     global_admin: false,
                     request_id: new_id(),
+                    web_session_id: None,
                 };
                 let mut tx = self.store.begin_write().await?;
                 if !tx
@@ -386,6 +863,44 @@ impl ControlDomain {
                 Err(_) => deferred += 1,
             }
         }
+        if let Some(git) = &self.git {
+            let mut read = self.store.begin_read().await?;
+            let rows = read
+                .workspace_retirements(Utc::now().timestamp_millis())
+                .await?;
+            read.commit().await?;
+            for (proj, id) in rows {
+                // Global lock order: persisted write authority -> repository mutex ->
+                // cross-process directory lock. Never acquire SQLite while a Git
+                // lock is held. Revalidate stale scan rows under the write txn;
+                // another process cannot prepare or reclassify this worktree.
+                let mut t = self.store.begin_write().await?;
+                let Some((url, work_ref, attempts)) = t
+                    .workspace_retirement(&proj, &id, Utc::now().timestamp_millis())
+                    .await?
+                else {
+                    t.commit().await?;
+                    continue;
+                };
+                let result = git.retire_workspace(&proj, &url, &work_ref).await;
+                match result {
+                    Ok(()) => t.workspace_phase(&proj, &id, "RETIRED", None).await?,
+                    Err(e) if e.retryable => {
+                        // Backoff starts at the actual failed attempt, not the
+                        // potentially old timestamp of the initial expiry sweep.
+                        t.workspace_cleanup_defer(
+                            &proj,
+                            &id,
+                            attempts,
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await?
+                    }
+                    Err(_) => t.workspace_phase(&proj, &id, "RETAINED", None).await?,
+                }
+                t.commit().await?;
+            }
+        }
         Ok((expired, deferred))
     }
     /// Resolve only a preprovisioned authenticated issuer/subject; no token or caller-supplied UUID is stored.
@@ -403,13 +918,14 @@ impl ControlDomain {
             .ok_or_else(|| {
                 error(
                     ErrorCode::AuthenticationRequired,
-                    "Unknown or disabled OAuth subject.",
+                    "Unknown or disabled principal.",
                 )
             })?;
         let actor = AuthContext {
             principal_id: p.id,
             global_admin: admin_scope && p.kind == "HUMAN",
             request_id: new_id(),
+            web_session_id: None,
         };
         tx.commit().await?;
         Ok(actor)
@@ -446,7 +962,7 @@ impl ControlDomain {
     ) -> ControlResult<ApiSuccess<ProjectResult>> {
         let mut tx = self.store.begin_write().await?;
         authenticate(&mut *tx, actor).await?;
-        if !actor.global_admin
+        if !self.current_global_admin(&mut *tx, actor).await?
             || !tx
                 .principal(&actor.principal_id)
                 .await?
@@ -473,39 +989,26 @@ impl ControlDomain {
                     "The project owner must be an enabled preprovisioned human.",
                 )
             })?;
+        if self.native_owner_required(&mut *tx).await? {
+            if !tx.native_login_active(&owner.id).await? {
+                return Err(invalid("owner_principal_id"));
+            }
+            if self
+                .git
+                .as_ref()
+                .is_none_or(|g| !g.trusted_repositories().contains(&input.repository_url))
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Select a repository already registered by the deployment operator.",
+                ));
+            }
+        }
         if !canonical_uuid(&owner.id) {
             return Err(invalid("owner_principal_id"));
         }
-        validate_project(&input)?;
-        validate_policy(&input.policy)?;
-        let policy_json = canonical(&input.policy)?;
-        let row = ProjectRow {
-            id: new_id(),
-            slug: input.slug,
-            name: input.name,
-            repository_url: input.repository_url,
-            target_ref: input.target_ref,
-            enabled: true,
-            policy_version: 1,
-            revision: 1,
-            created_at_ms: context.now,
-            updated_at_ms: context.now,
-        };
-        let policy_row = PolicyRow {
-            project_id: row.id.clone(),
-            version: 1,
-            digest: digest(policy_json.as_bytes()),
-            policy_json,
-            created_by: actor.principal_id.clone(),
-            created_at_ms: context.now,
-        };
-        let result = ProjectResult {
-            project: project_dto(&row)?,
-            policy: policy_dto(&policy_row)?,
-        };
-        tx.insert_project(&row).await?;
-        tx.insert_policy(&policy_row).await?;
-        tx.insert_owner(&row.id, &owner.id, context.now).await?;
+        let result = register_project_rows(&mut *tx, actor, &input, new_id(), context.now).await?;
+        let row = &result.project;
         let event = context.event(
             &row.id,
             "PROJECT",
@@ -622,6 +1125,195 @@ impl ControlDomain {
         Ok(response)
     }
 
+    pub async fn web_project_rename(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::ProjectRename,
+    ) -> ControlResult<ApiSuccess<Project>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.name, 1024, "name")?;
+        let cx = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "web_project_rename",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let mut p = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if p.revision != expected
+            || !tx
+                .web_project_rename(&p.id, &input.name, expected, cx.now)
+                .await?
+        {
+            return Err(conflict(p.revision));
+        }
+        p.name = input.name;
+        p.revision += 1;
+        p.updated_at_ms = cx.now;
+        let result = project_dto(&p)?;
+        let event = cx.event(
+            &p.id,
+            "PROJECT",
+            &p.id,
+            "PROJECT_RENAMED",
+            json!({"revision":p.revision.to_string()}),
+        );
+        let response = cx.finish(&mut *tx, result, event).await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn web_requirement_archive(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::ArchiveRequirement,
+    ) -> ControlResult<ApiSuccess<Value>> {
+        let mut tx = self.store.begin_write().await?;
+        authorize(&mut *tx, actor, &input.project_id, &["OWNER", "EDITOR"]).await?;
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let cx = WriteContext::new(
+            actor,
+            Some(&input.project_id),
+            "web_requirement_archive",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        let row = tx
+            .requirement(&input.project_id, &input.requirement_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let expected = positive_integer(&input.expected_revision, "expected_revision")?;
+        if row.revision != expected {
+            return Err(conflict(row.revision));
+        }
+        if tx
+            .latest_run(&row.project_id, &row.id, None)
+            .await?
+            .is_some_and(|r| matches!(r.state.as_str(), "ACTIVE" | "PAUSED" | "CANCELLING"))
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Cancel and independently reconcile the active Run before archiving.",
+            ));
+        }
+        if !tx
+            .web_requirement_archive(
+                &row.project_id,
+                &row.id,
+                &actor.principal_id,
+                input.archived,
+                expected,
+                cx.now,
+            )
+            .await?
+        {
+            return Err(conflict(expected));
+        }
+        let event = cx.event(
+            &row.project_id,
+            "REQUIREMENT",
+            &row.id,
+            if input.archived {
+                "REQUIREMENT_ARCHIVED"
+            } else {
+                "REQUIREMENT_RESTORED"
+            },
+            json!({"revision":(expected+1).to_string(),"reason":audit_reason(&input.reason)}),
+        );
+        let response = cx
+            .finish(
+                &mut *tx,
+                json!({"id":row.id,"archived":input.archived,"revision":(expected+1).to_string()}),
+                event,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+    pub async fn web_disable_principal(
+        &self,
+        actor: &AuthContext,
+        input: co_partner_contracts::web_admin::DisablePrincipal,
+    ) -> ControlResult<ApiSuccess<Value>> {
+        let mut tx = self.store.begin_write().await?;
+        authenticate(&mut *tx, actor).await?;
+        if !actor.global_admin
+            || actor.principal_id == input.principal_id
+            || !canonical_uuid(&input.principal_id)
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Only another authorized human administrator may disable an identity.",
+            ));
+        }
+        key(&input.idempotency_key)?;
+        bounded_nonempty(&input.reason, 4096, "reason")?;
+        let cx = WriteContext::new(
+            actor,
+            None,
+            "web_disable_principal",
+            &input.idempotency_key,
+            &input,
+        )?;
+        if let Some(r) = cx.replay(&mut *tx).await? {
+            tx.commit().await?;
+            return Ok(r);
+        }
+        if !tx
+            .web_principal_disable_allowed(&actor.principal_id, &input.principal_id)
+            .await?
+        {
+            return Err(error(ErrorCode::Forbidden,"The identity cannot be disabled; preserve the last enabled administrator and project OWNER."));
+        }
+        let live = tx.live_executions(Some(&input.principal_id), None).await?;
+        revoke_executions(&mut *tx, &cx, live).await?;
+        invalidate_manual_authorizations(&mut *tx, &cx, None, Some(&input.principal_id)).await?;
+        tx.revoke_web_sessions(
+            &input.principal_id,
+            &actor.principal_id,
+            "WEB_PRINCIPAL_DISABLED",
+            cx.now / 1000,
+        )
+        .await?;
+        if !tx
+            .web_principal_disable(&input.principal_id, cx.now)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Identity already inactive.",
+            ));
+        }
+        let mut event = cx.event(
+            "",
+            "PRINCIPAL",
+            &input.principal_id,
+            "PRINCIPAL_DISABLED",
+            json!({"reason":audit_reason(&input.reason)}),
+        );
+        event.project_id = None;
+        let response = cx
+            .finish(
+                &mut *tx,
+                json!({"id":input.principal_id,"enabled":false}),
+                event,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
     /// Disable new scheduling/delivery eligibility without directly changing existing leases.
     pub async fn project_set_enabled(
         &self,
@@ -693,13 +1385,28 @@ impl ControlDomain {
         if let Some(reference) = &input.external_ref {
             bounded_nonempty(reference, 512, "external_ref")?;
         }
-        let content = Content::new(
+        let mut content = Content::new(
             &input.title,
             &input.body_markdown,
             &input.acceptance_criteria,
             &input.references,
             input.priority.unwrap_or(50),
         )?;
+        let base = if input.repository_base.is_none()
+            && self
+                .git
+                .as_ref()
+                .is_some_and(|g| g.manages_project(&input.project_id))
+        {
+            let pr = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+            Some(RepositoryBase {
+                repository_url: pr.repository_url,
+                base_ref: pr.target_ref,
+            })
+        } else {
+            input.repository_base
+        };
+        content.base = self.validate_repository_base(&input.project_id, base)?;
         let row = RequirementRow {
             id: new_id(),
             project_id: input.project_id.clone(),
@@ -752,6 +1459,12 @@ impl ControlDomain {
             .requirement(&input.project_id, &input.requirement_id)
             .await?
             .ok_or_else(not_found)?;
+        if tx.requirement_archived(&row.project_id, &row.id).await? {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Restore the archived requirement before editing.",
+            ));
+        }
         if row.revision != expected {
             return Err(conflict(row.revision));
         }
@@ -775,12 +1488,18 @@ impl ControlDomain {
         let priority = input
             .priority
             .unwrap_or(u8::try_from(prior.priority).map_err(|_| internal())?);
-        let content = Content::new(
+        let mut content = Content::new(
             &input.title,
             &input.body_markdown,
             &input.acceptance_criteria,
             &input.references,
             priority,
+        )?;
+        content.base = self.validate_repository_base(
+            &input.project_id,
+            input
+                .repository_base
+                .or(decode_repo(&prior.repository_base_json)?),
         )?;
         row.head_version = row.head_version.checked_add(1).ok_or_else(internal)?;
         row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
@@ -834,11 +1553,33 @@ impl ControlDomain {
             if !p.enabled {
                 return Err(error(ErrorCode::ProjectDisabled, "Project is disabled."));
             }
+            let v = pre
+                .version(
+                    &input.project_id,
+                    &input.requirement_id,
+                    positive_integer(&input.version, "version")?,
+                )
+                .await?
+                .ok_or_else(not_found)?;
+            let b = self.validate_repository_base(
+                &input.project_id,
+                decode_repo(&v.repository_base_json)?,
+            )?;
+            if self.native_owner_required(&mut *pre).await? && b.is_none() {
+                return Err(error(ErrorCode::Forbidden,"The deployment operator must bind this new project UUID to a trusted repository, and the requirement must select its base branch before activation."));
+            }
+            let p = scoped_project(p, &v.repository_base_json)?;
             pre.commit().await?;
             let verified = git
                 .verify_base(&p.repository_url, &p.target_ref, &input.base_sha)
                 .await?;
             validate_base_proof(&input.base_sha, &verified)?;
+            if b.is_some() && verified.target_sha != input.base_sha {
+                return Err(error(
+                    ErrorCode::RevisionConflict,
+                    "Base branch advanced; review and reselect the exact tip.",
+                ));
+            }
             Some(verified)
         } else {
             None
@@ -867,6 +1608,15 @@ impl ControlDomain {
             .requirement(&input.project_id, &input.requirement_id)
             .await?
             .ok_or_else(not_found)?;
+        if tx
+            .requirement_archived(&requirement.project_id, &requirement.id)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::InvalidTransition,
+                "Restore the archived requirement before activation.",
+            ));
+        }
         let expected = positive_integer(&input.expected_revision, "expected_revision")?;
         if requirement.revision != expected {
             return Err(conflict(requirement.revision));
@@ -915,6 +1665,18 @@ impl ControlDomain {
             .version(&project.id, &requirement.id, version)
             .await?
             .ok_or_else(internal)?;
+        if self.native_owner_required(&mut *tx).await? && content.repository_base_json.is_none() {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Select an operator-authorized repository and base branch before activation.",
+            ));
+        }
+        if content.repository_base_json.is_some() && proof.is_none() {
+            return Err(error(
+                ErrorCode::EvidenceUnverified,
+                "Selected repository unavailable.",
+            ));
+        }
         let policy_record = tx
             .policy(&project.id, project.policy_version)
             .await?
@@ -940,6 +1702,7 @@ impl ControlDomain {
                 criterion_ids: criteria.iter().map(|c| c.id.clone()).collect(),
                 depends_on: vec![],
                 required_capabilities: Vec::new(),
+                phase_required_capabilities: None,
                 allowed_paths: policy.allowed_paths.clone(),
                 resource_keys: policy.resource_policy.exclusive_keys.clone(),
             }],
@@ -951,6 +1714,7 @@ impl ControlDomain {
             .map(|i| (i.key.clone(), new_id()))
             .collect();
         let run = RunRow {
+            repository_base_json: content.repository_base_json.clone(),
             id: new_id(),
             project_id: project.id.clone(),
             requirement_id: requirement.id.clone(),
@@ -994,6 +1758,7 @@ impl ControlDomain {
                 dependency_ids: item.depends_on.iter().map(|key| ids[key].clone()).collect(),
                 allowed_paths: item.allowed_paths,
                 required_capabilities: item.required_capabilities,
+                phase_required_capabilities: item.phase_required_capabilities,
                 resource_keys: resources.clone(),
                 phase: WorkPhase::Develop,
                 state: WorkState::Queued,
@@ -1054,6 +1819,56 @@ impl ControlDomain {
     /// Real atomic claim for the currently implemented DEVELOP phase.
     /// No execution authorization is emitted without a fresh trusted Git observation.
     pub async fn work_item_claim(
+        &self,
+        actor: &AuthContext,
+        input: WorkItemClaim,
+    ) -> ControlResult<ApiSuccess<ClaimResult>> {
+        let project = input.project_id.clone();
+        let mut result = self.claim_lease(actor, input).await?;
+        let spec = match &result.result {
+            ClaimResult::Claimed { assignment, .. } if assignment.run.repository_base.is_some() => {
+                Some(assignment.workspace_spec.clone())
+            }
+            _ => None,
+        };
+        if let Some(s) = spec {
+            let git = self.git.as_ref().ok_or_else(internal)?;
+            // Never create a late orphan after cancellation/reconciliation and
+            // retirement. Acquire the persistent write authority before Git's
+            // repo/host locks and check the actual fence both before and after
+            // preparing. Any cancelled/expired/failed preparation stays PENDING
+            // for the same independently authorized retirement path. A replay
+            // must not remove a tree another legitimate caller already received.
+            let mut tx = self.store.begin_write().await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *tx,
+                actor,
+                &project,
+                &result,
+            )
+            .await?;
+            let path = git.prepare_workspace(&project, &s).await?;
+            verify_claim_replay(
+                self.resource_manager.as_deref(),
+                &mut *tx,
+                actor,
+                &project,
+                &result,
+            )
+            .await?;
+            if let ClaimResult::Claimed { assignment, .. } = &result.result {
+                tx.workspace_phase(&project, &assignment.execution.id, "ACTIVE", Some(&path))
+                    .await?;
+            }
+            tx.commit().await?;
+            if let ClaimResult::Claimed { assignment, .. } = &mut result.result {
+                assignment.workspace_spec.worktree_path = Some(path);
+            }
+        }
+        Ok(result)
+    }
+    async fn claim_lease(
         &self,
         actor: &AuthContext,
         input: WorkItemClaim,
@@ -1149,6 +1964,15 @@ impl ControlDomain {
                         .run_by_id(project_id, &candidate.run_id)
                         .await?
                         .ok_or_else(internal)?;
+                    let project = scoped_project(project.clone(), &run.repository_base_json)?;
+                    if run.repository_base_json.is_some()
+                        && self
+                            .git
+                            .as_ref()
+                            .is_none_or(|g| !g.allows_binding(project_id, &project.repository_url))
+                    {
+                        continue;
+                    }
                     let frozen = policy_dto(
                         &page_tx
                             .policy(project_id, run.policy_version)
@@ -1219,11 +2043,11 @@ impl ControlDomain {
                         }
                     }
                     if !busy {
-                        qualified.push((candidate, run, source, deps, frozen));
+                        qualified.push((candidate, run, source, deps, frozen, project));
                     }
                 }
                 page_tx.commit().await?;
-                for (candidate, run, source, deps, frozen) in qualified {
+                for (candidate, run, source, deps, frozen, project) in qualified {
                     let position = claim_position(&candidate);
                     let check = tokio::time::timeout_at(deadline, async {
                         let base = git
@@ -1388,6 +2212,7 @@ impl ControlDomain {
                 "Repository changed during verification.",
             ));
         }
+        let current_project = scoped_project(current_project, &observed_run.repository_base_json)?;
         let mut candidates = tx
             .claim_candidates(
                 project_id,
@@ -1664,6 +2489,10 @@ impl ControlDomain {
             return Err(conflict(expected));
         }
         tx.insert_execution(&execution).await?;
+        if run.repository_base_json.is_some() {
+            tx.workspace_phase(project_id, &execution.id, "PENDING", None)
+                .await?;
+        }
         for resource in &resources {
             tx.reserve_resource(&new_id(), project_id, &execution.id, resource, context.now)
                 .await?;
@@ -1712,6 +2541,7 @@ impl ControlDomain {
                 .collect::<ControlResult<_>>()?,
             execution: execution_dto(&execution)?,
             workspace_spec: WorkspaceSpec {
+                worktree_path: None,
                 repository_url: current_project.repository_url,
                 target_ref: current_project.target_ref,
                 checkout_sha: item
@@ -2173,6 +3003,7 @@ impl ControlDomain {
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let project = scoped_project(project, &run.repository_base_json)?;
         let dep_rows = pre
             .dependency_outputs(&project.id, &run.id, &item.id)
             .await?;
@@ -2375,7 +3206,10 @@ impl ControlDomain {
             .run_by_id(&input.project_id, &item.run_id)
             .await?
             .ok_or_else(internal)?;
-        let actual_project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let actual_project = scoped_project(
+            tx.project(&input.project_id).await?.ok_or_else(not_found)?,
+            &run.repository_base_json,
+        )?;
         if positive_integer(&input.fence, "fence")? != execution.fence
             || item.fence_seq != execution.fence
         {
@@ -2910,6 +3744,15 @@ impl ControlDomain {
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let bound_item = pre
+            .work_row(&project.id, &row.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let bound_run = pre
+            .run_by_id(&project.id, &bound_item.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let project = scoped_project(project, &bound_run.repository_base_json)?;
         let source = if input.verification == EvidenceVerification::Verified {
             Some(
                 pre.candidate_source(&project.id, &row.work_item_id, row.candidate_epoch)
@@ -3061,6 +3904,7 @@ impl ControlDomain {
             .run_by_id(&input.project_id, &input.run_id)
             .await?
             .ok_or_else(not_found)?;
+        let project = scoped_project(project, &run.repository_base_json)?;
         let item = tx
             .work_row(&input.project_id, &input.work_item_id)
             .await?
@@ -3090,6 +3934,12 @@ impl ControlDomain {
                 ));
             }
             if manual && input.kind == EvidenceKind::Reconciliation {
+                if e.principal_id == actor.principal_id {
+                    return Err(error(
+                        ErrorCode::Forbidden,
+                        "Independent cessation evidence is required.",
+                    ));
+                }
                 let ended = e.ended_at_ms.ok_or_else(|| {
                     error(
                         ErrorCode::InvalidTransition,
@@ -3273,7 +4123,10 @@ impl ControlDomain {
             &input.idempotency_key,
             &input,
         )?;
-        if tx.project(&project.id).await?.as_ref() != Some(&project)
+        if scoped_project(
+            tx.project(&project.id).await?.ok_or_else(not_found)?,
+            &run.repository_base_json,
+        )? != project
             || tx.run_by_id(&project.id, &run.id).await?.as_ref() != Some(&run)
             || tx.work_row(&project.id, &item.id).await?.as_ref() != Some(&item)
         {
@@ -3288,6 +4141,7 @@ impl ControlDomain {
                 .await?
                 .ok_or_else(not_found)?;
             if e.fence != *fence
+                || e.principal_id == actor.principal_id
                 || e.ended_at_ms != Some(*ended)
                 || e.reconciliation_state != "PENDING"
             {
@@ -3408,6 +4262,31 @@ impl ControlDomain {
     }
 
     /// Independent REVIEW settlement; immutable verdict, criterion evidence and findings.
+    /// Explicitly interactive review: no executor or impersonated identity may enter.
+    pub async fn check_human_reviewer(
+        &self,
+        actor: &AuthContext,
+        project: &str,
+    ) -> ControlResult<()> {
+        let mut tx = self.store.begin_read().await?;
+        authorize(&mut *tx, actor, project, &["REVIEWER"]).await?;
+        if !tx
+            .principal(&actor.principal_id)
+            .await?
+            .is_some_and(|p| p.enabled && p.kind == "HUMAN")
+            || !tx
+                .executor_profile(&actor.principal_id)
+                .await?
+                .is_some_and(|p| p.enabled && p.engine == HUMAN_REVIEW)
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "An independently enrolled human reviewer is required.",
+            ));
+        }
+        tx.commit().await
+    }
+
     pub async fn review_submit(
         &self,
         actor: &AuthContext,
@@ -3455,6 +4334,7 @@ impl ControlDomain {
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let project = scoped_project(project, &run.repository_base_json)?;
         let frozen = policy_dto(
             &pre.policy(&project.id, run.policy_version)
                 .await?
@@ -3948,6 +4828,7 @@ impl ControlDomain {
         bounded_nonempty(&input.reason, 4096, "reason")?;
         let mut read = self.store.begin_read().await?;
         authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *read, actor, &input.project_id, &input.run_id).await?;
         if let Some(r) = context.replay(&mut *read).await? {
             read.commit().await?;
             return Ok(r);
@@ -4015,6 +4896,7 @@ impl ControlDomain {
         }
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *tx, actor, &input.project_id, &input.run_id).await?;
         if let Some(r) = context.replay(&mut *tx).await? {
             tx.commit().await?;
             return Ok(r);
@@ -4109,10 +4991,16 @@ impl ControlDomain {
             .ok_or_else(|| delivery_gate_error("Trusted delivery provider required."))?;
         let mut read = self.store.begin_read().await?;
         authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *read, actor, &input.project_id, &input.run_id).await?;
         let project = read
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let bound = read
+            .run_by_id(&project.id, &initial.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let project = scoped_project(project, &bound.repository_base_json)?;
         let op = read
             .delivery_operation(&initial.project_id, &initial.id)
             .await?
@@ -4180,6 +5068,7 @@ impl ControlDomain {
             .await?;
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *tx, actor, &input.project_id, &input.run_id).await?;
         if let Some(result) = ctx.replay(&mut *tx).await? {
             tx.commit().await?;
             return Ok(result);
@@ -4233,6 +5122,10 @@ impl ControlDomain {
         {
             let mut read = self.store.begin_read().await?;
             authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+            if let Some(d) = read.delivery(&input.project_id, &input.delivery_id).await? {
+                check_delivery_capabilities(&mut *read, actor, &input.project_id, &d.run_id)
+                    .await?;
+            }
             if let Some(result) = context.replay(&mut *read).await? {
                 read.commit().await?;
                 return Ok(result);
@@ -4256,6 +5149,9 @@ impl ControlDomain {
         }
         let mut read = self.store.begin_read().await?;
         authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(d) = read.delivery(&input.project_id, &input.delivery_id).await? {
+            check_delivery_capabilities(&mut *read, actor, &input.project_id, &d.run_id).await?;
+        }
         if let Some(r) = context.replay(&mut *read).await? {
             read.commit().await?;
             return Ok(r);
@@ -4302,6 +5198,9 @@ impl ControlDomain {
         };
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(d) = tx.delivery(&input.project_id, &input.delivery_id).await? {
+            check_delivery_capabilities(&mut *tx, actor, &input.project_id, &d.run_id).await?;
+        }
         if let Some(r) = context.replay(&mut *tx).await? {
             tx.commit().await?;
             return Ok(r);
@@ -4438,10 +5337,18 @@ impl ControlDomain {
         }
         let mut read = self.store.begin_read().await?;
         authorize(&mut *read, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(d) = read.delivery(&input.project_id, &input.delivery_id).await? {
+            check_delivery_capabilities(&mut *read, actor, &input.project_id, &d.run_id).await?;
+        }
         let project = read
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let bound = read
+            .run_by_id(&project.id, &initial.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let project = scoped_project(project, &bound.repository_base_json)?;
         let op = read
             .delivery_operation(&initial.project_id, &initial.id)
             .await?
@@ -4469,6 +5376,9 @@ impl ControlDomain {
             .await?;
         let mut tx = self.store.begin_write().await?;
         authorize(&mut *tx, actor, &input.project_id, &["OWNER"]).await?;
+        if let Some(d) = tx.delivery(&input.project_id, &input.delivery_id).await? {
+            check_delivery_capabilities(&mut *tx, actor, &input.project_id, &d.run_id).await?;
+        }
         if let Some(result) = ctx.replay(&mut *tx).await? {
             tx.commit().await?;
             return Ok(result);
@@ -4566,10 +5476,16 @@ impl ControlDomain {
         }
         let mut pre = self.store.begin_read().await?;
         authorize(&mut *pre, actor, &input.project_id, &["OWNER"]).await?;
+        check_delivery_capabilities(&mut *pre, actor, &input.project_id, &initial.run_id).await?;
         let project = pre
             .project(&input.project_id)
             .await?
             .ok_or_else(not_found)?;
+        let bound = pre
+            .run_by_id(&project.id, &initial.run_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let project = scoped_project(project, &bound.repository_base_json)?;
         let op = pre
             .delivery_operation(&initial.project_id, &initial.id)
             .await?
@@ -4745,7 +5661,10 @@ impl ControlDomain {
         let mut tx = self.store.begin_write().await?;
         let still_authorized = authorize(&mut *tx, actor, &input.project_id, &["OWNER"])
             .await
-            .is_ok();
+            .is_ok()
+            && check_delivery_capabilities(&mut *tx, actor, &input.project_id, &initial.run_id)
+                .await
+                .is_ok();
         if !still_authorized && observed.is_none() {
             return Err(error(
                 ErrorCode::Forbidden,
@@ -4939,6 +5858,7 @@ impl ControlDomain {
             .run_by_id(project_id, run_id)
             .await?
             .ok_or_else(not_found)?;
+        let project = scoped_project(project, &run.repository_base_json)?;
         let item = tx
             .work_row(project_id, &run.delivery_item_id)
             .await?
@@ -5487,6 +6407,12 @@ impl ControlDomain {
             .execution_row(&input.project_id, &input.execution_id)
             .await?
             .ok_or_else(not_found)?;
+        if ex.principal_id == actor.principal_id {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Independent cessation reconciliation is required.",
+            ));
+        }
         if ex.reconciliation_state != "PENDING" || matches!(ex.state.as_str(), "LEASED" | "RUNNING")
         {
             return Err(error(
@@ -5541,6 +6467,7 @@ impl ControlDomain {
                 let metadata: Value =
                     serde_json::from_str(&e.metadata_json).map_err(|_| internal())?;
                 if e.execution_id.as_ref() != Some(&ex.id)
+                    || e.created_by == ex.principal_id
                     || e.work_item_id != w.id
                     || e.candidate_epoch != ex.candidate_epoch
                     || e.candidate_sha != ex.candidate_sha
@@ -6038,8 +6965,7 @@ impl ControlDomain {
         let roles = tx.roles(&project.id, &actor.principal_id).await?;
         let mut items = Vec::new();
         for r in page.items {
-            let required: Vec<String> =
-                serde_json::from_str(&r.required_capabilities_json).map_err(|_| internal())?;
+            let required = required_for_phase(&r)?;
             if input
                 .capabilities
                 .as_ref()
@@ -6886,6 +7812,18 @@ async fn authenticate(tx: &mut dyn ControlTransaction, actor: &AuthContext) -> C
             "An enabled authenticated principal is required.",
         ));
     }
+    if let Some(sid) = actor.web_session_id.as_deref() {
+        let now = Utc::now().timestamp();
+        if !tx
+            .web_session_current(sid, &actor.principal_id, actor.global_admin, now)
+            .await?
+        {
+            return Err(error(
+                ErrorCode::AuthenticationRequired,
+                "The browser session is no longer active.",
+            ));
+        }
+    }
     Ok(())
 }
 async fn authorize(
@@ -7022,6 +7960,46 @@ fn normalized_path(path: &str) -> bool {
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
+async fn register_project_rows(
+    tx: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    input: &ProjectRegister,
+    id: String,
+    now: i64,
+) -> ControlResult<ProjectResult> {
+    validate_project(input)?;
+    validate_policy(&input.policy)?;
+    let policy_json = canonical(&input.policy)?;
+    let row = ProjectRow {
+        id,
+        slug: input.slug.clone(),
+        name: input.name.clone(),
+        repository_url: input.repository_url.clone(),
+        target_ref: input.target_ref.clone(),
+        enabled: true,
+        policy_version: 1,
+        revision: 1,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let policy_row = PolicyRow {
+        project_id: row.id.clone(),
+        version: 1,
+        digest: digest(policy_json.as_bytes()),
+        policy_json,
+        created_by: actor.principal_id.clone(),
+        created_at_ms: now,
+    };
+    let result = ProjectResult {
+        project: project_dto(&row)?,
+        policy: policy_dto(&policy_row)?,
+    };
+    tx.insert_project(&row).await?;
+    tx.insert_policy(&policy_row).await?;
+    tx.insert_owner(&row.id, &input.owner_principal_id, now)
+        .await?;
+    Ok(result)
+}
 fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
     bounded_nonempty(&input.name, 1024, "name")?;
     bounded_nonempty(&input.slug, 128, "slug")?;
@@ -7032,7 +8010,10 @@ fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
     {
         return Err(invalid("slug"));
     }
-    let url = url::Url::parse(&input.repository_url).map_err(|_| invalid("repository_url"))?;
+    validate_repository_ref(&input.repository_url, &input.target_ref)
+}
+fn validate_repository_ref(repository_url: &str, target: &str) -> ControlResult<()> {
+    let url = url::Url::parse(repository_url).map_err(|_| invalid("repository_url"))?;
     if !matches!(url.scheme(), "https" | "ssh")
         || url.host_str().is_none()
         || url.password().is_some()
@@ -7042,7 +8023,7 @@ fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
     {
         return Err(invalid("repository_url"));
     }
-    let target = &input.target_ref;
+
     if !target.starts_with("refs/heads/")
         || target.len() <= 11
         || target.contains("..")
@@ -7399,7 +8380,60 @@ async fn reviewer_eligible(
         capabilities: None,
         lease_seconds: None,
     };
-    Ok(claim_security(resources, item, &profile, frozen, current, &input)?.is_some())
+    // Revalidate the *review* authorization even after the work item has advanced to delivery.
+    let mut review = item.clone();
+    review.phase = "REVIEW".into();
+    Ok(claim_security(resources, &review, &profile, frozen, current, &input)?.is_some())
+}
+async fn check_delivery_capabilities(
+    t: &mut dyn ControlTransaction,
+    actor: &AuthContext,
+    project: &str,
+    run: &str,
+) -> ControlResult<()> {
+    let mut needed = BTreeSet::new();
+    for item in t.run_items(project, run).await? {
+        if let Some(raw) = item.phase_required_capabilities_json {
+            let caps: PhaseCapabilities = serde_json::from_str(&raw).map_err(|_| internal())?;
+            needed.extend(caps.deliver);
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let deny = || error(ErrorCode::Forbidden, "Missing frozen DELIVER capability.");
+    let p = t
+        .executor_profile(&actor.principal_id)
+        .await?
+        .filter(|p| p.enabled)
+        .ok_or_else(deny)?;
+    let actual: BTreeSet<String> =
+        serde_json::from_str(&p.capabilities_json).map_err(|_| internal())?;
+    let project_row = t.project(project).await?.ok_or_else(not_found)?;
+    let run_row = t.run_by_id(project, run).await?.ok_or_else(not_found)?;
+    let current = policy_dto(
+        &t.policy(project, project_row.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    let frozen = policy_dto(
+        &t.policy(project, run_row.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    if needed.is_subset(&actual)
+        && frozen.allowed_engines.contains(&p.engine)
+        && current.allowed_engines.contains(&p.engine)
+        && needed.iter().all(|cap| {
+            frozen.allowed_capabilities.contains(cap) && current.allowed_capabilities.contains(cap)
+        })
+    {
+        Ok(())
+    } else {
+        Err(deny())
+    }
 }
 fn delivery_gate_error(message: &str) -> ControlError {
     error(ErrorCode::DeliveryGateFailed, message)
@@ -7414,6 +8448,7 @@ async fn delivery_gate(
         .run_by_id(&p.project.id, &p.run.id)
         .await?
         .ok_or_else(not_found)?;
+    let project = scoped_project(project, &run.repository_base_json)?;
     let item = tx
         .work_row(&p.project.id, &p.item.id)
         .await?
@@ -7772,11 +8807,11 @@ async fn claim_profile(
     let principal = tx
         .principal(&actor.principal_id)
         .await?
-        .filter(|p| p.enabled && p.kind == "EXECUTOR")
-        .ok_or_else(|| error(ErrorCode::Forbidden, "A registered executor is required."))?;
+        .filter(|p| p.enabled && matches!(p.kind.as_str(), "HUMAN" | "EXECUTOR"))
+        .ok_or_else(|| error(ErrorCode::Forbidden, "A registered actor is required."))?;
     tx.executor_profile(&principal.id)
         .await?
-        .filter(|p| p.enabled)
+        .filter(|p| p.enabled && (p.engine == HUMAN_REVIEW) == (principal.kind == "HUMAN"))
         .ok_or_else(|| {
             error(
                 ErrorCode::Forbidden,
@@ -7834,6 +8869,19 @@ fn validate_claim_input(input: &WorkItemClaim, profile: &ExecutorProfileRow) -> 
     }
     Ok(())
 }
+fn required_for_phase(item: &WorkRow) -> ControlResult<Vec<String>> {
+    if let Some(raw) = &item.phase_required_capabilities_json {
+        let cap: PhaseCapabilities = serde_json::from_str(raw).map_err(|_| internal())?;
+        return match item.phase.as_str() {
+            "DEVELOP" => Ok(cap.develop),
+            "VALIDATE" => Ok(cap.validate),
+            "REVIEW" => Ok(cap.review),
+            "DELIVER" => Ok(cap.deliver),
+            _ => Err(internal()),
+        };
+    }
+    serde_json::from_str(&item.required_capabilities_json).map_err(|_| internal())
+}
 fn claim_security(
     resources_manager: Option<&TrustedResourceManager>,
     item: &WorkRow,
@@ -7842,15 +8890,15 @@ fn claim_security(
     current: &Policy,
     input: &WorkItemClaim,
 ) -> ControlResult<Option<Vec<String>>> {
-    if !frozen.allowed_engines.contains(&profile.engine)
+    if (profile.engine == HUMAN_REVIEW && item.phase != "REVIEW")
+        || !frozen.allowed_engines.contains(&profile.engine)
         || !current.allowed_engines.contains(&profile.engine)
     {
         return Ok(None);
     }
     let registered: Vec<String> =
         serde_json::from_str(&profile.capabilities_json).map_err(|_| internal())?;
-    let required: Vec<String> =
-        serde_json::from_str(&item.required_capabilities_json).map_err(|_| internal())?;
+    let required = required_for_phase(item)?;
     let paths: Vec<String> =
         serde_json::from_str(&item.allowed_paths_json).map_err(|_| internal())?;
     if required.iter().any(|c| {
@@ -8005,6 +9053,12 @@ fn work_dto(
         criterion_ids: serde_json::from_str(&r.criterion_ids_json).map_err(|_| internal())?,
         dependency_ids: deps,
         allowed_paths: serde_json::from_str(&r.allowed_paths_json).map_err(|_| internal())?,
+        phase_required_capabilities: r
+            .phase_required_capabilities_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| internal())?,
         required_capabilities: serde_json::from_str(&r.required_capabilities_json)
             .map_err(|_| internal())?,
         resource_keys: serde_json::from_str(&r.resource_keys_json).map_err(|_| internal())?,
@@ -8115,6 +9169,24 @@ fn validate_plan(
             return Err(plan_invalid());
         }
         covered.extend(item_criteria);
+        if let Some(stages) = &item.phase_required_capabilities {
+            if !item.required_capabilities.is_empty()
+                || [
+                    &stages.develop,
+                    &stages.validate,
+                    &stages.review,
+                    &stages.deliver,
+                ]
+                .into_iter()
+                .any(|s| {
+                    s.len() > 100
+                        || has_duplicates(s)
+                        || s.iter().any(|c| !policy.allowed_capabilities.contains(c))
+                })
+            {
+                return Err(plan_invalid());
+            }
+        }
         if item.allowed_paths.is_empty()
             || item.allowed_paths.len() > 100
             || item.required_capabilities.len() > 100
@@ -8226,6 +9298,7 @@ fn stable_criteria(old: &[AcceptanceCriterion], new: &[AcceptanceCriterion]) -> 
 }
 
 struct Content<'a> {
+    base: Option<RepositoryBase>,
     title: &'a str,
     body: &'a str,
     acceptance: &'a [AcceptanceCriterion],
@@ -8280,6 +9353,7 @@ impl<'a> Content<'a> {
             }
         }
         Ok(Self {
+            base: None,
             title,
             body,
             acceptance,
@@ -8294,8 +9368,12 @@ impl<'a> Content<'a> {
         actor: &str,
         now: i64,
     ) -> ControlResult<VersionRow> {
-        let content = json!({"title":self.title,"body_markdown":self.body,"acceptance_criteria":self.acceptance,"references":self.references,"priority":self.priority});
+        let mut content = json!({"title":self.title,"body_markdown":self.body,"acceptance_criteria":self.acceptance,"references":self.references,"priority":self.priority});
+        if let Some(b) = &self.base {
+            content["repository_base"] = serde_json::to_value(b).map_err(|_| internal())?;
+        }
         Ok(VersionRow {
+            repository_base_json: self.base.as_ref().map(canonical).transpose()?,
             project_id: row.project_id.clone(),
             requirement_id: row.id.clone(),
             version,
@@ -8309,6 +9387,19 @@ impl<'a> Content<'a> {
             created_at_ms: now,
         })
     }
+}
+fn decode_repo(raw: &Option<String>) -> ControlResult<Option<RepositoryBase>> {
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| internal())
+}
+fn scoped_project(mut p: ProjectRow, raw: &Option<String>) -> ControlResult<ProjectRow> {
+    if let Some(b) = decode_repo(raw)? {
+        p.repository_url = b.repository_url;
+        p.target_ref = b.base_ref;
+    }
+    Ok(p)
 }
 fn project_dto(r: &ProjectRow) -> ControlResult<Project> {
     Ok(Project {
@@ -8353,6 +9444,7 @@ fn run_dto(r: &RunRow) -> ControlResult<Run> {
         _ => return Err(internal()),
     };
     Ok(Run {
+        repository_base: decode_repo(&r.repository_base_json)?,
         id: r.id.clone(),
         project_id: r.project_id.clone(),
         requirement_id: r.requirement_id.clone(),
@@ -8375,6 +9467,7 @@ fn run_dto(r: &RunRow) -> ControlResult<Run> {
 }
 fn version_dto(r: &VersionRow) -> ControlResult<RequirementVersion> {
     Ok(RequirementVersion {
+        repository_base: decode_repo(&r.repository_base_json)?,
         project_id: r.project_id.clone(),
         requirement_id: r.requirement_id.clone(),
         version: r.version.to_string(),
@@ -8412,6 +9505,7 @@ fn requirement_result(
             updated_at: dt(row.updated_at_ms)?,
         },
         version: RequirementVersion {
+            repository_base: decode_repo(&selected.repository_base_json)?,
             project_id: selected.project_id.clone(),
             requirement_id: selected.requirement_id.clone(),
             version: selected.version.to_string(),

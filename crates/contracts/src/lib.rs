@@ -41,3 +41,13 @@ pub enum RequirementError {
 
 /// Stable v1 data contracts shared by the four adjacent application layers.
 pub mod v1;
+
+pub mod observer;
+
+pub mod identity;
+
+pub mod web_admin;
+
+pub mod history;
+
+pub mod web_session;
