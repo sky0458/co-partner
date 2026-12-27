@@ -92,9 +92,12 @@ def main(binary):
                   const descriptor=Object.getOwnPropertyDescriptor(WebSocket.prototype,"onmessage");
                   const send=WebSocket.prototype.send, keyIds=new Set(), held=[];
                   let holding=false;
-                  window.holdKeyFrames=()=>{holding=true;};
-                  window.heldKeyFrames=()=>held.length;
-                  window.releaseKeyFrames=()=>{holding=false;for(const deliver of held.splice(0))deliver()};
+                  window.holdKeyFrames=()=>{holding=true;delete document.documentElement.dataset.cpHeldKeySnapshot};
+                  window.releaseKeyFrames=()=>{
+                    holding=false;
+                    delete document.documentElement.dataset.cpHeldKeySnapshot;
+                    for(const deliver of held.splice(0))deliver();
+                  };
                   WebSocket.prototype.send=function(data){
                     if(typeof data==="string"){
                       const m=JSON.parse(data);
@@ -107,7 +110,11 @@ def main(binary):
                       descriptor.set.call(this,function(e){
                         const f=JSON.parse(e.data);
                         if(holding && keyIds.has(f.id)){
-                          held.push(()=>handler.call(this,e));return;
+                          held.push(()=>handler.call(this,e));
+                          // A test-only DOM marker allows Playwright's native
+                          // locator wait without page-side eval under strict CSP.
+                          if(f.type==="snapshot")document.documentElement.dataset.cpHeldKeySnapshot="true";
+                          return;
                         }
                         handler.call(this,e);
                       });
@@ -310,7 +317,7 @@ def main(binary):
                     rot=mutation("identity",lambda:rm2.get_by_role("button",name="确认轮换",exact=True).click())
                     assert auth(grace_rot["access_key"])==401 and auth(rot["access_key"])==200 and auth(ck)==200
                     page.get_by_role("dialog",name=re.compile("密钥已轮换")).get_by_role("button",name="我已保存").click()
-                    page.wait_for_function("window.heldKeyFrames() > 0",timeout=15000)
+                    page.locator('html[data-cp-held-key-snapshot="true"]').wait_for(state="attached",timeout=15000)
                     # Even if the user dismisses the one-time receipt before the
                     # WS snapshot arrives, no committed-away capability remains actionable.
                     sync=page.get_by_test_id("key-sync")
