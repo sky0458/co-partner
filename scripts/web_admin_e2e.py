@@ -24,7 +24,9 @@ def web_login(client,login,password,origin):
     assert response.status_code==200,response.status_code
     return web_headers(response.cookies.get("__Host-cp_web_session"),response.json()["session"]["csrf"],origin)
 def browser_login(page,login,password):
-    page.get_by_label("登录名").fill(login);page.get_by_label("密码").fill(password)
+    form=page.get_by_role("form",name="登录工作台",exact=True)
+    form.wait_for(state="visible")
+    form.get_by_label("登录名",exact=True).fill(login);form.get_by_label("密码",exact=True).fill(password)
     with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/web/login" and r.request.method=="POST",timeout=20000) as result:
         page.get_by_role("button",name="登录",exact=True).click()
     assert result.value.status==200
@@ -91,7 +93,14 @@ def main(binary):
                 assert rr.value.status==200
                 admin_id=rr.value.json()["principal_id"];recovery=rr.value.json()["recovery_code"];assert len(recovery)==43
                 page.get_by_test_id("recovery-code").wait_for()
-                page.get_by_role("button",name="我已妥善保存，前往登录").click()
+                saved=page.get_by_role("button",name="我已妥善保存，前往登录")
+                # A failed status refresh must not restore the consumed setup form.
+                page.route("**/ui/setup",lambda route:route.abort(),times=1)
+                saved.click()
+                page.get_by_role("alert").wait_for()
+                assert page.locator("#cp-setup-code").count()==0
+                assert page.get_by_test_id("recovery-code").is_visible()
+                saved.click()
                 admin_token,admin_csrf=browser_login(page,"fixtureadmin",password)
 
                 def mutation(path,click):

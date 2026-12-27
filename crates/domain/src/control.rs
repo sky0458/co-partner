@@ -257,24 +257,23 @@ impl ControlDomain {
                 }
             }
         }
-        if q.topic == Topic::Inbox && actor.global_admin {
+        // Key warnings are account-wide, not project data. They follow all project entries
+        // in the logical inbox; count all eligible rows, fetch only this page's remainder.
+        if q.topic == Topic::Inbox && q.project.is_none() && actor.global_admin {
             if let (Some(id_store), Some(sid)) =
                 (self.identity.as_ref(), actor.web_session_id.as_deref())
             {
-                if let Ok(keys) = id_store
-                    .expiring_keys_inbox(sid, &actor.principal_id, true)
+                let entries = page.meta["total"].as_u64().ok_or_else(internal)?;
+                let offset = (u64::from(q.limit) * u64::from(q.page)).saturating_sub(entries);
+                let room = q.limit.saturating_sub(page.rows.len() as u32);
+                let (keys, total) = id_store
+                    .expiring_keys_page(sid, &actor.principal_id, room, offset)
                     .await
-                {
-                    let extra = keys.len();
-                    if extra > 0 {
-                        let room = (q.limit as usize).saturating_sub(page.rows.len());
-                        page.rows.extend(keys.into_iter().take(room));
-                        let total = page.meta["total"].as_u64().unwrap_or(0) + extra as u64;
-                        page.meta["total"] = json!(total);
-                        if let Some(counts) = page.meta["counts"].as_object_mut() {
-                            counts.insert("expiringKey".into(), json!(extra));
-                        }
-                    }
+                    .map_err(|_| error(ErrorCode::Forbidden, "Inbox authorization unavailable."))?;
+                page.rows.extend(keys);
+                page.meta["total"] = json!(entries + total);
+                if total > 0 {
+                    page.meta["counts"]["expiringKey"] = json!(total);
                 }
             }
         }

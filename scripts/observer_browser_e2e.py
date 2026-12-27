@@ -158,6 +158,11 @@ def main():
                     },
                 )
             )
+            require(other.tool("co_partner_project_member_set", {
+                "project_id":second,"principal_id":EXECUTOR,"idempotency_key":key(505),
+                "expected_revision":"1","roles":["DEVELOPER"],"enabled":True,
+                "reason":"shared executor across synthetic fixture projects"
+            }))
             activated = require(
                 owner.tool(
                     "co_partner_requirement_activate",

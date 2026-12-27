@@ -3608,5 +3608,102 @@ async fn redesigned_observer_board_inbox_detail_and_executors() {
     // Admin sees all executors even without project membership.
     let admin_execs = domain.observe(&auth(ADMIN, true), &exec_q).await.unwrap();
     assert_eq!(admin_execs.rows.len(), 1);
+    // A shared executor has a separate membership and a live lease in the private project.
+    let mut private_cmd = project_command(9810);
+    private_cmd.owner_principal_id = STRANGER.into();
+    let private = domain
+        .project_register(&auth(ADMIN, true), private_cmd)
+        .await
+        .unwrap()
+        .result
+        .project;
+    domain.project_member_set(&auth(STRANGER,false),serde_json::from_value(json!({
+        "project_id":private.id,"expected_revision":"1","idempotency_key":key(9811),
+        "principal_id":exec_id,"roles":["DEVELOPER"],"enabled":true,"reason":"private assignment"
+    })).unwrap()).await.unwrap();
+    let second_req = domain
+        .requirement_create(
+            &auth(STRANGER, false),
+            requirement_command(&private.id, 9812),
+        )
+        .await
+        .unwrap()
+        .result
+        .requirement;
+    let second = domain.requirement_activate(&auth(STRANGER,false),serde_json::from_value(json!({
+        "project_id":private.id,"requirement_id":second_req.id,"version":"1","expected_revision":"1","idempotency_key":key(9813),"base_sha":"b".repeat(40)
+    })).unwrap()).await.unwrap().result;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(_dir.path().join("test.db"))
+            .foreign_keys(true),
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO executions(id,project_id,work_item_id,phase,attempt_no,fence,principal_id,state,lease_duration_ms,leased_at_ms,lease_expires_at_ms,hard_deadline_ms,candidate_epoch,work_ref) VALUES ('observer-lease',?,?,'DEVELOP',1,1,?,'RUNNING',60000,100,4102444800000,4102444800000,0,'refs/heads/fixture')")
+        .bind(&private.id).bind(&second.work_items[0].id).bind(exec_id).execute(&pool).await.unwrap();
+    for filter in [None, Some(project.id.clone())] {
+        let q = Observation {
+            project: filter,
+            ..exec_q.clone()
+        };
+        let page = domain.observe(&auth(OWNER, false), &q).await.unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(page.rows[0]["projects"][0]["projectId"], project.id);
+        assert_eq!(page.rows[0]["inflight"], 0);
+    }
+    let both = domain.observe(&auth(ADMIN, true), &exec_q).await.unwrap();
+    assert_eq!(both.rows[0]["projects"].as_array().unwrap().len(), 2);
+    assert_eq!(both.rows[0]["inflight"], 1);
+    // A user in both projects still gets only the requested partition. Project B
+    // has a lease but no inbox items; project A has one paused run.
+    domain.project_member_set(&auth(STRANGER,false),serde_json::from_value(json!({
+        "project_id":private.id,"expected_revision":"2","idempotency_key":key(9814),
+        "principal_id":OWNER,"roles":["EDITOR"],"enabled":true,"reason":"temporary membership"
+    })).unwrap()).await.unwrap();
+    let filtered = Observation {
+        project: Some(private.id.clone()),
+        ..inbox_q.clone()
+    };
+    let inbox_b = domain
+        .observe(&auth(OWNER, false), &filtered)
+        .await
+        .unwrap();
+    assert!(inbox_b.rows.is_empty());
+    assert_eq!(inbox_b.meta["total"], 0);
+    let filtered = Observation {
+        project: Some(private.id.clone()),
+        ..exec_q.clone()
+    };
+    let b = domain
+        .observe(&auth(OWNER, false), &filtered)
+        .await
+        .unwrap();
+    assert_eq!(b.rows[0]["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(b.rows[0]["projects"][0]["projectId"], private.id);
+    assert_eq!(b.rows[0]["inflight"], 1);
+    domain
+        .project_member_set(
+            &auth(STRANGER, false),
+            serde_json::from_value(json!({
+                "project_id":private.id,"expected_revision":"3","idempotency_key":key(9815),
+                "principal_id":OWNER,"roles":[],"enabled":false,"reason":"end temporary assignment"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after = domain.observe(&auth(OWNER, false), &exec_q).await.unwrap();
+    assert_eq!(after.rows[0]["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(after.rows[0]["inflight"], 0);
+    assert_eq!(
+        domain
+            .observe(&auth(OWNER, false), &filtered)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
     assert_eq!(Topic::Inbox, inbox_q.topic);
 }

@@ -1,5 +1,5 @@
 WITH permitted AS (
- SELECT DISTINCT project_id FROM project_members WHERE principal_id=?1 AND revoked_at_ms IS NULL
+ SELECT DISTINCT project_id FROM project_members WHERE principal_id=?1 AND revoked_at_ms IS NULL AND (?4 IS NULL OR project_id=?4)
 ),
 latest_runs AS MATERIALIZED (
  SELECT r.id AS req_id, r.project_id, p.name AS project_name, v.title AS req_title,

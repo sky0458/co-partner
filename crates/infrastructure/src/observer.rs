@@ -151,11 +151,18 @@ impl SqliteControlTransaction {
                 }
             }
             Topic::Executors => {
-                // Global admin sees all executors (including unassigned); non-admins see executors in visible projects.
-                let scope = if admin {
-                    "(?2 IS NULL OR EXISTS(SELECT 1 FROM project_members pm WHERE pm.principal_id=p.id AND pm.project_id=?2 AND pm.revoked_at_ms IS NULL))"
+                // Use the same set for membership, nested project descriptors and live leases.
+                // An unrestricted administrator can also see executors that have no projects.
+                let permitted = if admin {
+                    "SELECT id AS project_id FROM projects WHERE (?2 IS NULL OR id=?2)"
                 } else {
-                    "EXISTS(SELECT 1 FROM project_members pm JOIN project_members me ON me.project_id=pm.project_id AND me.principal_id=?1 AND me.revoked_at_ms IS NULL WHERE pm.principal_id=p.id AND pm.revoked_at_ms IS NULL AND (?2 IS NULL OR pm.project_id=?2))"
+                    "SELECT DISTINCT project_id FROM project_members WHERE principal_id=?1 AND revoked_at_ms IS NULL AND (?2 IS NULL OR project_id=?2)"
+                };
+                let assigned = "EXISTS(SELECT 1 FROM project_members pm JOIN permitted v ON v.project_id=pm.project_id WHERE pm.principal_id=p.id AND pm.revoked_at_ms IS NULL)";
+                let scope = if admin && q.project.is_none() {
+                    "1"
+                } else {
+                    assigned
                 };
                 let rel = format!(
                     "SELECT p.id,p.display_name AS label,p.enabled,ep.engine,ep.model_label AS model,\
@@ -167,12 +174,12 @@ impl SqliteControlTransaction {
                      AND (?5 IS NULL OR (?5='ENABLED_EXECUTOR' AND p.enabled=1))"
                 );
                 let sql = format!(
-                    "WITH d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY enabled DESC,label,id LIMIT ?6 OFFSET ?7) \
+                    "WITH permitted AS MATERIALIZED ({permitted}), d AS MATERIALIZED (SELECT * FROM ({rel}) ORDER BY enabled DESC,label,id LIMIT ?6 OFFSET ?7) \
                      SELECT json_object(\
                       'id',id,'label',label,'enabled',enabled,'engine',engine,'model',model,\
                       'capabilities',json(capabilities),'profileRevision',profileRevision,'profileEnabled',profileEnabled,\
-                      'inflight',(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?8 AND (?2 IS NULL OR e.project_id=?2)),\
-                      'projects',json(coalesce((SELECT json_group_array(json_object('projectId',pr.id,'projectName',pr.name,'roles',json(coalesce((SELECT json_group_array(m2.role) FROM project_members m2 WHERE m2.project_id=pr.id AND m2.principal_id=d.id AND m2.revoked_at_ms IS NULL),'[]')))) FROM projects pr WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=pr.id AND m.principal_id=d.id AND m.revoked_at_ms IS NULL)),'[]'))\
+                      'inflight',(SELECT count(*) FROM executions e WHERE e.principal_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?8 AND e.project_id IN (SELECT project_id FROM permitted)),\
+                      'projects',json(coalesce((SELECT json_group_array(json_object('projectId',pr.id,'projectName',pr.name,'roles',json(coalesce((SELECT json_group_array(m2.role ORDER BY m2.role) FROM project_members m2 WHERE m2.project_id=pr.id AND m2.principal_id=d.id AND m2.revoked_at_ms IS NULL),'[]')))) FROM projects pr JOIN permitted v ON v.project_id=pr.id WHERE EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=pr.id AND m.principal_id=d.id AND m.revoked_at_ms IS NULL)),'[]'))\
                      ) FROM d ORDER BY enabled DESC,label,id"
                 );
                 let raw = sqlx::query_scalar(&sql)
@@ -187,15 +194,17 @@ impl SqliteControlTransaction {
                     .fetch_all(&mut *self.tx)
                     .await
                     .map_err(storage)?;
-                let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-                    .bind(actor)
-                    .bind(&q.project)
-                    .bind(&q.agent)
-                    .bind(&q.keyword)
-                    .bind(&q.status)
-                    .fetch_one(&mut *self.tx)
-                    .await
-                    .map_err(storage)?;
+                let total: i64 = sqlx::query_scalar(&format!(
+                    "WITH permitted AS MATERIALIZED ({permitted}) SELECT count(*) FROM ({rel})"
+                ))
+                .bind(actor)
+                .bind(&q.project)
+                .bind(&q.agent)
+                .bind(&q.keyword)
+                .bind(&q.status)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(storage)?;
                 ObservationPage {
                     rows: decode(raw)?,
                     meta: json!({"total":total}),
@@ -257,6 +266,7 @@ impl SqliteControlTransaction {
                     .bind(actor)
                     .bind(n)
                     .bind(offset)
+                    .bind(&q.project)
                     .fetch_one(&mut *self.tx)
                     .await
                     .map_err(storage)?;

@@ -431,15 +431,13 @@ impl LocalIdentityStore {
         })
     }
     /// Returns active, non-rotated access keys expiring within 7 days for the Inbox view.
-    pub async fn expiring_keys_inbox(
+    pub async fn expiring_keys_page(
         &self,
         sid: &str,
         principal: &str,
-        admin: bool,
-    ) -> IdentityResult<Vec<Value>> {
-        if !admin {
-            return Ok(Vec::new());
-        }
+        limit: u32,
+        offset: u64,
+    ) -> IdentityResult<(Vec<Value>, u64)> {
         let now = time()?;
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
@@ -450,30 +448,33 @@ impl LocalIdentityStore {
             .await
             .map_err(unavailable)?;
         if is_admin != Some(1) {
-            t.commit().await.map_err(unavailable)?;
-            return Ok(Vec::new());
+            return Err(E::AccessDenied);
         }
         let horizon = now.saturating_add(KEY_EXPIRY_WARNING_SECS);
-        let raw: Vec<String> = sqlx::query_scalar(
-            "SELECT json_object('id','key:'||k.id,'kind','expiringKey','keyId',k.id,'clientId',k.client_id,'clientLabel',c.name,'actorId',i.actor_id,'actorLabel',p.display_name,'label',k.label,'expires',k.expires_sec,'at',k.expires_sec*1000) \
-             FROM mcp_access_keys k \
-             JOIN mcp_clients c ON c.id=k.client_id \
-             JOIN mcp_invitations i ON i.id=c.invitation_id \
-             JOIN principals p ON p.id=i.actor_id \
-             WHERE k.revoked_sec IS NULL AND c.revoked_sec IS NULL AND p.enabled=1 \
-               AND k.expires_sec IS NOT NULL AND k.expires_sec>?1 AND k.expires_sec<=?2 \
-               AND NOT EXISTS(SELECT 1 FROM identity_admin_events ev WHERE ev.previous_key_id=k.id AND ev.event_name='MCP_KEY_ROTATED') \
-             ORDER BY k.expires_sec ASC, k.id LIMIT 50",
-        )
-        .bind(now)
-        .bind(horizon)
-        .fetch_all(&mut *t)
-        .await
-        .map_err(unavailable)?;
+        let rel = "FROM mcp_access_keys k JOIN mcp_clients c ON c.id=k.client_id \
+                   JOIN mcp_invitations i ON i.id=c.invitation_id JOIN principals p ON p.id=i.actor_id \
+                   WHERE k.revoked_sec IS NULL AND c.revoked_sec IS NULL AND p.enabled=1 \
+                   AND k.expires_sec>?1 AND k.expires_sec<=?2 \
+                   AND NOT EXISTS(SELECT 1 FROM identity_admin_events ev WHERE ev.previous_key_id=k.id AND ev.event_name='MCP_KEY_ROTATED')";
+        let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) {rel}"))
+            .bind(now)
+            .bind(horizon)
+            .fetch_one(&mut *t)
+            .await
+            .map_err(unavailable)?;
+        let raw: Vec<String> = if limit == 0 || offset >= total as u64 {
+            Vec::new()
+        } else {
+            sqlx::query_scalar(&format!("SELECT json_object('id','key:'||k.id,'kind','expiringKey','keyId',k.id,'clientId',k.client_id,'clientLabel',c.name,'actorId',i.actor_id,'actorLabel',p.display_name,'label',k.label,'expires',k.expires_sec,'at',k.expires_sec*1000) {rel} ORDER BY k.expires_sec,k.id LIMIT ?3 OFFSET ?4"))
+                .bind(now).bind(horizon).bind(i64::from(limit)).bind(offset as i64)
+                .fetch_all(&mut *t).await.map_err(unavailable)?
+        };
         t.commit().await.map_err(unavailable)?;
-        raw.into_iter()
+        let rows = raw
+            .into_iter()
             .map(|s| serde_json::from_str(&s).map_err(unavailable))
-            .collect()
+            .collect::<IdentityResult<_>>()?;
+        Ok((rows, total as u64))
     }
 }
 
@@ -687,8 +688,8 @@ mod tests {
         assert_eq!(new_row["inGrace"], json!(0));
 
         // Old key in grace does NOT trigger expiring_keys_inbox warning.
-        let inbox_keys = auth
-            .expiring_keys_inbox(&login.info.session_id, &login.info.principal_id, true)
+        let (inbox_keys, _) = auth
+            .expiring_keys_page(&login.info.session_id, &login.info.principal_id, 100, 0)
             .await
             .unwrap();
         assert!(inbox_keys.is_empty());
@@ -728,11 +729,29 @@ mod tests {
             .await
             .is_ok());
         // Expiring within 3 days appears in expiring_keys_inbox.
-        let inbox_keys = auth
-            .expiring_keys_inbox(&login.info.session_id, &login.info.principal_id, true)
+        let (inbox_keys, _) = auth
+            .expiring_keys_page(&login.info.session_id, &login.info.principal_id, 100, 0)
             .await
             .unwrap();
         assert_eq!(inbox_keys.len(), 1);
         assert_eq!(inbox_keys[0]["keyId"], rotated2["id"]);
+        // Synthetic public IDs and test-only digests in the isolated file database.
+        for n in 0..53 {
+            sqlx::query("INSERT INTO mcp_access_keys(id,client_id,digest,label,created_sec,expires_sec) VALUES(?,?,?,?,?,?)")
+                .bind(format!("warn-{n:02}")).bind(&client_id).bind(format!("{n:064x}")).bind("Fixture").bind(1).bind(time().unwrap()+3600)
+                .execute(&repo.pool).await.unwrap();
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for offset in [0, 20, 40, 60] {
+            let (rows, total) = auth
+                .expiring_keys_page(&login.info.session_id, &login.info.principal_id, 20, offset)
+                .await
+                .unwrap();
+            assert_eq!(total, 54);
+            for row in rows {
+                assert!(ids.insert(row["keyId"].as_str().unwrap().to_owned()));
+            }
+        }
+        assert_eq!(ids.len(), 54);
     }
 }

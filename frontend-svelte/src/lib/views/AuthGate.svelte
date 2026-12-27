@@ -43,9 +43,14 @@
         redirect: "error",
       });
       if (!r.ok) throw Error();
-      status = await r.json();
+      const next = await r.json();
+      if (typeof next.initialized !== "boolean") throw Error();
+      status = next;
+      return next.initialized === true;
     } catch {
+      status = null;
       notice = "初始化状态不可用，请确认可信 HTTPS 入口。";
+      return false;
     }
   }
 
@@ -58,6 +63,23 @@
       receipt = null;
     };
   });
+
+  async function finishSetup() {
+    if (busy || !receipt) return;
+    notice = "";
+    busy = true;
+    try {
+      // Keep the receipt and never remount the old setup form on a slow/failed read.
+      if (!(await refreshSetup())) {
+        if (!notice) notice = "尚未确认管理员已初始化，请重试。";
+        return;
+      }
+      await onRefresh();
+      receipt = null;
+    } finally {
+      busy = false;
+    }
+  }
 
   async function submitLogin(e: Event) {
     e.preventDefault();
@@ -179,11 +201,8 @@
         type="button"
         class="btn pri"
         style="width:100%; justify-content:center;"
-        onclick={() => {
-          receipt = null;
-          void refreshSetup();
-          void onRefresh();
-        }}
+        disabled={busy}
+        onclick={finishSetup}
       >
         我已妥善保存，前往登录
       </button>
@@ -285,7 +304,7 @@
         <p class="small muted" style="margin: 0 0 18px;">
           使用你的管理员账号登录，实时查看需求进度、管理代理连接与执行门禁。
         </p>
-        <form onsubmit={submitLogin}>
+        <form aria-label="登录工作台" onsubmit={submitLogin}>
           <div class="field">
             <label for="cp-login-name">登录名</label>
             <input
@@ -324,6 +343,10 @@
           会话采用 HttpOnly Cookie，有效期最长 7 天
         </div>
       {/if}
+    {:else if notice}
+      <button type="button" class="btn" onclick={refreshSetup}
+        >重新检查初始化状态</button
+      >
     {:else}
       <p class="small muted">正在检查登录与初始化状态…</p>
     {/if}

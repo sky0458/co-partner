@@ -155,10 +155,27 @@ try {
   }
   const page = await context.newPage();
   page.setDefaultTimeout(7500);
-  await page.addInitScript(() => {
+  await page.addInitScript((sharedExecutor) => {
     const send = WebSocket.prototype.send;
     WebSocket.prototype.send = function (data) {
       const msg = JSON.parse(data);
+      if (
+        msg.op === "subscribe" &&
+        msg.query?.topic === "executors" &&
+        !msg.query.project
+      ) {
+        this.addEventListener("message", (e) => {
+          const frame = JSON.parse(e.data);
+          if (frame.id !== msg.id || frame.request !== msg.request) return;
+          const row = (frame.rows ?? frame.upsert ?? []).find(
+            (r) => r.id === sharedExecutor,
+          );
+          if (row)
+            window.__sharedProjects = row.projects
+              .map((p) => p.projectId)
+              .sort();
+        });
+      }
       if (msg.op === "subscribe" && msg.query?.topic === "tasks") {
         window.__observerSample ??= {};
         window.__observerSample.sent = performance.now();
@@ -174,7 +191,13 @@ try {
       }
       return send.call(this, data);
     };
-  });
+  }, cfg.actors.owner);
+  const expectSharedProjects = (ids) =>
+    page.waitForFunction(
+      (expected) =>
+        JSON.stringify(window.__sharedProjects) === JSON.stringify(expected),
+      ids.toSorted(),
+    );
   const wire = [];
   const transactions = [];
   const failures = [];
@@ -203,6 +226,8 @@ try {
   );
   if (cfg.screenshots)
     await page.screenshot({ path: cfg.screenshots + "/desktop-light.png" });
+
+  await expectSharedProjects([cfg.project]);
 
   // Switch to List mode and verify 24-row pagination bound.
   await page.getByRole("button", { name: "列表", exact: true }).click();
@@ -710,7 +735,9 @@ try {
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
   assert.equal(await page.getByText("Visible A", { exact: true }).count(), 0);
+  await expectSharedProjects([cfg.otherProject]);
   await setMember(true);
+  await expectSharedProjects([cfg.project, cfg.otherProject]);
   await page.getByRole("button", { name: "Visible A", exact: true }).click();
   await drawer.getByRole("tab", { name: /正文与验收/ }).click();
   await drawer.getByText("Document evidence", { exact: false }).waitFor();
@@ -764,6 +791,7 @@ try {
     false,
   );
   await enter(page, cfg.other);
+  await expectSharedProjects([cfg.otherProject]);
   await page
     .getByRole("button", { name: /Other workspace/ })
     .first()
