@@ -31,10 +31,14 @@ WITH permitted AS (
  AND (?5 IS NULL OR EXISTS(SELECT 1 FROM work_items wi JOIN executions e ON e.project_id=wi.project_id AND e.work_item_id=wi.id WHERE wi.run_id=run.id AND wi.project_id=r.project_id AND e.principal_id=?5))
 ), filtered AS MATERIALIZED (
  SELECT * FROM records
- WHERE (?6 IS NULL OR status=?6 OR (?6='ATTENTION' AND attention))
- AND (?12 IS NULL OR stage=?12)
+ WHERE __FACET_FILTER__
 ),
 __PICK__,
+facets AS MATERIALIZED (
+ SELECT status,stage,attention,count(*) n FROM records GROUP BY status,stage,attention
+ __DRAFT_SUPPLEMENT__
+),
+selected_facets AS (SELECT * FROM facets WHERE __FACET_FILTER__),
 display AS (
  SELECT picked.*,
  (SELECT group_concat(phase,' / ') FROM (SELECT DISTINCT wi.phase FROM work_items wi WHERE wi.run_id=picked.run_id AND wi.project_id=picked.project_id AND wi.state NOT IN ('DONE','CANCELLED') ORDER BY wi.phase)) AS phases,
@@ -63,9 +67,9 @@ SELECT json_object(
   'openDecisions',open_decisions,'phases',phases,'agents',json(agent_list),'agentCount',active_count
  )) FROM display)),
  'meta',json_object(
-  'total',(SELECT count(*) FROM filtered),
-  'attention',(SELECT count(*) FROM records WHERE attention),
-  'counts',json((SELECT json_group_object(status,n) FROM (SELECT status,count(*) n FROM records GROUP BY status))),
-  'stageCounts',json((SELECT json_group_object(stage,n) FROM (SELECT stage,count(*) n FROM filtered GROUP BY stage)))
+  'total',coalesce((SELECT sum(n) FROM selected_facets),0),
+  'attention',coalesce((SELECT sum(n) FROM facets WHERE attention),0),
+  'counts',json((SELECT json_group_object(status,n) FROM (SELECT status,sum(n) n FROM facets GROUP BY status))),
+  'stageCounts',json((SELECT json_group_object(stage,n) FROM (SELECT stage,sum(n) n FROM selected_facets GROUP BY stage)))
  )
 )

@@ -59,16 +59,30 @@
   let prevStamps = new Map<string, string>();
   let flashed = $state<Set<string>>(new Set());
 
+  // A settled search must not impose its full slow-link delay on the next edit.
+  // At most one new search per 40 ms (two WS control frames); when a query is
+  // outstanding, coalesce for up to 75 ms. No result is cached across terms/users.
+  let lastSearchAt = -Infinity;
+  let searchPending = $state(false);
   $effect(() => {
     const val = keyword.trim();
     if (val === search) return;
-    const t = setTimeout(() => {
+    const apply = () => {
       if (keyword.trim() !== val) return;
+      lastSearchAt = performance.now();
+      searchPending = true;
       search = val;
       page = 0;
       expandedStage = null;
-    }, 12);
-    return () => clearTimeout(t);
+    };
+    const remaining =
+      (searchPending ? 75 : 40) - (performance.now() - lastSearchAt);
+    if (remaining <= 0) {
+      apply();
+      return;
+    }
+    const timer = setTimeout(apply, remaining);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -86,6 +100,7 @@
       sort,
     };
     return desk.observe(q, (v) => {
+      if (v.state === "live" || v.state === "error") searchPending = false;
       if (v.state === "live" && prevStamps.size > 0) {
         const newlyChanged: string[] = [];
         for (const r of v.rows) {

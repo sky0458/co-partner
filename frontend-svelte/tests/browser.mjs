@@ -712,6 +712,17 @@ try {
       }),
     );
   }
+  // Rapid edits must settle on the final query, without reviving an earlier term.
+  await page.getByLabel("搜索需求").evaluate((input) => {
+    for (const value of ["never matches this", "Visible A", "Priority B"]) {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await page.waitForFunction(() => {
+    const cells = document.querySelectorAll("tbody .tasktitle");
+    return cells.length === 1 && cells[0].textContent.trim() === "Priority B";
+  });
   await page.getByRole("button", { name: "清除筛选", exact: true }).click();
 
   // Mobile 390x844 responsive check + bottom nav + dark screenshot.

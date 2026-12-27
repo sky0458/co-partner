@@ -693,6 +693,8 @@ CREATE TABLE requirement_versions (
 ```
 
 **索引：**
+- `ix_requirement_title_search_cover`：按项目扫描折叠后标题，覆盖需求与版本标识；子串搜索不读取正文，不改变授权或匹配语义。
+  `CREATE INDEX ix_requirement_title_search_cover ON requirement_versions(project_id,lower(title),requirement_id,version)`
 - `sqlite_autoindex_requirement_versions_1`：SQLite 根据主键/UNIQUE 约束自动创建。
 
 ## `requirement_runs`

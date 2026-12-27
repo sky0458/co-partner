@@ -297,6 +297,7 @@ ENUM = {
     "ACCEPTED":"满足交付门禁后确认", "INTENDED":"已持久化外部意图", "SENT":"已提交外部系统",
 }
 INDEX = {
+    "ix_requirement_title_search_cover": "按项目扫描折叠后标题，覆盖需求与版本标识；子串搜索不读取正文，不改变授权或匹配语义",
     "ix_web_session_principal":"浏览器本人会话、到期及撤销的有限分页。",
     "ix_historical_preview_actor":"真实管理员的有界预览与到期。",
     "ix_historical_tasks_project_status":"历史项目、外部状态及归档分页。",

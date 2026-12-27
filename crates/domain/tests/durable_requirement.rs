@@ -3030,36 +3030,42 @@ async fn scoped_multi_repository_claims_create_isolated_worktrees_and_conservati
     held.try_lock().unwrap();
     let started = chrono::Utc::now().timestamp_millis();
     d.reap_expired().await.unwrap();
-    let (attempts, due): (i64, i64) = sqlx::query_as(
-        "select workspace_cleanup_attempts,workspace_cleanup_after_ms from executions where id=?",
+    // Both assignments share the locked root. Each failed attempt records its
+    // own retry deadline, which can differ by more than one scheduler slice.
+    let deadlines: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT id,workspace_cleanup_attempts,workspace_cleanup_after_ms
+         FROM executions WHERE id IN (?,?)",
     )
     .bind(&a.execution.id)
-    .fetch_one(&pool)
+    .bind(&b.execution.id)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(attempts, 1);
-    assert!(due >= started + 1000);
+    assert_eq!(deadlines.len(), 2);
     assert!(p0.exists());
     assert!(p1.join("uncommitted.txt").exists());
     drop(held);
-    // Test exact persisted time boundary rather than assuming thread scheduling
-    // will return to the next sweep in under a second on a congested host.
     let mut read = store.begin_read().await.unwrap();
-    assert!(read
-        .workspace_retirement(&project.id, &a.execution.id, due - 1)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(read
-        .workspace_retirement(&project.id, &a.execution.id, due)
-        .await
-        .unwrap()
-        .is_some());
+    for (id, attempts, due) in &deadlines {
+        assert_eq!(*attempts, 1);
+        assert!(*due >= started + 1000);
+        assert!(read
+            .workspace_retirement(&project.id, id, due - 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(read
+            .workspace_retirement(&project.id, id, *due)
+            .await
+            .unwrap()
+            .is_some());
+    }
     read.commit().await.unwrap();
-    let wait = due
+    let latest = deadlines.iter().map(|(_, _, due)| *due).max().unwrap();
+    let wait = latest
         .saturating_sub(chrono::Utc::now().timestamp_millis())
         .max(0) as u64;
-    tokio::time::sleep(std::time::Duration::from_millis(wait + 25)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(wait + 1)).await;
     let (one, two) = tokio::join!(d.reap_expired(), peer.reap_expired());
     one.unwrap();
     two.unwrap();
@@ -3522,6 +3528,27 @@ async fn redesigned_observer_board_inbox_detail_and_executors() {
     assert_eq!(active_row["runRevision"], json!(paused_run.revision));
     assert_eq!(active_row["attention"], json!(1));
 
+    // Exact page, facets, off-page active run and archive totals must agree
+    // with the general path (a present empty keyword matches every current title).
+    for actor in [OWNER, STRANGER] {
+        for archived in [false, true] {
+            for page in [0, 1, 2, 10] {
+                let q: Observation = serde_json::from_value(json!({
+                    "topic": "tasks", "includeArchived": archived, "limit": 1, "page": page
+                }))
+                .unwrap();
+                let mut general = q.clone();
+                general.keyword = Some(String::new());
+                let who = auth(actor, false);
+                assert_eq!(
+                    domain.observe(&who, &q).await.unwrap(),
+                    domain.observe(&who, &general).await.unwrap(),
+                    "actor={actor} archive={archived} page={page}"
+                );
+            }
+        }
+    }
+
     // 2. includeArchived=true + priorityBand=LOW returns the archived draft.
     let arch_q: Observation = serde_json::from_value(json!({
         "topic": "tasks",
@@ -3666,6 +3693,27 @@ async fn redesigned_observer_board_inbox_detail_and_executors() {
         project: Some(private.id.clone()),
         ..inbox_q.clone()
     };
+    // An actor in both projects sees correct per-scope totals, including when the requested page is empty.
+    for (scope, total) in [
+        (None, 3),
+        (Some(project.id.clone()), 2),
+        (Some(private.id.clone()), 1),
+    ] {
+        for page in [0, 1, 10] {
+            let q: Observation = serde_json::from_value(
+                json!({"topic":"tasks","project":scope,"limit":1,"page":page}),
+            )
+            .unwrap();
+            let g = Observation {
+                keyword: Some(String::new()),
+                ..q.clone()
+            };
+            let who = auth(OWNER, false);
+            let got = domain.observe(&who, &q).await.unwrap();
+            assert_eq!(got.meta["total"], total);
+            assert_eq!(got, domain.observe(&who, &g).await.unwrap());
+        }
+    }
     let inbox_b = domain
         .observe(&auth(OWNER, false), &filtered)
         .await
@@ -3694,6 +3742,28 @@ async fn redesigned_observer_board_inbox_detail_and_executors() {
         )
         .await
         .unwrap();
+    let all_tasks: Observation =
+        serde_json::from_value(json!({"topic":"tasks","limit":1})).unwrap();
+    assert_eq!(
+        domain
+            .observe(&auth(OWNER, false), &all_tasks)
+            .await
+            .unwrap()
+            .meta["total"],
+        2
+    );
+    let private_tasks = Observation {
+        project: Some(private.id.clone()),
+        ..all_tasks
+    };
+    assert_eq!(
+        domain
+            .observe(&auth(OWNER, false), &private_tasks)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
     let after = domain.observe(&auth(OWNER, false), &exec_q).await.unwrap();
     assert_eq!(after.rows[0]["projects"].as_array().unwrap().len(), 1);
     assert_eq!(after.rows[0]["inflight"], 0);

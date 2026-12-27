@@ -187,7 +187,7 @@ def main():
             ).fetchone() == (None,)
             assert c.execute(
                 "SELECT max(version) FROM _sqlx_migrations WHERE success=1"
-            ).fetchone() == (17,)
+            ).fetchone() == (18,)
 
         # Exact old owner explicitly binds a new Web password; preserve original
         # principal and roles.  A newly enrolled administrator has no inherited
@@ -255,7 +255,7 @@ def main():
         backup(bak, restore)
         verify(v3, restore)
         print(
-            f"PASS: real V3 nonempty project, frozen run, work items, history and audit intact across 0008–0017; SQLite integrity/FK and {len(cols)} old tables / {sum(counts.values())} rows preserved byte-for-byte by column value; real Web JWT owner and existing READER via new Bearer Key + official MCP SDK read same frozen run; independently restored V3 reopened and queried same requirement"
+            f"PASS: real V3 nonempty project, frozen run, work items, history and audit intact across 0008–0018; SQLite integrity/FK and {len(cols)} old tables / {sum(counts.values())} rows preserved byte-for-byte by column value; real Web JWT owner and existing READER via new Bearer Key + official MCP SDK read same frozen run; independently restored V3 reopened and queried same requirement"
         )
 
 

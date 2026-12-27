@@ -4,16 +4,17 @@ WITH permitted AS (
 latest_runs AS MATERIALIZED (
  SELECT r.id AS req_id, r.project_id, p.name AS project_name, v.title AS req_title,
   run.id AS run_id, run.revision AS run_revision, run.state AS run_state, run.updated_at_ms AS run_updated
+ -- 从成员可见项目的活跃运行索引出发，不为没有运行的草稿逐条查最新轮次。
  FROM permitted pm
- JOIN requirements r ON r.project_id=pm.project_id AND r.archived_at_ms IS NULL
- JOIN projects p ON p.id=r.project_id
- JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
- JOIN requirement_runs run ON run.id=(
+ CROSS JOIN requirement_runs run ON run.project_id=pm.project_id AND run.state IN ('ACTIVE','PAUSED','CANCELLING')
+ CROSS JOIN requirements r ON r.id=run.requirement_id AND r.project_id=pm.project_id AND r.head_version=run.requirement_version AND r.archived_at_ms IS NULL
+ CROSS JOIN projects p ON p.id=r.project_id
+ CROSS JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
+ WHERE run.id=(
   SELECT u.id FROM requirement_runs u
   WHERE u.project_id=r.project_id AND u.requirement_id=r.id AND u.requirement_version=r.head_version
   ORDER BY run_no DESC LIMIT 1
  )
- WHERE run.state IN ('ACTIVE','PAUSED','CANCELLING')
 ),
 entries(priority, kind, at_ms, row_id, payload) AS (
  SELECT 1, 'reconcile', coalesce(e.ended_at_ms, e.leased_at_ms), 'rec:'||e.id, json_object(

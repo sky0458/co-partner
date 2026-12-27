@@ -308,3 +308,30 @@ async fn resource_registry_generation_is_durable_and_fences_stale_instances() {
     let tx = reopened.begin_read().await.unwrap();
     tx.commit().await.unwrap();
 }
+
+/// The production SQLite library (not the host's sqlite3 CLI) must pick the
+/// project-scoped index for title substring scans and avoid opening Markdown body pages.
+#[tokio::test]
+async fn title_search_uses_the_project_cover() {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+    let dir = private_test_dir();
+    let path = dir.path().join("title-index.db");
+    SqliteRepository::open(&path).await.unwrap().close().await;
+    let mut c = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let plan = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT requirement_id, version FROM requirement_versions
+         WHERE project_id=?1 AND instr(lower(title),lower(?2))>0",
+    )
+    .bind("visible-project")
+    .bind("TITLE")
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert!(plan.iter().any(|r| {
+        r.get::<String, _>("detail")
+            .contains("ix_requirement_title_search_cover")
+    }));
+    c.close().await.unwrap();
+}

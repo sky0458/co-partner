@@ -55,3 +55,9 @@ jobs:
           (cd "$old" && CARGO_TARGET_DIR="$RUNNER_TEMP/cp-520-target" cargo build --locked -p co-partner-bootstrap)
           python3 scripts/history_web_e2e.py "$RUNNER_TEMP/cp-520-target/debug/co-partner" "$PWD/target/debug/co-partner"
           (cd frontend-svelte && node tests/web-ui.mjs)
+      - name: Exact 688 v17 upgrade and snapshot rollback before writes
+        run: |
+          old="$RUNNER_TEMP/cp-688"; mkdir "$old"
+          git archive 688a04f114d0771cf266a84651ba8af6afb6b570 | tar -x -C "$old"
+          (cd "$old" && CARGO_TARGET_DIR="$RUNNER_TEMP/cp-688-target" cargo build --locked -p co-partner-bootstrap)
+          python3 scripts/workbench_index_upgrade.py "$RUNNER_TEMP/cp-688-target/debug/co-partner" "$PWD/target/debug/co-partner"

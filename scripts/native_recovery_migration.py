@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual 0012 local account -> 0017 identity recovery. Disposable, no real credentials."""
+"""Actual 0012 local account -> 0018 identity recovery. Disposable, no real credentials."""
 import os
 import re
 import secrets
@@ -165,7 +165,7 @@ def main():
         # may be obtained from a legacy NULL digest without the current password.
         local_tty(new, db, env, "account-recover-login", ["oldadmin"], ok=False)
         with sqlite3.connect(db) as c:
-            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone() == (17,)
+            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone() == (18,)
             assert c.execute("SELECT recovery_digest,credential_checkpoint FROM identity_accounts WHERE principal_id=?", (pid,)).fetchone() == (None, None)
             assert c.execute("SELECT password_phc,is_admin,enabled FROM identity_accounts WHERE principal_id=?", (pid,)).fetchone() == account
             assert_legacy_credentials_gone(c)
@@ -200,7 +200,7 @@ def main():
                               "Authorization": "Bearer " + old_token}).status_code == 401
                 assert h.post("/mcp", headers={"Authorization": "Bearer " + headers["Cookie"].split("=", 1)[1]}).status_code == 401
 
-        print("PASS: actual prior 0012 account -> 0017 single identity/Access Key schema; "
+        print("PASS: actual prior 0012 account -> 0018 single identity/Access Key schema; "
               "NULL recovery fails closed, known current password in actual TTY establishes "
               "first recovery/checkpoint and rotates PHC; old UUID, issuer, subject, admin "
               "and lack of project roles preserved. Old password rejected, new real Web JWT valid; "

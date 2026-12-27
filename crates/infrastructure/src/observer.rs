@@ -217,7 +217,21 @@ impl SqliteControlTransaction {
                     Ordering::Priority => "priority DESC,updated_at_ms DESC,id",
                     Ordering::Title => "title COLLATE NOCASE,id",
                 };
-                let (matches, source) = if q.keyword.is_some() {
+                // Status and phase do not depend on version text for off-page drafts. On
+                // a recent, unfiltered list they can be counted exactly without projecting
+                // every draft. Other sorts, filters and boards keep their full selection.
+                let recent = q.sort == Ordering::Recent
+                    && !q.board
+                    && q.status.is_none()
+                    && q.priority.is_none()
+                    && q.priority_band.is_none()
+                    && q.stage.is_none()
+                    && q.agent.is_none()
+                    && q.keyword.is_none();
+                let (matches, source) = if recent {
+                    (include_str!("observer/recent_task_keys.sql"),
+                        "candidate_keys k CROSS JOIN requirements r ON (r.project_id,r.id)=(k.project_id,k.id)")
+                } else if q.keyword.is_some() {
                     ("matches AS MATERIALIZED (SELECT v.project_id,v.requirement_id AS id,v.version FROM permitted pm CROSS JOIN requirement_versions v ON v.project_id=pm.project_id WHERE instr(lower(v.title),lower(?4))>0 UNION SELECT r.project_id,r.id,r.head_version FROM permitted pm CROSS JOIN requirements r ON r.project_id=pm.project_id WHERE r.external_ref IS NOT NULL AND instr(lower(r.external_ref),lower(?4))>0),",
                      "matches hit CROSS JOIN requirements r ON (r.project_id,r.id,r.head_version)=(hit.project_id,hit.id,hit.version)")
                 } else {
@@ -226,7 +240,9 @@ impl SqliteControlTransaction {
                         "permitted pm CROSS JOIN requirements r ON pm.project_id=r.project_id",
                     )
                 };
-                let pick = if q.board {
+                let pick = if recent {
+                    "picked AS MATERIALIZED (SELECT f.* FROM filtered f JOIN recent_page k ON (f.project_id,f.id)=(k.project_id,k.id) ORDER BY f.updated_at_ms DESC,f.id)".into()
+                } else if q.board {
                     format!(
                         "ranked AS (SELECT *, ROW_NUMBER() OVER(PARTITION BY stage ORDER BY attention DESC, {order}) AS rn FROM filtered), \
                          picked AS MATERIALIZED (SELECT * FROM ranked WHERE rn<=?7 ORDER BY CASE stage WHEN 'TODO' THEN 1 WHEN 'DEVELOP' THEN 2 WHEN 'VALIDATE' THEN 3 WHEN 'REVIEW' THEN 4 WHEN 'DELIVER' THEN 5 ELSE 6 END, rn)"
@@ -239,7 +255,11 @@ impl SqliteControlTransaction {
                 let query = cte
                     .replace("__MATCHES__", matches)
                     .replace("__SOURCE__", source)
-                    .replace("__PICK__", &pick);
+                    .replace("__PICK__", &pick)
+                    .replace("__FACET_FILTER__", "(?6 IS NULL OR status=?6 OR (?6='ATTENTION' AND attention)) AND (?12 IS NULL OR stage=?12)")
+                    .replace("__DRAFT_SUPPLEMENT__", if recent {
+                        "UNION ALL SELECT 'DRAFT','TODO',0,gap FROM (SELECT n - (SELECT count(*) FROM records) AS gap FROM visible_total) WHERE gap>0"
+                    } else { "" });
                 let raw: String = sqlx::query_scalar(&query)
                     .bind(actor)
                     .bind(&q.project)

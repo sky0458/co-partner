@@ -1351,3 +1351,5 @@ CREATE TABLE mcp_access_keys (
 ) STRICT;
 -- 字典：按客户端列出访问密钥
 CREATE INDEX ix_mcp_keys_client ON mcp_access_keys(client_id,created_sec DESC,id);
+-- 字典：按项目扫描折叠后标题，覆盖需求与版本标识；子串搜索不读取正文，不改变授权或匹配语义
+CREATE INDEX ix_requirement_title_search_cover ON requirement_versions(project_id,lower(title),requirement_id,version);
