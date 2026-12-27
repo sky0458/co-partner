@@ -89,9 +89,8 @@ impl ControlService {
     pub async fn web_enroll(
         &self,
         input: co_partner_contracts::web_admin::WebEnrollment,
-        setup: bool,
     ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
-        self.domain.web_enroll(input, setup).await
+        self.domain.web_enroll(input).await
     }
     pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {
         self.domain.workbench_identity(token).await
@@ -163,6 +162,9 @@ impl ControlService {
             DecisionResolve(v) => result!(decision_resolve, v),
             Reconcile(v) => result!(execution_reconcile, v),
             EvidenceAttest(v) => result!(evidence_attest, v),
+            EvidenceVerify(v) => result!(evidence_verify, v),
+            DeliveryPrepare(v) => result!(delivery_prepare, v),
+            DeliveryConfirm(v) => result!(delivery_confirm, v),
         }
     }
     pub async fn identity_initialize(&self) -> IdentityResult<()> {

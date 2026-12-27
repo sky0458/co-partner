@@ -15,28 +15,21 @@ pub const OBSERVE_IN_FLIGHT: usize = 4;
 #[serde(rename_all = "camelCase")]
 pub enum Topic {
     Projects,
-    Agents,
+    Executors,
     Tasks,
     Detail,
     Body,
-    ProjectRef,
-    ActiveAgents,
+    Inbox,
     HistoryProjects,
     HistoryTasks,
     HistoryDetail,
     WebSessions,
-    ManageMe,
-    ManageUsers,
     ManageClients,
-    ManageInvites,
     ManageKeys,
     ManageClientInvitations,
     ManageProject,
     ManageMembers,
-    ManageRequirements,
     ManageRequirement,
-    ManageReconcile,
-    ManageDecisions,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -48,6 +41,14 @@ pub struct Observation {
     pub version: Option<String>,
     pub status: Option<String>,
     pub priority: Option<u8>,
+    #[serde(default)]
+    pub priority_band: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub board: bool,
     pub agent: Option<String>,
     pub keyword: Option<String>,
     #[serde(default)]

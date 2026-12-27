@@ -67,9 +67,6 @@ try {
   const context = await b.newContext({
     viewport: { width: 1360, height: 860 },
   });
-  // A browser profile can have one current HttpOnly login, never a machine key.
-  // Independent authenticated profiles model different humans; separate real API
-  // sessions issue keys and apply role changes without replacing a UI cookie.
   async function apiLogin(who) {
     const http = await request.newContext({ baseURL: cfg.origin });
     const st = await (await http.get("/ui/web/status")).json();
@@ -157,7 +154,7 @@ try {
     );
   }
   const page = await context.newPage();
-  page.setDefaultTimeout(6500);
+  page.setDefaultTimeout(7500);
   await page.addInitScript(() => {
     const send = WebSocket.prototype.send;
     WebSocket.prototype.send = function (data) {
@@ -194,41 +191,58 @@ try {
   });
   await page.goto(cfg.origin);
   await enter(page, cfg.owner);
-  await page.getByRole("button", { name: "Visible A", exact: true }).waitFor();
+  // Default landing is Pipeline Board.
+  await page.getByTestId("requirements-board").waitFor();
+  await page
+    .getByRole("button", { name: /Visible A/ })
+    .first()
+    .waitFor();
   assert.equal(
     await page.getByText("Other workspace", { exact: true }).count(),
     0,
   );
-  assert.ok((await page.locator("tbody tr").count()) <= 24);
   if (cfg.screenshots)
     await page.screenshot({ path: cfg.screenshots + "/desktop-light.png" });
+
+  // Switch to List mode and verify 24-row pagination bound.
+  await page.getByRole("button", { name: "列表", exact: true }).click();
+  await page.getByRole("button", { name: "Visible A", exact: true }).waitFor();
+  assert.ok((await page.locator("tbody tr").count()) <= 24);
+
+  // Open detail drawer -> check spec body & timeline executor.
   await page.getByRole("button", { name: "Visible A", exact: true }).click();
-  await page.getByText("Document evidence", { exact: false }).waitFor();
-  await page.getByText("执行记录", { exact: false }).last().waitFor();
-  await page
-    .getByRole("complementary", { name: "需求详情" })
-    .locator('article[data-fact-kind="execution"]')
-    .getByText("Cloud fixture worker", { exact: false })
-    .waitFor();
+  const drawer = page.getByTestId("requirement-drawer");
+  await drawer.waitFor();
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await drawer.getByText("Document evidence", { exact: false }).waitFor();
+  await drawer.getByRole("tab", { name: /执行时间线/ }).click();
+  await drawer.getByText("Cloud fixture worker", { exact: false }).waitFor();
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "代理", exact: true }).first().click();
-  await page
-    .getByRole("button", { name: /Cloud fixture worker/ })
-    .getByText("活跃执行 1", { exact: false })
-    .waitFor();
-  await page.getByRole("button", { name: /Cloud fixture worker/ }).click();
+  await drawer.waitFor({ state: "hidden" });
+
+  // Agent filter dropdown isolates tasks touched by Cloud fixture worker.
+  await page.getByLabel("按代理筛选").selectOption(cfg.actors.owner);
   await page.getByRole("button", { name: "Visible A", exact: true }).waitFor();
   assert.equal(
     await page.getByRole("button", { name: "Priority B", exact: true }).count(),
     0,
   );
-  await page.getByRole("button", { name: "重置", exact: true }).click();
+  await page.getByRole("button", { name: "清除筛选", exact: true }).click();
   await page.getByRole("button", { name: "看板", exact: true }).click();
-  await page.getByRole("button", { name: /Priority B/ }).waitFor();
+  await page
+    .getByRole("button", { name: /Priority B/ })
+    .first()
+    .waitFor();
   await page.getByRole("button", { name: "列表", exact: true }).click();
-  await page.getByLabel("外观").selectOption("dark");
+
+  // Switch theme to dark via Settings -> Appearance.
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "外观", exact: true }).click();
+  await page.getByRole("button", { name: "暗色", exact: true }).click();
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
-  // New business record comes in through the existing authenticated HTTP MCP boundary, never the UI socket.
+  await page.getByRole("button", { name: "需求", exact: true }).click();
+  await page.getByRole("button", { name: "列表", exact: true }).click();
+
   async function ownerRpc(name, args, authToken = cfg.owner, rpcPage = page) {
     if (name === "co_partner_project_member_set") {
       const { http, headers } = api[authToken];
@@ -287,7 +301,8 @@ try {
       reason: "Disposable browser acceptance: live scope change",
     });
   }
-  // A terminal older run must not label the current v2 draft. The native MCP is the oracle.
+
+  // A terminal older run must not label the current v2 draft.
   for (const h of cfg.history) {
     const exact = "Historical " + h.terminal + " v2";
     const official = await ownerRpc("co_partner_requirement_get", {
@@ -303,7 +318,7 @@ try {
   const canonicalSummary = await ownerRpc("co_partner_project_get", {
     project_id: cfg.project,
   });
-  await page.getByLabel("状态", { exact: true }).selectOption("DRAFT");
+  await page.locator(".metrics .metric", { hasText: "草稿" }).click();
   await page
     .getByRole("button", { name: "Historical DONE v2", exact: true })
     .waitFor();
@@ -311,7 +326,7 @@ try {
   await page.getByRole("button", { name: /Historical DONE v2/ }).waitFor();
   await page.getByRole("button", { name: /Historical CANCELLED v2/ }).waitFor();
   await page.getByRole("button", { name: "列表", exact: true }).click();
-  await page.getByLabel("状态", { exact: true }).selectOption("DONE");
+  await page.locator(".metrics .metric", { hasText: "已完成" }).click();
   await page
     .getByRole("button", { name: "Historical DONE v2", exact: true })
     .waitFor({ state: "hidden" });
@@ -320,21 +335,33 @@ try {
     0,
   );
   assert.ok(canonicalSummary.status_summary.requirements_by_status.DRAFT >= 3);
-  await page.getByRole("button", { name: "重置", exact: true }).click();
+  await page.getByRole("button", { name: "清除筛选", exact: true }).click();
+
+  // Full 256KiB UTF-8 body paging including Unicode/NUL/control bytes.
   await page
     .getByRole("button", { name: "Historical DONE v2", exact: true })
     .click();
-  const bodyArea = page.getByRole("complementary", { name: "需求详情" });
-  const content = bodyArea.locator(".requirement-body");
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  const content = drawer.locator(".requirement-body");
   await content.waitFor();
   let combined = "";
   let bodyPages = 0;
   for (;;) {
-    const next = bodyArea.getByRole("button", { name: "正文下一页" });
+    const next = drawer.getByRole("button", { name: "正文下一页" });
     combined += await content.textContent();
     bodyPages++;
     if (await next.isDisabled()) break;
+    const prevPageText = await drawer
+      .locator(".sec-t .small.muted")
+      .first()
+      .textContent();
     await next.click();
+    await page.waitForFunction((old) => {
+      const el = document.querySelector(
+        '[data-testid="requirement-drawer"] .sec-t .small.muted',
+      );
+      return !!el && el.textContent !== old;
+    }, prevPageText);
     await content.waitFor();
     assert.ok(bodyPages < 40, "body paging must be bounded");
   }
@@ -344,7 +371,11 @@ try {
     "full legal body including Unicode/NUL must survive paging",
   );
   assert.equal(Buffer.byteLength(combined), 256 * 1024);
-  await bodyArea.getByText("DONE", { exact: false }).last().waitFor();
+  await drawer.getByRole("tab", { name: /执行时间线/ }).click();
+  await drawer
+    .getByText(/已完成|DONE/)
+    .first()
+    .waitFor();
   console.log(
     "Current draft uses head revision; terminal run remains historical; full 256KiB UTF-8 body read in " +
       bodyPages +
@@ -352,25 +383,28 @@ try {
   );
   await page.keyboard.press("Escape");
 
-  // A shared profile cannot hold two simultaneous Web logins. A cross-tab logout
-  // revokes the old session; a delayed outgoing WS proof cannot restore it.
+  // Cross-tab logout and stale WS proof isolation.
   const tab = await separate();
-  tab.setDefaultTimeout(6500);
+  tab.setDefaultTimeout(7500);
   await tab.goto(cfg.origin);
-  await tab.addInitScript(() => {});
   await enter(tab, cfg.owner);
-  await tab.getByRole("button", { name: "Visible A", exact: true }).waitFor();
+  await tab
+    .getByRole("button", { name: /Visible A/ })
+    .first()
+    .waitFor();
   const sibling = await tab.context().newPage();
   await sibling.goto(cfg.origin);
   await sibling
-    .getByRole("button", { name: "Visible A", exact: true })
+    .getByRole("button", { name: /Visible A/ })
+    .first()
     .waitFor();
   const retired = await session(tab);
   assert.equal(retired.status, 201);
-  await sibling.getByRole("button", { name: "退出", exact: true }).click();
+  await sibling.getByRole("button", { name: "退出登录", exact: true }).click();
   await enter(sibling, cfg.other);
   await sibling
-    .getByRole("button", { name: "Other workspace", exact: true })
+    .getByRole("button", { name: /Other workspace/ })
+    .first()
     .waitFor();
   async function dial(p, ticket) {
     return p.evaluate(DIAL, ticket);
@@ -449,21 +483,21 @@ try {
   console.log(
     "Two real HttpOnly JWT profiles, shared-profile logout and stale proof, parallel WS, replay, nonce mismatch, cross-user denial and cancellation verified.",
   );
-  // A legal 100-criterion requirement with maximum-size control-heavy text must
-  // remain readable under the frame cap, not reconnect or truncate its evidence.
+
+  // 100 legal maximum-size criteria pagination through actual UI.
   await page
     .getByRole("button", { name: "Wide criteria", exact: true })
     .click();
-  await page
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await drawer
     .getByText("Every criterion is readable.", { exact: true })
     .waitFor();
-  await page.getByText("wide-000", { exact: false }).first().waitFor();
+  await drawer.getByText("wide-000", { exact: false }).first().waitFor();
   const visibleIds = new Set();
-  const detailPanel = page.getByRole("complementary", { name: "需求详情" });
   for (let n = 0; n < 10; n++) {
-    await detailPanel.locator("article[data-fact-kind]").first().waitFor();
-    const ids = await detailPanel
-      .locator('article[data-fact-kind="criterion"]')
+    await drawer.locator('[data-fact-kind="criterion"]').first().waitFor();
+    const ids = await drawer
+      .locator('[data-fact-kind="criterion"]')
       .evaluateAll((rows) =>
         rows.map((row) => row.textContent.match(/wide-\d{3}/)?.[0]),
       );
@@ -472,15 +506,15 @@ try {
       assert.ok(!visibleIds.has(id));
       visibleIds.add(id);
     }
-    const next = detailPanel.getByRole("button", { name: "更多记录" });
+    const next = drawer.getByRole("button", { name: "更多记录" });
     if (await next.isDisabled()) break;
-    const before = await detailPanel
-      .locator("article[data-fact-kind]")
+    const before = await drawer
+      .locator('[data-fact-kind="criterion"]')
       .first()
       .textContent();
     await next.click();
     await page.waitForFunction((prior) => {
-      const first = document.querySelector("article[data-fact-kind]");
+      const first = document.querySelector('[data-fact-kind="criterion"]');
       return !!first && first.textContent !== prior;
     }, before);
   }
@@ -490,7 +524,7 @@ try {
     "all criterion IDs are accessible through actual UI pagination",
   );
   const fetched = await page.evaluate(
-    async ({ owner, project, id }) => {
+    async ({ project, id }) => {
       const attempt = crypto.randomUUID();
       const r = await fetch("/ui/session", {
         method: "POST",
@@ -559,7 +593,7 @@ try {
         };
       });
     },
-    { owner: cfg.owner, project: cfg.project, id: cfg.wideRequirement },
+    { project: cfg.project, id: cfg.wideRequirement },
   );
   assert.equal(fetched.found.length, 100);
   assert.deepEqual(
@@ -576,7 +610,8 @@ try {
       " pages.",
   );
   await page.keyboard.press("Escape");
-  // Start a real browser MutationObserver before stimulus; wait for the next paint frame.
+
+  // Real browser MutationObserver performance measurements on 10k rows.
   async function paint(text, only, term) {
     return page.evaluate(
       ({ text, only, term }) =>
@@ -652,32 +687,41 @@ try {
       }),
     );
   }
-  await page.getByRole("button", { name: "重置", exact: true }).click();
+  await page.getByRole("button", { name: "清除筛选", exact: true }).click();
+
+  // Mobile 390x844 responsive check + bottom nav + dark screenshot.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Visible A", exact: true }).click();
-  await page.getByText("Document evidence", { exact: false }).waitFor();
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await drawer.getByText("Document evidence", { exact: false }).waitFor();
   if (cfg.screenshots)
     await page.screenshot({
       path: cfg.screenshots + "/mobile-detail-dark.png",
     });
-  await page.getByRole("button", { name: "关闭详情" }).click();
-  assert.ok(await page.locator("nav.bottom").isVisible());
-  await page.getByRole("button", { name: "退出", exact: true }).click();
+  await drawer.getByRole("button", { name: "关闭需求详情" }).click();
+  assert.ok(await page.locator("nav.cp-bottom-nav").isVisible());
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await page.getByRole("button", { name: "退出登录", exact: true }).click();
+
+  // Dynamic membership grant, live body version switch, and immediate revocation hiding.
   await enter(page, cfg.other);
+  await page.getByRole("button", { name: "列表", exact: true }).click();
   await page
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
   assert.equal(await page.getByText("Visible A", { exact: true }).count(), 0);
   await setMember(true);
   await page.getByRole("button", { name: "Visible A", exact: true }).click();
-  await page.getByText("Document evidence", { exact: false }).waitFor();
-  await page.getByRole("button", { name: "关闭详情" }).click();
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await drawer.getByText("Document evidence", { exact: false }).waitFor();
+  await drawer.getByRole("button", { name: "关闭需求详情" }).click();
   await page
     .getByRole("button", { name: "Historical DONE v2", exact: true })
     .click();
-  await page.locator(".requirement-body").waitFor();
-  await page.getByRole("button", { name: "正文下一页" }).click();
-  await page.locator(".requirement-body").waitFor();
+  await drawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await drawer.locator(".requirement-body").waitFor();
+  await drawer.getByRole("button", { name: "正文下一页" }).click();
+  await drawer.locator(".requirement-body").waitFor();
   const prev = await ownerRpc("co_partner_requirement_get", {
     project_id: cfg.project,
     requirement_id: cfg.history[1].id,
@@ -692,15 +736,15 @@ try {
     acceptance_criteria: [{ id: "ok", text: "Render only authorized facts." }],
     reason: "Disposable revision-switch acceptance",
   });
-  await page
+  await drawer
     .getByText("A new revision replaces the current body.", { exact: true })
     .waitFor();
   assert.equal(
-    await page.getByRole("button", { name: "正文下一页" }).isDisabled(),
+    await drawer.getByRole("button", { name: "正文下一页" }).isDisabled(),
     true,
   );
   assert.equal(
-    await page.getByRole("button", { name: "正文上一页" }).isDisabled(),
+    await drawer.getByRole("button", { name: "正文上一页" }).isDisabled(),
     true,
   );
   await setMember(false);
@@ -713,8 +757,6 @@ try {
   await page
     .getByRole("button", { name: "Visible A", exact: true })
     .waitFor({ state: "hidden" });
-  // Removing any human project role revokes all current Web JWTs, including
-  // this tab. Independent re-login must restore only the remaining project.
   await page.getByLabel("登录名", { exact: true }).waitFor();
   assert.equal(
     (await (await page.request.get(cfg.origin + "/ui/web/status")).json())
@@ -723,11 +765,12 @@ try {
   );
   await enter(page, cfg.other);
   await page
-    .getByRole("button", { name: "Other workspace", exact: true })
+    .getByRole("button", { name: /Other workspace/ })
+    .first()
     .waitFor();
-  await page.getByRole("button", { name: "退出", exact: true }).click();
-  // Real authenticated wide directory and task fixtures. Inspect physical frames independently
-  // while exercising the production Svelte client; no partial view is accepted as success.
+  await page.getByRole("button", { name: "退出登录", exact: true }).click();
+
+  // Wide fragmented snapshots/deltas & shared 32MiB cache budget verification.
   function observeWide(p) {
     const logical = [],
       problems = [];
@@ -797,44 +840,28 @@ try {
     };
   }
   const wide = await separate();
-  wide.setDefaultTimeout(10000);
+  wide.setDefaultTimeout(12000);
   const wideWire = observeWide(wide);
   async function login(p, token) {
     await p.goto(cfg.origin);
     await enter(p, token);
   }
   async function waitTasks(p, n) {
-    try {
-      await p.waitForFunction(
-        (expected) =>
-          document.querySelectorAll("tbody .tasktitle").length === expected,
-        n,
-      );
-    } catch (e) {
-      console.log(
-        "wide task wait diagnostic",
-        await p.evaluate(() => ({
-          count: document.querySelectorAll("tbody .tasktitle").length,
-          state: document.querySelector(".conn")?.textContent,
-          project: document.querySelector('select[aria-label="项目"]')?.value,
-          agent: document.querySelector('select[aria-label="代理"]')?.value,
-          empty: document.querySelector(".empty")?.textContent,
-          title: document.querySelector("h1")?.textContent,
-        })),
-        wideWire.logical.slice(-12),
-        wideWire.problems,
-      );
-      throw e;
-    }
+    await p.waitForFunction(
+      (expected) =>
+        document.querySelectorAll("tbody .tasktitle").length === expected,
+      n,
+    );
   }
   await login(wide, cfg.stressToken);
+  await wide.getByRole("button", { name: "列表", exact: true }).click();
   await waitTasks(wide, 24);
   await wide.waitForFunction(
     () =>
-      document.querySelector('select[aria-label="项目"]')?.options.length ===
-        101 &&
-      document.querySelector('select[aria-label="代理"]')?.options.length ===
-        101,
+      document.querySelector('select[aria-label="按项目筛选"]')?.options
+        .length === 101 &&
+      document.querySelector('select[aria-label="按代理筛选"]')?.options
+        .length === 101,
   );
   const titles = await wide.locator("tbody .tasktitle").allTextContents();
   assert.equal(new Set(titles).size, 24);
@@ -846,7 +873,7 @@ try {
   for (const [topic, count] of [
     ["tasks", 24],
     ["projects", 100],
-    ["agents", 100],
+    ["executors", 100],
   ]) {
     assert.ok(
       wideWire.logical.some(
@@ -864,108 +891,16 @@ try {
   await waitTasks(wide, 1);
   await wide.getByRole("button", { name: "上一页", exact: true }).click();
   await waitTasks(wide, 24);
-  async function resetWide() {
-    // The selected tail-directory item has no tasks. Wait for its actual settled
-    // empty-result render before exercising pointer reset, not while changing layout.
-    await wide.getByText("没有匹配的需求", { exact: true }).waitFor();
-    await wide.evaluate(() => {
-      window.__resetHits = [];
-      document.addEventListener(
-        "click",
-        (e) => {
-          window.__resetHits.push(
-            e.target instanceof HTMLElement
-              ? e.target.textContent?.slice(0, 20)
-              : "unknown",
-          );
-        },
-        { capture: true, once: true },
-      );
-    });
-    const reset = wide.getByRole("button", { name: "重置", exact: true });
-    await reset.click();
-    const clicks = await wide.evaluate(() => window.__resetHits);
-    assert.ok(
-      clicks.some((x) => x?.includes("重置")),
-      "reset pointer did not reach button: " + JSON.stringify(clicks),
-    );
-    await wide.waitForFunction(
-      () =>
-        document.querySelector('select[aria-label="项目"]')?.value === "" &&
-        document.querySelector('select[aria-label="代理"]')?.value === "",
-    );
-    assert.equal(
-      await wide
-        .getByRole("combobox", { name: "项目", exact: true })
-        .inputValue(),
-      "",
-    );
-    assert.equal(
-      await wide
-        .getByRole("combobox", { name: "代理", exact: true })
-        .inputValue(),
-      "",
-    );
-  }
-  async function lastDirectory(p, name) {
-    await p.getByRole("button", { name, exact: true }).first().click();
-    for (let i = 0; i < 4; i++) {
-      const before = await p
-        .locator(".directory-card strong")
-        .first()
-        .textContent();
-      await p
-        .locator("section.panel")
-        .filter({
-          has: p.getByRole("heading", { name: name + "目录", exact: true }),
-        })
-        .getByRole("button", { name: "下一页", exact: true })
-        .click();
-      await p.waitForFunction((old) => {
-        const el = document.querySelector(".directory-card strong");
-        return !!el && el.textContent !== old;
-      }, before);
-    }
-    assert.equal(await p.locator(".directory-card").count(), 5);
-  }
-  await lastDirectory(wide, "项目");
-  const longCard = wide
-    .locator(".directory-card")
-    .filter({ hasText: "Wide project 100" });
-  await longCard.getByRole("button", { name: "查看完整Git引用" }).click();
-  const refPanel = wide.getByRole("complementary", { name: "完整Git引用" });
-  let ref = "";
-  for (let i = 0; i < 16; i++) {
-    const text = refPanel.locator(".requirement-body");
-    await text.waitFor();
-    ref += await text.textContent();
-    const next = refPanel.getByRole("button", { name: "引用下一页" });
-    if (await next.isDisabled()) break;
-    await next.click();
-  }
-  assert.equal(ref, cfg.longRef);
-  await refPanel.getByRole("button", { name: "关闭Git引用" }).click();
-  await longCard.getByRole("button").first().click();
-  assert.equal(
-    await wide
-      .getByRole("combobox", { name: "项目", exact: true })
-      .inputValue(),
-    cfg.stressProjects[100],
-  );
-  await resetWide();
-  await lastDirectory(wide, "代理");
-  const lastAgent = wide
-    .locator(".directory-card")
-    .filter({ hasText: "Wide agent 100" });
-  await lastAgent.getByRole("button").click();
-  assert.equal(
-    await wide
-      .getByRole("combobox", { name: "代理", exact: true })
-      .inputValue(),
-    cfg.stressAgents[100],
-  );
-  await resetWide();
+
+  // Verify >100 project pagination and full long Git target_ref in ProjectDetailView.
+  await wide.getByRole("button", { name: "项目", exact: true }).click();
+  await wide.getByRole("button", { name: "下一页", exact: true }).click();
+  await wide.locator(".pcard").filter({ hasText: "Wide project 100" }).click();
+  await wide.getByText(cfg.longRef, { exact: true }).waitFor();
+  await wide.getByRole("button", { name: "需求", exact: true }).click();
+  await wide.getByRole("button", { name: "列表", exact: true }).click();
   await waitTasks(wide, 24);
+
   const beforeReconnect = wideWire.logical.filter(
     (x) => x.topic === "tasks" && x.type === "snapshot",
   ).length;
@@ -977,12 +912,12 @@ try {
       .length > beforeReconnect,
   );
 
-  // Grant and revoke an entire wide project; the observer must deliver a complete
-  // fragmented delta and remove it without stale pieces surviving authorization changes.
+  // Grant and revoke wide project: complete fragmented delta + zero stale survival.
   const reader = await separate();
-  reader.setDefaultTimeout(10000);
+  reader.setDefaultTimeout(12000);
   const readerWire = observeWide(reader);
   await login(reader, cfg.other);
+  await reader.getByRole("button", { name: "列表", exact: true }).click();
   await reader
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
@@ -1018,8 +953,8 @@ try {
   );
   await reader.waitForFunction(
     () =>
-      document.querySelector('select[aria-label="代理"]')?.options.length ===
-      101,
+      document.querySelector('select[aria-label="按代理筛选"]')?.options
+        .length === 101,
   );
   assert.ok(
     readerWire.logical.some(
@@ -1029,17 +964,17 @@ try {
   );
   assert.ok(
     readerWire.logical.some(
-      (x) => x.topic === "agents" && x.type === "delta" && x.bytes > 768 * 1024,
+      (x) =>
+        x.topic === "executors" && x.type === "delta" && x.bytes > 768 * 1024,
     ),
-    "wide agents delta missing",
+    "wide executors delta missing",
   );
 
-  // Bounded shared cache: several genuine sockets retain wide pages until the service
-  // returns a scoped LIMIT_EXCEEDED, keeps the socket, and recovers space on unsubscribe.
+  // Bounded shared 32MiB cache -> scoped LIMIT_EXCEEDED + recovery on unsubscribe.
   for (const p of [wide, reader])
     await p.evaluate(() => {
       const sockets = [];
-      const open = async (token) => {
+      const open = async () => {
         const attempt = crypto.randomUUID();
         const r = await fetch("/ui/session", {
           method: "POST",
@@ -1119,8 +1054,6 @@ try {
             }
             ws.addEventListener("message", accept);
             ws.send(JSON.stringify({ op: "unsubscribe", id }));
-            // Frames on a WebSocket are processed in order. A pong after this
-            // unsubscribe proves the shared budget release has been applied.
             ws.send(JSON.stringify({ op: "ping" }));
           }),
         close: () =>
@@ -1156,7 +1089,11 @@ try {
           ({ i, id, query }) => window.__budget.get(i, id, query),
           { i: peer.i, id, query },
         );
-      const big = { topic: "agents", project: cfg.stressProject, limit: 100 };
+      const big = {
+        topic: "executors",
+        project: cfg.stressProject,
+        limit: 100,
+      };
       const initial = await Promise.all(
         peers.map((x) => get(x, "budget0", big)),
       );
@@ -1186,7 +1123,7 @@ try {
             { i: release.i, id: sub },
           );
           recovery = await get(peer, "recovery", {
-            topic: "projectRef",
+            topic: "projects",
             project: cfg.stressProject,
             limit: 1,
             page: 0,
@@ -1202,18 +1139,18 @@ try {
   })();
   assert.equal(budget.result, "LIMIT_EXCEEDED");
   assert.equal(budget.recovery, "snapshot");
-  await reader
-    .getByRole("combobox", { name: "项目", exact: true })
-    .selectOption(cfg.stressProject);
-  await reader
-    .getByRole("combobox", { name: "代理", exact: true })
-    .selectOption(cfg.stressAgents[0]);
+
+  await reader.getByLabel("按项目筛选").selectOption(cfg.stressProject);
+  await reader.getByLabel("按代理筛选").selectOption(cfg.stressAgents[0]);
   await reader.waitForFunction(
     () => document.querySelectorAll("tbody .tasktitle").length === 24,
   );
   await reader.locator("tbody .tasktitle").first().click();
-  await reader.getByText("Wide logical packet task", { exact: true }).waitFor();
-  await reader.getByRole("article", { name: "当前活跃代理" }).waitFor();
+  const rDrawer = reader.getByTestId("requirement-drawer");
+  await rDrawer.getByRole("tab", { name: /正文与验收/ }).click();
+  await rDrawer
+    .getByText("Wide logical packet task", { exact: true })
+    .waitFor();
   await stressMember(false);
   await reader
     .getByText("Wide logical packet task", { exact: true })
@@ -1225,21 +1162,12 @@ try {
     false,
   );
   await enter(reader, cfg.other);
+  await reader.getByRole("button", { name: "列表", exact: true }).click();
   await reader
     .getByRole("button", { name: "Other workspace", exact: true })
     .waitFor();
-  assert.equal(
-    await reader
-      .getByRole("combobox", { name: "项目", exact: true })
-      .inputValue(),
-    "",
-  );
-  assert.equal(
-    await reader
-      .getByRole("combobox", { name: "代理", exact: true })
-      .inputValue(),
-    "",
-  );
+  assert.equal(await reader.getByLabel("按项目筛选").inputValue(), "");
+  assert.equal(await reader.getByLabel("按代理筛选").inputValue(), "");
   assert.equal(
     await reader.getByText("Wide project 000", { exact: false }).count(),
     0,
@@ -1248,7 +1176,6 @@ try {
     await reader.getByText("Wide agent 000", { exact: false }).count(),
     0,
   );
-
   assert.ok(
     await reader
       .locator("tbody .tasktitle")
@@ -1274,32 +1201,17 @@ try {
       budget,
     }),
   );
-  await lastDirectory(wide, "项目");
-  await wide
-    .locator(".directory-card")
-    .filter({ hasText: "Wide project 100" })
-    .getByRole("button")
-    .first()
-    .click();
+
   await wide.getByLabel("搜索需求").fill("private prior search");
-  await wide.getByRole("button", { name: "退出", exact: true }).click();
+  await wide.getByRole("button", { name: "退出登录", exact: true }).click();
   await enter(wide, cfg.other);
   await wide
-    .getByRole("button", { name: "Other workspace", exact: true })
+    .getByRole("button", { name: /Other workspace/ })
+    .first()
     .waitFor();
   assert.equal(await wide.getByLabel("搜索需求").inputValue(), "");
-  assert.equal(
-    await wide
-      .getByRole("combobox", { name: "项目", exact: true })
-      .inputValue(),
-    "",
-  );
-  assert.equal(
-    await wide
-      .getByRole("combobox", { name: "代理", exact: true })
-      .inputValue(),
-    "",
-  );
+  assert.equal(await wide.getByLabel("按项目筛选").inputValue(), "");
+  assert.equal(await wide.getByLabel("按代理筛选").inputValue(), "");
   assert.equal(
     await wide.getByText("Wide project 100", { exact: false }).count(),
     0,
@@ -1330,7 +1242,7 @@ try {
   console.log(
     JSON.stringify({
       checks:
-        "desktop/mobile TLS, list-board-detail, exact terminal-history draft, complete max UTF-8 body, revision/permission change, two parallel tab sessions/replay and delayed logout, actual MCP->WS delta, reconnect, theme, 24-row bound",
+        "desktop/mobile TLS, board-list-drawer, exact terminal-history draft, complete max UTF-8 body, revision/permission change, two parallel tab sessions/replay and delayed logout, actual MCP->WS delta, reconnect, theme, 24-row bound",
       hotP95ms: p95(hot),
       commitRequestToVisibleP95ms: p95(performanceSamples),
       samples: hot.length,

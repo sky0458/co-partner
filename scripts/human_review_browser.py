@@ -108,13 +108,17 @@ def exercise(
 
             def open_review():
                 if page.get_by_label("登录名").is_visible():
-                    browser_login(page,"reviewer2",users["reviewer2"]["password"])
-                page.get_by_placeholder("标题或外部引用").fill("wire-report")
-                page.locator("tr").filter(has_text=requirement[:8]).get_by_role(
-                    "button", name="需求", exact=True
-                ).click()
-                sec = page.get_by_role("region", name="人工审核").filter(has_text=sha)
-                sec.get_by_text(sha, exact=True).wait_for()
+                    browser_login(page, "reviewer2", users["reviewer2"]["password"])
+                drawer = page.get_by_test_id("requirement-drawer")
+                if f"/requirements/{project}/{requirement}" not in page.url:
+                    page.get_by_label("搜索需求").fill("wire-report")
+                    card = page.locator(f'button.card[data-requirement-id="{requirement}"]')
+                    card.wait_for()
+                    card.click()
+                drawer.wait_for()
+                drawer.get_by_role("tab", name=re.compile("证据与审查")).click()
+                sec = drawer.get_by_role("region", name="人工审核").filter(has_text=sha[:7])
+                sec.get_by_text(sha[:7], exact=False).first.wait_for()
                 return sec
 
             sec = open_review()
@@ -271,19 +275,19 @@ def exercise(
                 "PASS: same browser tab renew/reload, revoked reviewer rejected before and after reload, no self-reconciliation, actual 60s expiry and two independently reconciled new fences",
                 flush=True,
             )
-            sec.locator("fieldset select").first.select_option("PASS")
-            checks = sec.locator("fieldset input[type=checkbox]")
+            sec.get_by_role("button", name="通过", exact=True).first.click()
+            checks = sec.locator("input[type=checkbox]")
             assert checks.count() > 0
             for c in checks.all():
                 c.check()
-            sec.get_by_label("本人决定").select_option("APPROVE")
-            sec.get_by_label("审核理由").fill(
+            sec.get_by_role("button", name=re.compile("批准通过")).click()
+            sec.get_by_label("审查理由与结论说明").fill(
                 "Isolated Chromium qualification: checked the displayed candidate SHA and referenced evidence."
             )
             with page.expect_response(
                 lambda r: r.url.endswith("/ui/review/submit")
             ) as response:
-                sec.get_by_role("button", name="以当前身份提交审核").click()
+                sec.get_by_role("button", name="提交审核结论", exact=True).click()
             res = response.value
             data = res.json()
             assert res.status == 200, ("review status", res.status, data.get("code"))

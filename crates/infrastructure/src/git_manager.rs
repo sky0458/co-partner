@@ -11,6 +11,12 @@ pub struct BaseProof {
     pub base_sha: String,
     pub target_sha: String,
 }
+/// Verified branch head commit SHA and single-line subject from a trusted local checkout.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TrustedHead {
+    pub sha: String,
+    pub subject: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateProof {
     pub base_sha: String,
@@ -32,6 +38,13 @@ pub trait TrustedGit: Send + Sync {
     }
     fn allows_binding(&self, _project: &str, _repository: &str) -> bool {
         false
+    }
+    async fn head_commit(
+        &self,
+        _repository: &str,
+        _target_ref: &str,
+    ) -> ControlResult<TrustedHead> {
+        Err(unverified())
     }
     async fn prepare_workspace(
         &self,
@@ -341,6 +354,57 @@ impl LocalGitManager {
 impl TrustedGit for LocalGitManager {
     fn trusted_repositories(&self) -> Vec<String> {
         vec![self.repository.clone()]
+    }
+    async fn head_commit(&self, repository: &str, target_ref: &str) -> ControlResult<TrustedHead> {
+        if repository != self.repository
+            || !target_ref.starts_with("refs/heads/")
+            || target_ref.contains(['\n', '\r', '\0'])
+        {
+            return Err(unverified());
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let _slot = self.slots.acquire().await.map_err(|_| unverified())?;
+            let format = self.check_checkout(repository).await?;
+            let target = self
+                .git(&["show-ref", "--verify", "--hash", target_ref])
+                .await?;
+            if !oid(&target)
+                || ((format.as_str(), target.len()) != ("sha1", 40)
+                    && (format.as_str(), target.len()) != ("sha256", 64))
+                || self.git(&["cat-file", "-t", &target]).await? != "commit"
+            {
+                return Err(unverified());
+            }
+            let raw_subject = self.git(&["show", "-s", "--format=%s", &target]).await?;
+            let subject: String = raw_subject
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(240)
+                .collect();
+            if self
+                .git(&["show-ref", "--verify", "--hash", target_ref])
+                .await?
+                != target
+                || self
+                    .git(&[
+                        "config",
+                        "--local",
+                        "--no-includes",
+                        "--get-all",
+                        "remote.origin.url",
+                    ])
+                    .await?
+                    != repository
+            {
+                return Err(unverified());
+            }
+            Ok(TrustedHead {
+                sha: target,
+                subject,
+            })
+        })
+        .await
+        .map_err(|_| unverified())?
     }
     async fn verify_base(
         &self,

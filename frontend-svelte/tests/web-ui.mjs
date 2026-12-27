@@ -96,6 +96,14 @@ const server = createServer(async (req, res) => {
         );
       if (url === "/ui/manage/identity") {
         savedClient = body.command;
+        if (body.command?.action === "inviteClient") {
+          return json({
+            id: "11111111-1111-4111-8111-111111111119",
+            invitation_url:
+              "http://127.0.0.1/connect#invite=cpi_" + "a".repeat(43),
+            expires_sec: Math.floor(Date.now() / 1000) + 900,
+          });
+        }
         return json({ ok: true });
       }
       if (url === "/ui/manage/history-preview") {
@@ -121,7 +129,7 @@ const server = createServer(async (req, res) => {
         committed = true;
         return json({
           batch_id: historyBatch.batch_id,
-          kind: "EXTERNAL_HISTORY",
+          kind: "HISTORICAL_IMPORTED",
           new_tasks: 1,
           imported_by: principal,
           imported_at_ms: Date.now(),
@@ -130,7 +138,7 @@ const server = createServer(async (req, res) => {
               key: "fixture-history",
               history_id: histId,
               linked_project_id: null,
-              task_ids: [],
+              task_ids: ["77777777-7777-4777-8777-777777777777"],
             },
           ],
         });
@@ -183,50 +191,33 @@ ws.on("connection", (socket) =>
     const q = m.query;
     queries.push(q);
     let rows = [],
-      total;
-    if (q.topic === "manageMe")
+      meta = {};
+    if (q.topic === "projects") {
+      rows = [];
+      meta = { total: 0, trustedRepositories: [] };
+    }
+    if (q.topic === "inbox") {
+      rows = [];
+      meta = { total: 0, counts: {} };
+    }
+    if (q.topic === "executors") {
       rows = [
         {
-          id: principal,
-          label: "Fixture Owner",
-          admin: true,
-          trustedRepositories: [],
+          id: actor,
+          label: "Fixture Agent",
+          enabled: 1,
+          engine: "claude-code",
+          model: "sonnet",
+          capabilities: ["develop"],
+          inflight: 0,
+          projects: [],
         },
       ];
-    if (q.topic === "manageUsers") {
-      const human = q.status === "ENABLED_HUMAN";
-      const option = human
-        ? {
-            id: principal,
-            label: "Fixture Owner",
-            kind: "HUMAN",
-            enabled: true,
-            login: "fixture",
-          }
-        : {
-            id: actor,
-            label: "Fixture Agent",
-            kind: "EXECUTOR",
-            enabled: true,
-          };
-      if (
-        !q.keyword ||
-        option.label.toLowerCase().includes(q.keyword.toLowerCase())
-      )
-        rows = [option];
+      meta = { total: 1 };
     }
-    if (
-      q.topic === "manageUsers" &&
-      q.status === "ENABLED_EXECUTOR" &&
-      !q.keyword
-    ) {
-      total = 11;
-      rows = Array.from({ length: q.page === 1 ? 1 : 10 }, (_, i) => ({
-        id: "synthetic-dir-" + (q.page * 10 + i),
-        label: "Synthetic directory " + (q.page * 10 + i),
-        enabled: true,
-        kind: "EXECUTOR",
-      }));
+    if (q.topic === "tasks") {
+      rows = [];
+      meta = { total: 0, attention: 0, counts: {}, stageCounts: {} };
     }
     if (q.topic === "historyProjects") rows = [historyProject];
     if (q.topic === "historyTasks")
@@ -237,7 +228,7 @@ ws.on("connection", (socket) =>
           status: "DEVICE_UNVERIFIED",
           key: "ext-one",
           revision: 1,
-          archived: false,
+          archived: 0,
         },
       ];
     if (q.topic === "historyDetail")
@@ -257,9 +248,9 @@ ws.on("connection", (socket) =>
           principal,
           created: Math.floor(Date.now() / 1000),
           expires: session.expires_at,
-          revoked: false,
-          current: true,
-          enabled: true,
+          revoked: null,
+          current: 1,
+          enabled: 1,
         },
       ];
     socket.send(
@@ -270,7 +261,7 @@ ws.on("connection", (socket) =>
         seq: 1,
         version: 1,
         rows,
-        meta: { total: total ?? rows.length },
+        meta: { total: rows.length, ...meta },
       }),
     );
   }),
@@ -287,50 +278,35 @@ try {
   });
   const p = await ctx.newPage(),
     base = "http://127.0.0.1:" + server.address().port;
-  for (const pg of [p]) {
-    pg.setDefaultTimeout(6000);
-    pg.on("pageerror", (e) => failures.push(e.message));
-  }
+  p.setDefaultTimeout(6000);
+  p.on("pageerror", (e) => failures.push(e.message));
   await p.goto(base);
   await p.getByLabel("登录名", { exact: true }).fill("fixture");
   await p.getByLabel("密码", { exact: true }).fill("not-a-real-credential");
   await p.getByRole("button", { name: "登录", exact: true }).click();
-  await p.getByRole("button", { name: "管理", exact: true }).waitFor();
+  await p.getByRole("button", { name: "连接与权限", exact: true }).waitFor();
   assert.equal(
     await p.evaluate(() => document.cookie.includes("fixture_jwt")),
     false,
   );
   await p.reload();
-  await p.getByRole("button", { name: "管理", exact: true }).click();
-  await p.getByRole("tab", { name: "项目", exact: true }).focus();
-  await p.keyboard.press("ArrowRight");
-  assert.equal(
-    await p
-      .getByRole("tab", { name: "成员与角色" })
-      .getAttribute("aria-selected"),
-    "true",
-  );
-  await p.getByRole("tab", { name: "接入邀请" }).click();
-  const picker = p.getByRole("combobox", { name: "选择已有代理" });
-  await picker.click();
-  await p.getByRole("option", { name: /Synthetic directory 0/ }).waitFor();
-  await picker.press("PageDown");
-  await p.getByRole("option", { name: /Synthetic directory 10/ }).waitFor();
-  await picker.fill("Fixture Agent");
-  await p.getByRole("option", { name: /Fixture Agent/ }).waitFor();
-  await picker.press("ArrowDown");
-  await picker.press("Enter");
-  await p.getByRole("button", { name: "生成邀请链接", exact: true }).click();
-  await p.getByText(/操作已提交/).waitFor();
+  await p.getByRole("button", { name: "连接与权限", exact: true }).click();
+  await p.getByRole("button", { name: "接入新客户端", exact: true }).click();
+  const dialog = p.getByRole("dialog", { name: "接入新 MCP 客户端" });
+  await dialog.getByLabel("执行代理").selectOption(actor);
+  await dialog.getByRole("button", { name: "下一步", exact: true }).click();
+  await dialog.getByText("仅只读观察（Read-Only）").click();
+  await dialog
+    .getByRole("button", { name: "生成一次性邀请链接", exact: true })
+    .click();
+  await dialog.getByTestId("client-invitation-url").waitFor();
+  await dialog.getByRole("button", { name: "完成", exact: true }).click();
   assert.equal(savedClient.actor_id, actor);
   assert.equal(savedClient.read_only, true);
   assert.equal(savedClient.action, "inviteClient");
-  assert(
-    queries.some(
-      (q) => q.status === "ENABLED_EXECUTOR" && q.keyword === "Fixture Agent",
-    ),
-  );
-  await p.getByRole("tab", { name: "历史补录" }).click();
+
+  await p.getByRole("button", { name: "项目", exact: true }).click();
+  await p.getByRole("button", { name: "补录历史", exact: true }).click();
   const batch = {
     batch_id: "11111111-1111-4111-8111-111111111111",
     projects: [
@@ -357,46 +333,52 @@ try {
       },
     ],
   };
-  await p.getByLabel("历史批次 JSON").setInputFiles({
+  const importModal = p.getByRole("dialog", { name: "补录历史项目与任务" });
+  await importModal.getByLabel("选择已审阅的历史批次 JSON 文件").setInputFiles({
     name: "synthetic.json",
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify(batch)),
   });
-  const preview = p.getByRole("button", { name: "生成服务端预览" });
-  await preview.waitFor();
-  assert.equal(await preview.isEnabled(), false);
-  await p
-    .getByRole("combobox", { name: /历史事实的实际所有者/ })
-    .fill("Fixture Owner");
-  await p.getByRole("option", { name: /Fixture Owner/ }).click();
-  await preview.click();
-  await p.getByText("synthetic-digest").waitFor();
-  assert.equal(committed, false);
-  p.once("dialog", (d) => d.accept());
-  await p.getByRole("button", { name: "确认并提交历史补录" }).click();
-  await p.getByRole("heading", { name: "提交完成" }).waitFor();
-  assert.equal(committed, true);
-  await p
-    .getByRole("button", { name: /Synthetic History/ })
-    .first()
+  await importModal
+    .getByRole("button", { name: "执行服务端预检", exact: true })
     .click();
-  await p.getByRole("button", { name: "Fixture History Task" }).click();
+  await importModal.getByText(/synthetic-di/).waitFor();
+  assert.equal(committed, false);
+  await importModal
+    .getByRole("button", { name: "确认写入历史事实", exact: true })
+    .click();
+  await p
+    .getByRole("dialog", { name: "确认提交历史补录" })
+    .getByRole("button", { name: "确认提交", exact: true })
+    .click();
+  await importModal.getByText("历史批次已入库").waitFor();
+  assert.equal(committed, true);
+  await importModal.getByRole("button", { name: "完成", exact: true }).click();
+
+  await p.getByText("Fixture History Task", { exact: true }).click();
   await p.getByText("Independent evidence only").waitFor();
+  await p.keyboard.press("Escape");
+
   const second = await ctx.newPage();
   await second.goto(base);
-  await second.getByRole("button", { name: "管理", exact: true }).waitFor();
+  await second
+    .getByRole("button", { name: "连接与权限", exact: true })
+    .waitFor();
   await p.bringToFront();
-  await p.getByRole("button", { name: "管理", exact: true }).click();
-  await p.getByRole("tab", { name: "Web 会话" }).click();
-  p.once("dialog", (d) => d.accept());
-  await p.getByRole("button", { name: "撤销此会话" }).click();
+  await p.getByRole("button", { name: "设置", exact: true }).click();
+  await p.getByRole("button", { name: "登录会话", exact: true }).click();
+  await p.getByRole("button", { name: "退出当前", exact: true }).click();
+  await p
+    .getByRole("dialog", { name: "注销当前登录会话" })
+    .getByRole("button", { name: "确认退出", exact: true })
+    .click();
   await p.getByRole("button", { name: "登录", exact: true }).waitFor();
   await second.getByRole("button", { name: "登录", exact: true }).waitFor();
   assert.equal(active, false);
   assert(!requests.some((r) => r.url.includes("/oauth")));
   assert.deepEqual(failures, []);
   console.log(
-    "PASS synthetic Chromium: native login + HttpOnly, refresh, management keyboard tabs, client invitation and actor search/selection/pagination, explicit history preview and commit, ordinary historical project and evidence, current JWT revocation and cross-tab logout.",
+    "PASS synthetic Chromium: native login + HttpOnly, refresh, 3-step client onboarding wizard, explicit history preview/commit/browse, current JWT revocation and cross-tab logout.",
   );
 } finally {
   await browser?.close();

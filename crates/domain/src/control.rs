@@ -57,49 +57,65 @@ impl ControlDomain {
         ) {
             return self.observe_history(actor, q).await;
         }
-        if !(1..=100).contains(&q.limit)
+        let valid_limit = if q.board {
+            q.topic == Topic::Tasks
+                && q.stage.is_none()
+                && q.page == 0
+                && (1..=50).contains(&q.limit)
+        } else {
+            (1..=100).contains(&q.limit)
+        };
+        if !valid_limit
             || q.page > 100_000
             || q.priority.is_some_and(|v| v > 100)
+            || q.priority_band
+                .as_deref()
+                .is_some_and(|b| !matches!(b, "HIGH" | "MEDIUM" | "LOW"))
+            || q.stage.as_deref().is_some_and(|s| {
+                q.topic != Topic::Tasks
+                    || !matches!(
+                        s,
+                        "TODO" | "DEVELOP" | "VALIDATE" | "REVIEW" | "DELIVER" | "DONE"
+                    )
+            })
+            || (q.include_archived && q.topic != Topic::Tasks)
             || q.keyword.as_ref().is_some_and(|v| v.len() > 200)
             || q.agent.as_ref().is_some_and(|v| !canonical_uuid(v))
             || q.status.as_deref().is_some_and(|s| {
-                !matches!(
-                    s,
-                    "DRAFT"
-                        | "READY"
-                        | "ACTIVE"
-                        | "PAUSED"
-                        | "CANCELLING"
-                        | "CANCELLED"
-                        | "DONE"
-                        | "ATTENTION"
-                ) && !(q.topic == Topic::ManageUsers
-                    && matches!(s, "ENABLED_EXECUTOR" | "ENABLED_HUMAN"))
+                if q.topic == Topic::Executors {
+                    s != "ENABLED_EXECUTOR"
+                } else {
+                    !matches!(
+                        s,
+                        "DRAFT"
+                            | "READY"
+                            | "ACTIVE"
+                            | "PAUSED"
+                            | "CANCELLING"
+                            | "CANCELLED"
+                            | "DONE"
+                            | "ATTENTION"
+                    )
+                }
             })
         {
             return Err(invalid("query"));
         }
-        if matches!(q.topic, Topic::Detail | Topic::Body | Topic::ActiveAgents)
+        if matches!(q.topic, Topic::Detail | Topic::Body)
             && (q.project.is_none() || !q.requirement.as_deref().is_some_and(canonical_uuid))
         {
             return Err(invalid("requirement"));
         }
-        if matches!(q.topic, Topic::Body | Topic::ActiveAgents) {
+        if q.topic == Topic::Body {
             let version = q.version.as_deref().ok_or_else(|| invalid("version"))?;
             positive_integer(version, "version")?;
         } else if q.version.is_some() {
             return Err(invalid("version"));
         }
-        if q.topic == Topic::ProjectRef && q.project.is_none() {
-            return Err(invalid("project"));
-        }
         if matches!(
             q.topic,
             Topic::WebSessions
-                | Topic::ManageMe
-                | Topic::ManageUsers
                 | Topic::ManageClients
-                | Topic::ManageInvites
                 | Topic::ManageKeys
                 | Topic::ManageClientInvitations
         ) {
@@ -120,56 +136,32 @@ impl ControlDomain {
                 p.management_read(sid, &actor.principal_id, actor.global_admin, q)
                     .await
             };
-            let mut page = result.map_err(|_| {
+            return result.map_err(|_| {
                 error(
                     ErrorCode::Forbidden,
                     "Management observation requires the authorized human scope.",
                 )
-            })?;
-            if q.topic == Topic::ManageMe {
-                for row in &mut page.rows {
-                    if row["admin"].as_bool() == Some(true) {
-                        row["trustedRepositories"] =
-                            json!(self.git.as_ref().map_or_else(Vec::new, |g| g
-                                .trusted_repositories()
-                                .into_iter()
-                                .filter(|r| validate_repository_ref(r, "refs/heads/main").is_ok())
-                                .collect::<Vec<_>>()));
-                    }
-                }
-            }
-            return Ok(page);
+            });
         }
         let mut tx = self.store.begin_read().await?;
         if matches!(
             q.topic,
-            Topic::ManageProject
-                | Topic::ManageMembers
-                | Topic::ManageRequirements
-                | Topic::ManageRequirement
-                | Topic::ManageReconcile
-                | Topic::ManageDecisions
+            Topic::ManageProject | Topic::ManageMembers | Topic::ManageRequirement
         ) {
             let project = q.project.as_deref().ok_or_else(|| invalid("project"))?;
-            if matches!(q.topic, Topic::ManageRequirement)
+            if q.topic == Topic::ManageRequirement
                 && (!q.requirement.as_deref().is_some_and(canonical_uuid) || q.limit != 1)
             {
                 return Err(invalid("requirement"));
             }
-            if !matches!(q.topic, Topic::ManageRequirement) && q.requirement.is_some() {
+            if q.topic != Topic::ManageRequirement && q.requirement.is_some() {
                 return Err(invalid("requirement"));
             }
             authorize(
                 &mut *tx,
                 actor,
                 project,
-                if matches!(
-                    q.topic,
-                    Topic::ManageProject
-                        | Topic::ManageMembers
-                        | Topic::ManageReconcile
-                        | Topic::ManageDecisions
-                ) {
+                if matches!(q.topic, Topic::ManageProject | Topic::ManageMembers) {
                     &["OWNER"]
                 } else {
                     &["OWNER", "EDITOR"]
@@ -184,12 +176,21 @@ impl ControlDomain {
                 return Err(error(ErrorCode::Forbidden, "Human management required."));
             }
             let mut page = tx
-                .observe(&actor.principal_id, q, Utc::now().timestamp_millis())
+                .observe(
+                    &actor.principal_id,
+                    actor.global_admin,
+                    q,
+                    Utc::now().timestamp_millis(),
+                )
                 .await?;
-            if matches!(
-                q.topic,
-                Topic::ManageProject | Topic::ManageRequirements | Topic::ManageRequirement
-            ) {
+            let project_row = if matches!(q.topic, Topic::ManageProject | Topic::ManageRequirement)
+            {
+                Some(tx.project(project).await?.ok_or_else(not_found)?)
+            } else {
+                None
+            };
+            tx.commit().await?;
+            if let Some(p) = project_row {
                 let urls = self.git.as_ref().map_or_else(Vec::new, |g| {
                     g.trusted_repositories()
                         .into_iter()
@@ -199,28 +200,93 @@ impl ControlDomain {
                         })
                         .collect::<Vec<_>>()
                 });
+                let head = self.trusted_head(&p.repository_url, &p.target_ref).await;
                 if q.topic == Topic::ManageProject {
                     for row in &mut page.rows {
                         row["boundRepositories"] = json!(urls);
+                        row["trustedHead"] = json!(head);
                     }
                 } else {
-                    // EDITOR may prepare a draft from actual project-bound repos without
-                    // being granted OWNER-only project policy and activation operations.
-                    let p = tx.project(project).await?.ok_or_else(not_found)?;
                     page.meta["boundRepositories"] = json!(urls);
                     page.meta["defaultRepository"] = json!(p.repository_url);
                     page.meta["defaultBaseRef"] = json!(p.target_ref);
+                    page.meta["trustedHead"] = json!(head);
                 }
             }
             return Ok(page);
         }
         if let Some(project) = &q.project {
-            authorize(&mut *tx, actor, project, &[]).await?
+            authorize(&mut *tx, actor, project, &[]).await?;
         } else {
-            authenticate(&mut *tx, actor).await?
+            authenticate(&mut *tx, actor).await?;
         }
-        tx.observe(&actor.principal_id, q, Utc::now().timestamp_millis())
-            .await
+        let mut page = tx
+            .observe(
+                &actor.principal_id,
+                actor.global_admin,
+                q,
+                Utc::now().timestamp_millis(),
+            )
+            .await?;
+        let project_for_head = if matches!(q.topic, Topic::Detail | Topic::Projects) {
+            if let Some(project) = q.project.as_deref() {
+                tx.project(project).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tx.commit().await?;
+        if q.topic == Topic::Projects && actor.global_admin {
+            page.meta["trustedRepositories"] =
+                json!(self.git.as_ref().map_or_else(Vec::new, |g| {
+                    g.trusted_repositories()
+                        .into_iter()
+                        .filter(|r| validate_repository_ref(r, "refs/heads/main").is_ok())
+                        .collect::<Vec<_>>()
+                }));
+        }
+        if let Some(p) = project_for_head {
+            let head = self.trusted_head(&p.repository_url, &p.target_ref).await;
+            if q.topic == Topic::Detail {
+                page.meta["trustedHead"] = json!(head);
+            } else if q.topic == Topic::Projects {
+                for row in &mut page.rows {
+                    row["trustedHead"] = json!(head);
+                }
+            }
+        }
+        if q.topic == Topic::Inbox && actor.global_admin {
+            if let (Some(id_store), Some(sid)) =
+                (self.identity.as_ref(), actor.web_session_id.as_deref())
+            {
+                if let Ok(keys) = id_store
+                    .expiring_keys_inbox(sid, &actor.principal_id, true)
+                    .await
+                {
+                    let extra = keys.len();
+                    if extra > 0 {
+                        let room = (q.limit as usize).saturating_sub(page.rows.len());
+                        page.rows.extend(keys.into_iter().take(room));
+                        let total = page.meta["total"].as_u64().unwrap_or(0) + extra as u64;
+                        page.meta["total"] = json!(total);
+                        if let Some(counts) = page.meta["counts"].as_object_mut() {
+                            counts.insert("expiringKey".into(), json!(extra));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(page)
+    }
+    async fn trusted_head(
+        &self,
+        repository: &str,
+        target_ref: &str,
+    ) -> Option<co_partner_infrastructure::TrustedHead> {
+        let g = self.git.as_ref()?;
+        g.head_commit(repository, target_ref).await.ok()
     }
     /// Construct the domain independently of the concrete database implementation.
     pub fn new(store: Arc<dyn ControlStore>) -> Self {
@@ -326,12 +392,11 @@ impl ControlDomain {
     pub async fn web_enroll(
         &self,
         input: co_partner_contracts::web_admin::WebEnrollment,
-        setup: bool,
     ) -> IdentityResult<co_partner_contracts::web_admin::WebEnrollmentReceipt> {
         self.identity
             .as_ref()
             .ok_or(IdentityError::TemporarilyUnavailable)?
-            .web_enroll(input, setup)
+            .web_enroll(input)
             .await
     }
     pub async fn workbench_identity(&self, token: &str) -> IdentityResult<String> {

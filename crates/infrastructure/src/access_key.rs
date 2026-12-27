@@ -148,6 +148,35 @@ impl LocalIdentityStore {
         }
         Ok(())
     }
+    /// Shortens an active key's expiration to `now + grace_seconds` (capped at its existing
+    /// expiration) without setting `revoked_sec`, enabling zero-migration rotation grace periods.
+    pub(super) async fn expire_key_after(
+        t: &mut Tx<'_>,
+        cid: &str,
+        id: &str,
+        grace_seconds: i64,
+        now: i64,
+    ) -> IdentityResult<()> {
+        if !(1..=604_800).contains(&grace_seconds) {
+            return Err(E::InvalidRequest);
+        }
+        let deadline = now.saturating_add(grace_seconds);
+        let n = sqlx::query(
+            "UPDATE mcp_access_keys SET expires_sec = CASE WHEN expires_sec IS NULL THEN ?1 ELSE min(expires_sec, ?1) END WHERE client_id=?2 AND id=?3 AND revoked_sec IS NULL AND (expires_sec IS NULL OR expires_sec > ?4)",
+        )
+        .bind(deadline)
+        .bind(cid)
+        .bind(id)
+        .bind(now)
+        .execute(&mut **t)
+        .await
+        .map_err(unavailable)?
+        .rows_affected();
+        if n != 1 {
+            return Err(E::InvalidRequest);
+        }
+        Ok(())
+    }
     /// Indexed digest lookup. Revocation, expiration, scope and principal enablement are live.
     pub async fn verify_key(&self, raw: &str) -> IdentityResult<KeyIdentity> {
         if !opaque(raw, "cpk_") {

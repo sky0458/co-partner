@@ -243,6 +243,15 @@ impl TrustedGit for LocalGitRegistry {
     fn allows_binding(&self, p: &str, r: &str) -> bool {
         self.entry(p, r).is_ok()
     }
+    async fn head_commit(&self, r: &str, t: &str) -> ControlResult<TrustedHead> {
+        if let Some(e) = self.entries.get(r) {
+            let _lock = e.lock.lock().await;
+            let _host = e.host_lock_wait().await?;
+            e.git.head_commit(r, t).await
+        } else {
+            self.git(r)?.head_commit(r, t).await
+        }
+    }
     async fn verify_base(&self, r: &str, t: &str, b: &str) -> ControlResult<BaseProof> {
         if let Some(e) = self.entries.get(r) {
             let _lock = e.lock.lock().await;

@@ -115,10 +115,6 @@ pub(super) fn routes(http: HttpState, path: PathBuf) -> Result<Router, String> {
                 .post(setup_enroll)
                 .layer(DefaultBodyLimit::max(4096)),
         )
-        .route(
-            "/ui/invitation",
-            post(invite_enroll).layer(DefaultBodyLimit::max(4096)),
-        )
         .route("/observe", get(upgrade))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(get(asset).fallback(|| async { StatusCode::NOT_FOUND }))
@@ -419,11 +415,10 @@ async fn setup_status(State(d): State<Desk>, h: HeaderMap) -> Response {
     );
     r
 }
-async fn enroll_web(
-    d: Desk,
+async fn setup_enroll(
+    State(d): State<Desk>,
     h: HeaderMap,
-    input: co_partner_contracts::web_admin::WebEnrollment,
-    setup: bool,
+    Json(input): Json<co_partner_contracts::web_admin::WebEnrollment>,
 ) -> Response {
     if !native_site(&d, &h)
         || !from_site(&d, &h)
@@ -442,7 +437,7 @@ async fn enroll_web(
     let Ok(_permit) = d.http.in_flight.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let mut r = match d.http.service.web_enroll(input, setup).await {
+    let mut r = match d.http.service.web_enroll(input).await {
         Ok(v) => management_response(Json(v).into_response()),
         Err(e) => management_error(e),
     };
@@ -453,20 +448,6 @@ async fn enroll_web(
         ),
     );
     r
-}
-async fn setup_enroll(
-    State(d): State<Desk>,
-    h: HeaderMap,
-    Json(input): Json<co_partner_contracts::web_admin::WebEnrollment>,
-) -> Response {
-    enroll_web(d, h, input, true).await
-}
-async fn invite_enroll(
-    State(d): State<Desk>,
-    h: HeaderMap,
-    Json(input): Json<co_partner_contracts::web_admin::WebEnrollment>,
-) -> Response {
-    enroll_web(d, h, input, false).await
 }
 async fn identity_mutation(
     State(d): State<Desk>,
@@ -1042,7 +1023,7 @@ enum Command {
     Subscribe {
         id: String,
         request: String,
-        query: Observation,
+        query: Box<Observation>,
     },
     Unsubscribe {
         id: String,
@@ -1439,7 +1420,7 @@ impl ObserverConnection {
                         && self.subscriptions.len() < 8 =>
                 {
                     let mut sub = Sub {
-                        query,
+                        query: *query,
                         request,
                         previous: None,
                         seq: 0,
@@ -1540,6 +1521,39 @@ async fn connection(
     }
     let _ = send(&mut s, json!({"type":"expired"})).await;
 }
+fn is_route_uuid(segment: &str) -> bool {
+    Uuid::parse_str(segment).is_ok_and(|u| u.hyphenated().to_string() == segment)
+}
+fn spa_asset_name(relative: &str) -> Option<&str> {
+    if relative.starts_with("_app/") {
+        return Some(relative);
+    }
+    let clean = relative.trim_end_matches('/');
+    match clean {
+        "" | "inbox" | "requirements" | "projects" | "connections" | "settings" => {
+            Some("index.html")
+        }
+        "connect" => Some("connect.html"),
+        _ => {
+            let parts: Vec<&str> = clean.split('/').collect();
+            match parts.as_slice() {
+                ["requirements", req] if is_route_uuid(req) => Some("index.html"),
+                ["requirements", project, req] if is_route_uuid(project) && is_route_uuid(req) => {
+                    Some("index.html")
+                }
+                ["projects", project] if is_route_uuid(project) => Some("index.html"),
+                ["projects", project, tab]
+                    if is_route_uuid(project)
+                        && matches!(*tab, "overview" | "members" | "policy" | "history") =>
+                {
+                    Some("index.html")
+                }
+                ["connections", agent] if is_route_uuid(agent) => Some("index.html"),
+                _ => None,
+            }
+        }
+    }
+}
 async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
     if super::external_lane(&h, &d.http) != Ok(true) {
         return StatusCode::FORBIDDEN.into_response();
@@ -1554,11 +1568,8 @@ async fn asset(State(d): State<Desk>, uri: Uri, h: HeaderMap) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let name = match relative {
-        "" | "tasks" | "projects" | "agents" | "overview" => "index.html",
-        "connect" => "connect.html",
-        v if v.starts_with("_app/") => v,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let Some(name) = spa_asset_name(relative) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let src = d.assets.join(name);
     let Ok(real) = tokio::fs::canonicalize(&src).await else {
@@ -1759,5 +1770,55 @@ mod tests {
             format!("{valid},unexpected").parse().unwrap(),
         );
         assert_eq!(handshake_proof(&h), None);
+    }
+    #[test]
+    fn spa_route_allowlist_accepts_new_routes_and_rejects_legacy_paths() {
+        let pid = Uuid::new_v4().to_string();
+        let rid = Uuid::new_v4().to_string();
+        for p in [
+            "",
+            "inbox",
+            "requirements",
+            "projects",
+            "connections",
+            "settings",
+        ] {
+            assert_eq!(spa_asset_name(p), Some("index.html"), "{p}");
+        }
+        assert_eq!(
+            spa_asset_name(&format!("requirements/{rid}")),
+            Some("index.html")
+        );
+        assert_eq!(
+            spa_asset_name(&format!("requirements/{pid}/{rid}")),
+            Some("index.html")
+        );
+        assert_eq!(
+            spa_asset_name(&format!("projects/{pid}")),
+            Some("index.html")
+        );
+        assert_eq!(
+            spa_asset_name(&format!("projects/{pid}/policy")),
+            Some("index.html")
+        );
+        assert_eq!(
+            spa_asset_name(&format!("connections/{pid}")),
+            Some("index.html")
+        );
+        assert_eq!(spa_asset_name("connect"), Some("connect.html"));
+        assert_eq!(
+            spa_asset_name("_app/immutable/a.js"),
+            Some("_app/immutable/a.js")
+        );
+        // Deprecated routes and unknown paths must 404.
+        for bad in [
+            "tasks",
+            "agents",
+            "overview",
+            "projects/not-a-uuid",
+            &format!("projects/{pid}/unknown"),
+        ] {
+            assert_eq!(spa_asset_name(bad), None, "{bad}");
+        }
     }
 }

@@ -6,10 +6,17 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 ## 接入与管理（访问密钥版）
 
-管理员打开「管理 → 接入邀请」，选择已存在的代理、设置权限上限，复制一次性邀请链接。接收人在链接中登记客户端名称，安全保存一次性显示的密钥。Muse、Dot 等客户端只需填入 **Streamable HTTP 地址** 和 **Bearer Access Key**。不需要回调、客户端密钥交换或登录代理；人类账号照常通过网页登录。
+管理员打开「连接与凭据 → 新建接入邀请」，选择已存在的代理、设置权限上限，复制一次性邀请链接。接收人在链接中登记客户端名称，安全保存一次性显示的密钥。Muse、Dot 等客户端只需填入 **Streamable HTTP 地址** 和 **Bearer Access Key**。不需要回调、客户端密钥交换或登录代理；人类账号照常通过网页登录。
 
 - [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
 - 本候选尚未正式切换；原有机器客户端需要新邀请，原凭证不会迁移。独立 Web 会话和业务数据必须保留。
+
+## Version 0.1.4 — 2026-12-27 · Web 工作台重构候选
+
+- 按已审阅的交互设计重构 `frontend-svelte/`（Svelte 5 + TypeScript，移除 `flowbite` / `flowbite-svelte` 依赖）：统一为**待我处理（Inbox）、需求（6 阶段实时流水线看板/列表 + 详情抽屉）、项目（正式项目/策略编辑器/成员角色/历史归档）、连接与凭据、设置**五大模块，支持浅色/深色/跟随系统三态、全站 URL 深链与 `⌘K` 命令面板。
+- 后端观察协议新增 `Topic::Inbox`（聚合待对账/待决策/待核验/待审查/待交付事项）与 `Topic::Executors`，扩展 `Topic::Tasks` 6 阶段流水线投影与看板分组计数，结构化 `Topic::Detail` 字段并按需返回项目角色与受信仓库 `HEAD` 提交；保留原真实 UTF-8 字节预算、100 条大验收项分页、256KiB 正文分页、分片原子重组及 10,000 行 P95 性能预算。
+- Web 管理接口收口为单管理员模型：~~移除 Web 端多人类邀请与管理员升降权入口（`/ui/invitation`、`InviteHuman`、`RevokeInvite`、`SetAdministrator`、`Topic::ManageInvites`）~~；新增客户端访问密钥零迁移宽限期轮换（`grace_seconds`）及工作台业务操作 `evidenceVerify`、`deliveryPrepare`、`deliveryConfirm`。
+- 完整设计说明见 [Web 工作台重构设计与实现记录](docs/feat/workbench-redesign/20261227/workbench-redesign.md)。本候选已完成隔离原生 SQLite、架构/数据字典门禁、真实 TLS/WSS Chrome 集成与 10,000 行性能验证；生产部署与外部账号联调仍需单独验收。
 
 ## Version 0.1.3 — 2026-12-24 · 任务观察台整改候选
 

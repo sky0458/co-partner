@@ -6,7 +6,7 @@ use co_partner_contracts::web_admin::*;
 use serde_json::{json, Value};
 
 const SETUP_LIFE: i64 = 600;
-const INVITE_LIFE: i64 = 86400;
+const KEY_EXPIRY_WARNING_SECS: i64 = 7 * 86400;
 
 impl LocalIdentityStore {
     async fn pristine(t: &mut Tx<'_>) -> IdentityResult<bool> {
@@ -108,23 +108,13 @@ impl LocalIdentityStore {
             && row.0.is_some_and(|s| fixed_eq(&s, hash))
             && Self::pristine(t).await?)
     }
-    async fn invite(
-        t: &mut Tx<'_>,
-        hash: &str,
-        now: i64,
-    ) -> IdentityResult<Option<(String, String, String, bool, String)>> {
-        sqlx::query_as("SELECT i.id,i.login_name,i.display_name,i.is_admin,i.invited_by FROM identity_web_invites i JOIN identity_accounts a ON a.principal_id=i.invited_by JOIN principals p ON p.id=a.principal_id WHERE i.ticket_digest=? AND i.expires_sec>? AND i.consumed_sec IS NULL AND i.revoked_sec IS NULL AND a.is_admin=1 AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN'").bind(hash).bind(now).fetch_optional(&mut **t).await.map_err(unavailable)
-    }
-    pub async fn web_enroll(
-        &self,
-        input: WebEnrollment,
-        setup: bool,
-    ) -> IdentityResult<WebEnrollmentReceipt> {
+    pub async fn web_enroll(&self, input: WebEnrollment) -> IdentityResult<WebEnrollmentReceipt> {
         let code = Zeroizing::new(input.code);
         let password = Zeroizing::new(input.password);
         if !(14..=256).contains(&password.len())
-            || (setup && (!login_name(&input.login) || !valid_text(&input.display, 200)))
-            || !opaque(&code, if setup { "cpset_" } else { "cpinv_" })
+            || !login_name(&input.login)
+            || !valid_text(&input.display, 200)
+            || !opaque(&code, "cpset_")
         {
             return Err(E::InvalidRequest);
         }
@@ -136,11 +126,7 @@ impl LocalIdentityStore {
             t.commit().await.map_err(unavailable)?;
             return Err(E::TemporarilyUnavailable);
         }
-        let allowed = if setup {
-            Self::valid_setup(&mut t, &hash, now).await?
-        } else {
-            Self::invite(&mut t, &hash, now).await?.is_some()
-        };
+        let allowed = Self::valid_setup(&mut t, &hash, now).await?;
         t.commit().await.map_err(unavailable)?;
         if !allowed {
             return Err(E::AccessDenied);
@@ -153,15 +139,15 @@ impl LocalIdentityStore {
         let now = time()?;
         let mut t = self.write().await?;
         self.check_issuer(&mut t).await?;
-        let receipt = if setup {
-            if !Self::valid_setup(&mut t, &hash, now).await? {
-                return Err(E::AccessDenied);
-            }
-            let n=sqlx::query("UPDATE identity_web_setup SET consumed_sec=?,ticket_digest=NULL WHERE singleton=1 AND consumed_sec IS NULL AND ticket_digest=? AND expires_sec>?").bind(now).bind(&hash).bind(now).execute(&mut *t).await.map_err(unavailable)?.rows_affected();
-            if n != 1 {
-                return Err(E::AccessDenied);
-            }
-            self.finish_enrollment(
+        if !Self::valid_setup(&mut t, &hash, now).await? {
+            return Err(E::AccessDenied);
+        }
+        let n=sqlx::query("UPDATE identity_web_setup SET consumed_sec=?,ticket_digest=NULL WHERE singleton=1 AND consumed_sec IS NULL AND ticket_digest=? AND expires_sec>?").bind(now).bind(&hash).bind(now).execute(&mut *t).await.map_err(unavailable)?.rows_affected();
+        if n != 1 {
+            return Err(E::AccessDenied);
+        }
+        let receipt = self
+            .finish_enrollment(
                 &mut t,
                 &input.login,
                 &input.display,
@@ -170,26 +156,7 @@ impl LocalIdentityStore {
                 now,
                 "WEB_SETUP_ADMIN",
             )
-            .await?
-        } else {
-            let (id, login, display, admin, _) = Self::invite(&mut t, &hash, now)
-                .await?
-                .ok_or(E::AccessDenied)?;
-            let n=sqlx::query("UPDATE identity_web_invites SET consumed_sec=? WHERE id=? AND consumed_sec IS NULL AND revoked_sec IS NULL AND expires_sec>?").bind(now).bind(id).bind(now).execute(&mut *t).await.map_err(unavailable)?.rows_affected();
-            if n != 1 {
-                return Err(E::AccessDenied);
-            }
-            self.finish_enrollment(
-                &mut t,
-                &login,
-                &display,
-                &phc,
-                admin,
-                now,
-                "WEB_INVITE_ACCEPT",
-            )
-            .await?
-        };
+            .await?;
         t.commit().await.map_err(unavailable)?;
         Ok(receipt)
     }
@@ -226,41 +193,6 @@ impl LocalIdentityStore {
             return Ok(result);
         }
         let result = match cmd.command {
-            IdentityMutation::InviteHuman {
-                login,
-                display,
-                admin,
-            } => {
-                if !login_name(&login) || !valid_text(&display, 200) {
-                    return Err(E::InvalidRequest);
-                }
-                let existing: i64 =
-                    sqlx::query_scalar("SELECT count(*) FROM identity_accounts WHERE login_name=?")
-                        .bind(&login)
-                        .fetch_one(&mut *t)
-                        .await
-                        .map_err(unavailable)?;
-                if existing != 0 {
-                    return Err(E::InvalidRequest);
-                }
-                sqlx::query("UPDATE identity_web_invites SET revoked_sec=? WHERE login_name=? AND consumed_sec IS NULL AND revoked_sec IS NULL AND expires_sec<=?").bind(now).bind(&login).bind(now).execute(&mut *t).await.map_err(unavailable)?;
-                let id = Uuid::new_v4().to_string();
-                let code = format!("cpinv_{}", random()?);
-                sqlx::query("INSERT INTO identity_web_invites(id,ticket_digest,login_name,display_name,is_admin,invited_by,created_sec,expires_sec) VALUES(?,?,?,?,?,?,?,?)").bind(&id).bind(digest(&code)).bind(login).bind(display).bind(admin).bind(&administrator).bind(now).bind(now+INVITE_LIFE).execute(&mut *t).await.map_err(|_|E::InvalidRequest)?;
-                Self::event(&mut t, Some(&administrator), None, "WEB_INVITE_CREATE", now).await?;
-                json!({"id":id,"invitation_code":code,"expires_sec":now+INVITE_LIFE})
-            }
-            IdentityMutation::RevokeInvite { id } => {
-                if !principal_id(&id) {
-                    return Err(E::InvalidRequest);
-                }
-                let n=sqlx::query("UPDATE identity_web_invites SET revoked_sec=? WHERE id=? AND consumed_sec IS NULL AND revoked_sec IS NULL").bind(now).bind(id).execute(&mut *t).await.map_err(unavailable)?.rows_affected();
-                if n != 1 {
-                    return Err(E::InvalidRequest);
-                }
-                Self::event(&mut t, Some(&administrator), None, "WEB_INVITE_REVOKE", now).await?;
-                json!({"ok":true})
-            }
             IdentityMutation::CreateExecutor { display } => {
                 if !valid_text(&display, 200) {
                     return Err(E::InvalidRequest);
@@ -290,44 +222,6 @@ impl LocalIdentityStore {
                     Some(&administrator),
                     Some(&id),
                     "WEB_IDENTITY_RENAME",
-                    now,
-                )
-                .await?;
-                json!({"ok":true})
-            }
-            IdentityMutation::SetAdministrator { id, admin } => {
-                if !principal_id(&id) || id == administrator {
-                    return Err(E::AccessDenied);
-                }
-                let target:Option<i64>=sqlx::query_scalar("SELECT a.is_admin FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN' AND p.issuer=?").bind(&id).bind(&self.profile.issuer).fetch_optional(&mut *t).await.map_err(unavailable)?;
-                if target.is_none() {
-                    return Err(E::AccessDenied);
-                }
-                if target == Some(i64::from(admin)) {
-                    return Err(E::InvalidRequest);
-                }
-                // The acting verified admin is distinct and enabled; therefore removing
-                // another administrator cannot remove the last effective admin.
-                sqlx::query("UPDATE identity_accounts SET is_admin=? WHERE principal_id=?")
-                    .bind(admin)
-                    .bind(&id)
-                    .execute(&mut *t)
-                    .await
-                    .map_err(unavailable)?;
-                Self::revoke_web_actor(&mut t, &id, Some(&administrator), "WEB_ADMIN_CHANGED", now)
-                    .await?;
-                if !admin {
-                    Self::revoke_invites(&mut t, Some(&id), now).await?;
-                }
-                Self::event(
-                    &mut t,
-                    Some(&administrator),
-                    Some(&id),
-                    if admin {
-                        "WEB_ADMIN_GRANTED"
-                    } else {
-                        "WEB_ADMIN_REVOKED"
-                    },
                     now,
                 )
                 .await?;
@@ -391,8 +285,12 @@ impl LocalIdentityStore {
                 id,
                 label,
                 expires_sec,
+                grace_seconds,
             } => {
-                Self::revoke_key(&mut t, &client_id, &id, now).await?;
+                match grace_seconds {
+                    None | Some(0) => Self::revoke_key(&mut t, &client_id, &id, now).await?,
+                    Some(g) => Self::expire_key_after(&mut t, &client_id, &id, g, now).await?,
+                }
                 Self::create_key(
                     &mut t,
                     &administrator,
@@ -445,9 +343,8 @@ impl LocalIdentityStore {
 
         let mut safe = result.clone();
         if let Some(obj) = safe.as_object_mut() {
-            let hidden = obj.remove("invitation_code").is_some_and(|v| !v.is_null())
-                | obj.remove("invitation_url").is_some()
-                | obj.remove("access_key").is_some();
+            let hidden =
+                obj.remove("invitation_url").is_some() | obj.remove("access_key").is_some();
             if hidden {
                 obj.insert("secretAlreadyShown".into(), json!(true));
             }
@@ -463,52 +360,66 @@ impl LocalIdentityStore {
         admin: bool,
         q: &Observation,
     ) -> IdentityResult<ObservationPage> {
+        let now = time()?;
         let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
         self.check_issuer(&mut t).await?;
-        Self::require_web_session(&mut t, sid, principal, time()?).await?;
+        Self::require_web_session(&mut t, sid, principal, now).await?;
         let account:Option<i64>=sqlx::query_scalar("SELECT a.is_admin FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN'").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?;
         let actual_admin = account == Some(1) && admin;
+        if !actual_admin {
+            return Err(E::AccessDenied);
+        }
         let n = i64::from(q.limit);
         let off = n * i64::from(q.page);
-        let rel=match q.topic{
-            Topic::ManageMe=>{let row=sqlx::query("SELECT id,display_name FROM principals WHERE id=? AND kind='HUMAN' AND enabled=1").bind(principal).fetch_optional(&mut *t).await.map_err(unavailable)?.ok_or(E::AccessDenied)?;if account.is_none(){return Err(E::AccessDenied)};t.commit().await.map_err(unavailable)?;return Ok(ObservationPage{rows:vec![json!({"id":row.get::<String,_>("id"),"label":row.get::<String,_>("display_name"),"admin":actual_admin})],meta:json!({"total":1})})}
-            Topic::ManageUsers if actual_admin=>"SELECT json_object('id',p.id,'label',p.display_name,'kind',p.kind,'enabled',p.enabled AND coalesce(a.enabled,1),'login',a.login_name,'admin',coalesce(a.is_admin,0),'engine',ep.engine,'model',ep.model_label,'capabilities',json(coalesce(ep.capabilities_json,'[]')),'profileRevision',CAST(ep.revision AS TEXT),'profileEnabled',ep.enabled) AS row FROM principals p LEFT JOIN identity_accounts a ON a.principal_id=p.id LEFT JOIN executor_profiles ep ON ep.principal_id=p.id WHERE p.kind IN ('HUMAN','EXECUTOR') AND (?1 IS NULL OR instr(lower(p.display_name),lower(?1))>0 OR instr(p.id,?1)>0 OR instr(lower(coalesce(a.login_name,'')),lower(?1))>0) AND (?2 IS NULL OR (?2='ENABLED_EXECUTOR' AND p.kind='EXECUTOR' AND p.enabled=1) OR (?2='ENABLED_HUMAN' AND p.kind='HUMAN' AND p.enabled=1 AND a.enabled=1 AND a.restore_locked=0)) ORDER BY p.display_name,p.id",
-            Topic::ManageClients if actual_admin=>"SELECT json_object('id',c.id,'label',c.name,'version',c.version,'actor',i.actor_id,'actorLabel',p.display_name,'readOnly',i.read_only,'enabled',c.revoked_sec IS NULL) AS row FROM mcp_clients c JOIN mcp_invitations i ON i.id=c.invitation_id JOIN principals p ON p.id=i.actor_id ORDER BY c.created_sec DESC,c.id",
-            Topic::ManageClientInvitations if actual_admin=>"SELECT json_object('id',i.id,'label',p.display_name,'actor',i.actor_id,'readOnly',i.read_only,'expires',i.expires_sec,'consumed',i.consumed_sec,'revoked',i.revoked_sec) AS row FROM mcp_invitations i JOIN principals p ON p.id=i.actor_id ORDER BY i.created_sec DESC,i.id",
-            Topic::ManageInvites if actual_admin=>"SELECT json_object('id',id,'label',display_name,'login',login_name,'admin',is_admin,'expires',expires_sec,'consumed',consumed_sec,'revoked',revoked_sec) AS row FROM identity_web_invites ORDER BY created_sec DESC,id",
-            Topic::ManageKeys if actual_admin=>"SELECT json_object('id',k.id,'label',k.label,'clientId',k.client_id,'clientLabel',c.name,'expires',k.expires_sec,'lastUsed',k.last_used_sec,'revoked',coalesce(k.revoked_sec,c.revoked_sec)) AS row FROM mcp_access_keys k JOIN mcp_clients c ON c.id=k.client_id ORDER BY k.created_sec DESC,k.id",
-            _=>return Err(E::AccessDenied)
-        };
-        let (rows, total): (Vec<String>, i64) = if q.topic == Topic::ManageUsers {
-            (
-                sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ?3 OFFSET ?4"))
-                    .bind(&q.keyword)
-                    .bind(&q.status)
-                    .bind(n)
-                    .bind(off)
-                    .fetch_all(&mut *t)
-                    .await
-                    .map_err(unavailable)?,
-                sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-                    .bind(&q.keyword)
-                    .bind(&q.status)
-                    .fetch_one(&mut *t)
-                    .await
-                    .map_err(unavailable)?,
-            )
-        } else {
-            (
-                sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ? OFFSET ?"))
-                    .bind(n)
-                    .bind(off)
-                    .fetch_all(&mut *t)
-                    .await
-                    .map_err(unavailable)?,
-                sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
-                    .fetch_one(&mut *t)
-                    .await
-                    .map_err(unavailable)?,
-            )
+        let (rows, total): (Vec<String>, i64) = match q.topic {
+            Topic::ManageClients => {
+                let rel = "SELECT json_object('id',c.id,'label',c.name,'version',c.version,'actor',i.actor_id,'actorLabel',p.display_name,'readOnly',i.read_only,'enabled',c.revoked_sec IS NULL,'created',c.created_sec,'lastUsed',(SELECT max(k.last_used_sec) FROM mcp_access_keys k WHERE k.client_id=c.id)) AS row FROM mcp_clients c JOIN mcp_invitations i ON i.id=c.invitation_id JOIN principals p ON p.id=i.actor_id ORDER BY c.created_sec DESC,c.id";
+                (
+                    sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ? OFFSET ?"))
+                        .bind(n)
+                        .bind(off)
+                        .fetch_all(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                    sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                        .fetch_one(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                )
+            }
+            Topic::ManageClientInvitations => {
+                let rel = "SELECT json_object('id',i.id,'label',p.display_name,'actor',i.actor_id,'readOnly',i.read_only,'expires',i.expires_sec,'consumed',i.consumed_sec,'revoked',i.revoked_sec) AS row FROM mcp_invitations i JOIN principals p ON p.id=i.actor_id ORDER BY i.created_sec DESC,i.id";
+                (
+                    sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ? OFFSET ?"))
+                        .bind(n)
+                        .bind(off)
+                        .fetch_all(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                    sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                        .fetch_one(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                )
+            }
+            Topic::ManageKeys => {
+                let rel = "SELECT json_object('id',k.id,'label',k.label,'clientId',k.client_id,'clientLabel',c.name,'clientEnabled',c.revoked_sec IS NULL,'actorId',i.actor_id,'actorLabel',p.display_name,'expires',k.expires_sec,'lastUsed',k.last_used_sec,'revoked',coalesce(k.revoked_sec,c.revoked_sec),'inGrace',k.revoked_sec IS NULL AND c.revoked_sec IS NULL AND k.expires_sec IS NOT NULL AND k.expires_sec>?1 AND EXISTS(SELECT 1 FROM identity_admin_events ev WHERE ev.previous_key_id=k.id AND ev.event_name='MCP_KEY_ROTATED')) AS row FROM mcp_access_keys k JOIN mcp_clients c ON c.id=k.client_id JOIN mcp_invitations i ON i.id=c.invitation_id JOIN principals p ON p.id=i.actor_id ORDER BY k.created_sec DESC,k.id";
+                (
+                    sqlx::query_scalar(&format!("SELECT row FROM ({rel}) LIMIT ?2 OFFSET ?3"))
+                        .bind(now)
+                        .bind(n)
+                        .bind(off)
+                        .fetch_all(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                    sqlx::query_scalar(&format!("SELECT count(*) FROM ({rel})"))
+                        .bind(now)
+                        .fetch_one(&mut *t)
+                        .await
+                        .map_err(unavailable)?,
+                )
+            }
+            _ => return Err(E::AccessDenied),
         };
         t.commit().await.map_err(unavailable)?;
         Ok(ObservationPage {
@@ -518,6 +429,51 @@ impl LocalIdentityStore {
                 .collect::<IdentityResult<_>>()?,
             meta: json!({"total":total,"admin":actual_admin}),
         })
+    }
+    /// Returns active, non-rotated access keys expiring within 7 days for the Inbox view.
+    pub async fn expiring_keys_inbox(
+        &self,
+        sid: &str,
+        principal: &str,
+        admin: bool,
+    ) -> IdentityResult<Vec<Value>> {
+        if !admin {
+            return Ok(Vec::new());
+        }
+        let now = time()?;
+        let mut t = self.repository.pool.begin().await.map_err(unavailable)?;
+        self.check_issuer(&mut t).await?;
+        Self::require_web_session(&mut t, sid, principal, now).await?;
+        let is_admin: Option<i64> = sqlx::query_scalar("SELECT a.is_admin FROM identity_accounts a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id=? AND a.enabled=1 AND a.restore_locked=0 AND p.enabled=1 AND p.kind='HUMAN'")
+            .bind(principal)
+            .fetch_optional(&mut *t)
+            .await
+            .map_err(unavailable)?;
+        if is_admin != Some(1) {
+            t.commit().await.map_err(unavailable)?;
+            return Ok(Vec::new());
+        }
+        let horizon = now.saturating_add(KEY_EXPIRY_WARNING_SECS);
+        let raw: Vec<String> = sqlx::query_scalar(
+            "SELECT json_object('id','key:'||k.id,'kind','expiringKey','keyId',k.id,'clientId',k.client_id,'clientLabel',c.name,'actorId',i.actor_id,'actorLabel',p.display_name,'label',k.label,'expires',k.expires_sec,'at',k.expires_sec*1000) \
+             FROM mcp_access_keys k \
+             JOIN mcp_clients c ON c.id=k.client_id \
+             JOIN mcp_invitations i ON i.id=c.invitation_id \
+             JOIN principals p ON p.id=i.actor_id \
+             WHERE k.revoked_sec IS NULL AND c.revoked_sec IS NULL AND p.enabled=1 \
+               AND k.expires_sec IS NOT NULL AND k.expires_sec>?1 AND k.expires_sec<=?2 \
+               AND NOT EXISTS(SELECT 1 FROM identity_admin_events ev WHERE ev.previous_key_id=k.id AND ev.event_name='MCP_KEY_ROTATED') \
+             ORDER BY k.expires_sec ASC, k.id LIMIT 50",
+        )
+        .bind(now)
+        .bind(horizon)
+        .fetch_all(&mut *t)
+        .await
+        .map_err(unavailable)?;
+        t.commit().await.map_err(unavailable)?;
+        raw.into_iter()
+            .map(|s| serde_json::from_str(&s).map_err(unavailable))
+            .collect()
     }
 }
 
@@ -555,19 +511,19 @@ mod tests {
             password: "fixture-long-random-password".into(),
         };
         assert!(matches!(
-            auth.web_enroll(request(old, "expired"), true).await,
+            auth.web_enroll(request(old, "expired")).await,
             Err(E::AccessDenied)
         ));
         let (a, b) = tokio::join!(
-            auth.web_enroll(request(code.clone(), "first"), true),
-            auth.web_enroll(request(code.clone(), "second"), true)
+            auth.web_enroll(request(code.clone(), "first")),
+            auth.web_enroll(request(code.clone(), "second"))
         );
         assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
         assert!(auth.web_setup_status().await.unwrap().initialized);
         assert!(!auth.web_setup_status().await.unwrap().available);
         assert!(matches!(auth.issue_web_setup().await, Err(E::AccessDenied)));
         assert!(matches!(
-            auth.web_enroll(request(code, "third"), true).await,
+            auth.web_enroll(request(code, "third")).await,
             Err(E::AccessDenied)
         ));
         let count: i64 =
@@ -582,5 +538,201 @@ mod tests {
                 .await
                 .unwrap();
         assert!(consumed.is_none());
+    }
+
+    #[tokio::test]
+    async fn rotate_key_with_grace_period_keeps_old_key_valid_until_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let repo = SqliteRepository::open(&dir.path().join("grace.sqlite"))
+            .await
+            .unwrap();
+        let auth = LocalIdentityStore::connect(repo.clone(), "https://grace.example.invalid", true)
+            .await
+            .unwrap();
+        let setup = auth.issue_web_setup().await.unwrap();
+        auth.web_enroll(WebEnrollment {
+            code: setup,
+            csrf: "test".into(),
+            login: "admin".into(),
+            display: "Admin".into(),
+            password: "fixture-long-random-password".into(),
+        })
+        .await
+        .unwrap();
+        let login = auth
+            .web_login("admin", "fixture-long-random-password".into(), None)
+            .await
+            .unwrap();
+        let exec = auth
+            .identity_mutate(
+                &login.token,
+                IdentityEnvelope {
+                    operation_id: Uuid::new_v4().to_string(),
+                    command: IdentityMutation::CreateExecutor {
+                        display: "Dev Agent".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let actor_id = exec["id"].as_str().unwrap().to_string();
+        let inv = auth
+            .identity_mutate(
+                &login.token,
+                IdentityEnvelope {
+                    operation_id: Uuid::new_v4().to_string(),
+                    command: IdentityMutation::InviteClient {
+                        actor_id: actor_id.clone(),
+                        read_only: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let raw_inv = inv["invitation_url"]
+            .as_str()
+            .unwrap()
+            .split("#invite=")
+            .nth(1)
+            .unwrap()
+            .to_string();
+        let reg = auth
+            .register_access_client(ClientRegistration {
+                invitation: raw_inv,
+                name: "Dev CLI".into(),
+                version: "1.0".into(),
+                defer_key: false,
+            })
+            .await
+            .unwrap();
+        let client_id = reg["client_id"].as_str().unwrap().to_string();
+        let old_key_id = reg["key"]["id"].as_str().unwrap().to_string();
+        let old_secret = reg["key"]["access_key"].as_str().unwrap().to_string();
+
+        // Reject negative or >7d grace period.
+        assert!(matches!(
+            auth.identity_mutate(
+                &login.token,
+                IdentityEnvelope {
+                    operation_id: Uuid::new_v4().to_string(),
+                    command: IdentityMutation::RotateKey {
+                        client_id: client_id.clone(),
+                        id: old_key_id.clone(),
+                        label: "Rotated".into(),
+                        expires_sec: None,
+                        grace_seconds: Some(-10),
+                    },
+                },
+            )
+            .await,
+            Err(E::InvalidRequest)
+        ));
+
+        // Rotate with 1 hour grace period.
+        let rotated = auth
+            .identity_mutate(
+                &login.token,
+                IdentityEnvelope {
+                    operation_id: Uuid::new_v4().to_string(),
+                    command: IdentityMutation::RotateKey {
+                        client_id: client_id.clone(),
+                        id: old_key_id.clone(),
+                        label: "Rotated 90d".into(),
+                        expires_sec: Some(time().unwrap() + 90 * 86400),
+                        grace_seconds: Some(3600),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let new_key_id = rotated["id"].as_str().unwrap().to_string();
+        let new_secret = rotated["access_key"].as_str().unwrap().to_string();
+
+        // Both old (in grace) and new keys authenticate during grace window.
+        assert_eq!(
+            auth.verify_key(&old_secret).await.unwrap().principal_id,
+            actor_id
+        );
+        assert_eq!(
+            auth.verify_key(&new_secret).await.unwrap().principal_id,
+            actor_id
+        );
+
+        // ManageKeys flags old key as inGrace=true and new key as inGrace=false.
+        let keys_q: Observation = serde_json::from_value(json!({"topic":"manageKeys"})).unwrap();
+        let keys_page = auth
+            .management_read(
+                &login.info.session_id,
+                &login.info.principal_id,
+                true,
+                &keys_q,
+            )
+            .await
+            .unwrap();
+        let old_row = keys_page
+            .rows
+            .iter()
+            .find(|r| r["id"] == old_key_id)
+            .unwrap();
+        let new_row = keys_page
+            .rows
+            .iter()
+            .find(|r| r["id"] == new_key_id)
+            .unwrap();
+        assert_eq!(old_row["inGrace"], json!(1));
+        assert_eq!(new_row["inGrace"], json!(0));
+
+        // Old key in grace does NOT trigger expiring_keys_inbox warning.
+        let inbox_keys = auth
+            .expiring_keys_inbox(&login.info.session_id, &login.info.principal_id, true)
+            .await
+            .unwrap();
+        assert!(inbox_keys.is_empty());
+
+        // Simulate grace expiry: old key fails authentication immediately.
+        sqlx::query("UPDATE mcp_access_keys SET created_sec=1, expires_sec=2 WHERE id=?")
+            .bind(&old_key_id)
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        assert!(auth.verify_key(&old_secret).await.is_err());
+        assert_eq!(
+            auth.verify_key(&new_secret).await.unwrap().principal_id,
+            actor_id
+        );
+
+        // Rotate new key with grace_seconds = Some(0) revokes immediately.
+        let rotated2 = auth
+            .identity_mutate(
+                &login.token,
+                IdentityEnvelope {
+                    operation_id: Uuid::new_v4().to_string(),
+                    command: IdentityMutation::RotateKey {
+                        client_id: client_id.clone(),
+                        id: new_key_id,
+                        label: "Immediate".into(),
+                        expires_sec: Some(time().unwrap() + 3 * 86400),
+                        grace_seconds: Some(0),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(auth.verify_key(&new_secret).await.is_err());
+        assert!(auth
+            .verify_key(rotated2["access_key"].as_str().unwrap())
+            .await
+            .is_ok());
+        // Expiring within 3 days appears in expiring_keys_inbox.
+        let inbox_keys = auth
+            .expiring_keys_inbox(&login.info.session_id, &login.info.principal_id, true)
+            .await
+            .unwrap();
+        assert_eq!(inbox_keys.len(), 1);
+        assert_eq!(inbox_keys[0]["keyId"], rotated2["id"]);
     }
 }

@@ -26,14 +26,6 @@ pub struct WebEnrollmentReceipt {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum IdentityMutation {
-    InviteHuman {
-        login: String,
-        display: String,
-        admin: bool,
-    },
-    RevokeInvite {
-        id: String,
-    },
     CreateExecutor {
         display: String,
     },
@@ -41,11 +33,6 @@ pub enum IdentityMutation {
         id: String,
         display: String,
     },
-    SetAdministrator {
-        id: String,
-        admin: bool,
-    },
-
     InviteClient {
         actor_id: String,
         read_only: bool,
@@ -66,6 +53,8 @@ pub enum IdentityMutation {
         id: String,
         label: String,
         expires_sec: Option<i64>,
+        #[serde(default)]
+        grace_seconds: Option<i64>,
     },
     RevokeKey {
         client_id: String,
@@ -129,6 +118,9 @@ pub enum BusinessMutation {
     DecisionResolve(DecisionResolve),
     Reconcile(ExecutionReconcile),
     EvidenceAttest(EvidenceAttest),
+    EvidenceVerify(EvidenceVerify),
+    DeliveryPrepare(DeliveryPrepare),
+    DeliveryConfirm(DeliveryConfirm),
 }
 
 #[derive(Deserialize)]

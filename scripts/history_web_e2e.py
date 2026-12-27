@@ -7,7 +7,7 @@ from urllib.parse import parse_qs,urlsplit
 import httpx,jwt,pexpect
 from playwright.sync_api import sync_playwright
 from loopback_tls_bridge import start as tls_start
-from web_admin_e2e import browser_login,web_headers,web_login,select_principal
+from web_admin_e2e import browser_login,web_headers,web_login
 def uid():return str(uuid.uuid4())
 def port():
     with socket.socket() as s:s.bind(("127.0.0.1",0));return s.getsockname()[1]
@@ -86,8 +86,6 @@ def main(old,new):
             for name,values in before.items():
                 if name in removed: assert name not in after;continue
                 target=name.replace("oauth_","identity_",1) if name.startswith("oauth_") else name
-                # 0017 retains legacy audit rows exactly, adding two nullable
-                # public key-ID columns. No historical ID may be fabricated.
                 expected=[tuple(row)+(None,None) for row in values] if target=="identity_admin_events" else values
                 assert after[target]==expected,target
             assert not any(k.startswith("oauth_") for k in after)
@@ -110,73 +108,85 @@ def main(old,new):
                 browser=play.chromium.launch(executable_path=os.environ.get("OBSERVER_CHROME","/usr/bin/chromium"),args=["--no-sandbox",f"--ignore-certificate-errors-spki-list={pinned}"],headless=True)
                 page=browser.new_page(viewport={"width":1360,"height":1000});page.goto(origin)
                 token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
-                # Verify seven-day current server JWT and HttpOnly persistence; no token in JS storage.
                 claims=jwt.decode(token,options={"verify_signature":False});assert claims["exp"]-claims["iat"]==604800
                 assert page.evaluate("(t)=>!JSON.stringify(localStorage).includes(t)&&!JSON.stringify(sessionStorage).includes(t)&&!document.cookie.includes(t)",token)
-                page.reload();page.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000)
-                page.get_by_role("button",name="管理",exact=True).click();page.get_by_role("tab",name="历史补录",exact=True).click()
-                page.get_by_label("历史批次 JSON").set_input_files(str(file))
-                for name in ["Metadata Fixture","Existing Project","Trusted Fixture"]:select_principal(page,"历史事实的实际所有者："+name,"Fixture Owner")
-                cards=page.locator(".history-project-config")
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联方式").select_option("existing")
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联项目").select_option(existing)
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Trusted Fixture",exact=True)).get_by_label("关联方式").select_option("create_trusted")
+                page.reload();page.get_by_role("button",name="项目",exact=True).wait_for(timeout=15000)
+
+                def upload_main_batch():
+                    page.get_by_role("button",name="项目",exact=True).click()
+                    page.get_by_role("button",name="补录历史",exact=True).click()
+                    dlg=page.get_by_role("dialog",name="补录历史项目与任务")
+                    dlg.get_by_label("选择已审阅的历史批次 JSON 文件").set_input_files(str(file))
+                    ex_card=dlg.locator(".panel",has=page.locator("strong",has_text="Existing Project"))
+                    ex_card.locator("select").first.select_option("existing")
+                    ex_card.locator("select").nth(1).select_option(existing)
+                    tr_card=dlg.locator(".panel",has=page.locator("strong",has_text="Trusted Fixture"))
+                    tr_card.locator("select").first.select_option("create_trusted")
+                    return dlg
+
+                dlg=upload_main_batch()
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as preview:
-                    page.get_by_role("button",name="生成服务端预览").click()
+                    dlg.get_by_role("button",name="执行服务端预检",exact=True).click()
                 assert preview.value.status==200
                 original=preview.value.request.post_data_json;receipt_preview=preview.value.json()
                 assert sum(x["new_tasks"] for x in receipt_preview["projects"])==4 and counts()==old_counts
                 assert not snapshot()["historical_tasks"]
-                page.once("dialog",lambda d:d.accept())
+                dlg.get_by_role("button",name="确认写入历史事实",exact=True).click()
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-commit") as committed:
-                    page.get_by_role("button",name="确认并提交历史补录").click()
+                    page.get_by_role("dialog",name="确认提交历史补录").get_by_role("button",name="确认提交",exact=True).click()
                 assert committed.value.status==200,committed.value.status
                 receipt=committed.value.json();assert receipt["new_tasks"]==4 and counts()==old_counts
-                page.get_by_role("heading",name="提交完成").wait_for(timeout=10000)
+                dlg.get_by_text("历史批次已入库").wait_for(timeout=10000)
                 assert receipt["projects"][0]["linked_project_id"] is None
                 linked=receipt["projects"][2]["linked_project_id"];assert linked and linked!=existing
-                # Real browser user reopening the exact same selected batch gets
-                # the existing receipt directly, never a second confirmation.
-                page.get_by_label("历史批次 JSON").set_input_files(str(file))
-                for name in ["Metadata Fixture","Existing Project","Trusted Fixture"]:select_principal(page,"历史事实的实际所有者："+name,"Fixture Owner")
-                cards=page.locator(".history-project-config")
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联方式").select_option("existing")
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Existing Project",exact=True)).get_by_label("关联项目").select_option(existing)
-                cards.filter(has=page.get_by_role("combobox",name="历史事实的实际所有者：Trusted Fixture",exact=True)).get_by_label("关联方式").select_option("create_trusted")
-                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:page.get_by_role("button",name="生成服务端预览").click()
-                assert reloaded.value.status==200 and reloaded.value.json()=={"alreadyImported":True,"receipt":receipt}
-                page.get_by_text("此批次已提交，未重复写入。",exact=True).wait_for(timeout=15000)
-                assert page.get_by_role("button",name="确认并提交历史补录").count()==0
-                # Hold the component's initial search debounce until after selection.
-                # Releasing the actual callback (not sleeping) must not clear the first detail.
+                dlg.get_by_role("button",name="完成",exact=True).click()
+
+                # Re-importing the exact same batch shows alreadyImported receipt without commit button.
+                dlg=upload_main_batch()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:
+                    dlg.get_by_role("button",name="执行服务端预检",exact=True).click()
+                assert (
+                    reloaded.value.status == 200
+                    and reloaded.value.json() == {"alreadyImported": True, "receipt": receipt}
+                ), (reloaded.value.status, reloaded.value.text()[:300])
+                dlg.get_by_text("该批次此前已导入，未重复写入。",exact=True).wait_for(timeout=15000)
+                assert dlg.get_by_role("button",name="确认写入历史事实").count()==0
+                dlg.get_by_role("button",name="完成",exact=True).click()
+
+                # Hold initial 220ms search debounce; releasing it must not clear the opened detail.
+                page.get_by_role("button",name="正式项目",exact=True).click()
                 page.evaluate("""() => {const real=window.setTimeout;let held;
                   window.setTimeout=function(cb,ms,...args){if(ms===220 && !held){held=()=>cb(...args);return 0}
                     return real.call(window,cb,ms,...args)};
                   window.releaseHistoryDebounce=()=>{window.setTimeout=real;if(!held)throw Error("no history debounce captured");held()};}""")
-                page.get_by_title("Metadata Fixture · 历史记录").click(timeout=15000)
-                page.get_by_role("button",name="Verified old external task",exact=True).click(timeout=15000)
-                page.get_by_text("synthetic independently inspected artifact",exact=True).wait_for(timeout=15000)
+                page.get_by_role("button",name="历史归档",exact=True).click()
+                sel=page.get_by_label("选择历史项目")
+                sel.wait_for(timeout=15000)
+                meta_opt=sel.locator("option",has_text="Metadata Fixture").get_attribute("value")
+                sel.select_option(meta_opt)
+                page.get_by_text("Verified old external task",exact=True).click(timeout=15000)
+                hdetail=page.get_by_role("dialog",name="历史事实与证据详情")
+                hdetail.get_by_text("synthetic independently inspected artifact",exact=True).wait_for(timeout=15000)
                 page.evaluate("() => window.releaseHistoryDebounce()")
-                page.get_by_role("button",name="归档历史任务",exact=True).wait_for(timeout=5000)
-                page.get_by_label("归档/恢复理由").fill("synthetic archived fact preserved")
-                page.once("dialog",lambda d:d.accept())
+                hdetail.get_by_role("button",name="归档历史任务",exact=True).wait_for(timeout=5000)
+                hdetail.get_by_label("归档 / 恢复理由").fill("synthetic archived fact preserved")
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-archive") as archived:
-                    page.get_by_role("button",name="归档历史任务",exact=True).click()
+                    hdetail.get_by_role("button",name="归档历史任务",exact=True).click()
                 assert archived.value.status==200
-                page.locator(".history-filters select").select_option("ARCHIVED")
-                page.get_by_role("button",name="Verified old external task",exact=True).click(timeout=15000)
-                page.get_by_label("归档/恢复理由").fill("synthetic restore")
-                page.once("dialog",lambda d:d.accept())
-                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-archive") as restored:page.get_by_role("button",name="恢复历史任务",exact=True).click()
+                page.get_by_label("按历史状态筛选").select_option("ARCHIVED")
+                page.get_by_text("Verified old external task",exact=True).click(timeout=15000)
+                hdetail=page.get_by_role("dialog",name="历史事实与证据详情")
+                hdetail.get_by_label("归档 / 恢复理由").fill("synthetic restore")
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-archive") as restored:
+                    hdetail.get_by_role("button",name="恢复历史任务",exact=True).click()
                 assert restored.value.status==200
+
                 with client() as h:
                     assert rpc(h,token).status_code==401
-                    # Reject missing/foreign CSRF, cross-origin, old OAuth bearer.
                     assert h.post("/ui/manage/history-preview",headers={"Cookie":headers["Cookie"],"Origin":origin},json=original).status_code==403
                     assert h.post("/ui/manage/history-preview",headers={**headers,"Origin":"https://outside.invalid"},json=original).status_code==403
                     assert h.post("/ui/manage/history-preview",headers=ah,json=original).status_code==403
                     exact={"preview_id":receipt_preview["preview_id"],"batch":original}
-                    # True duplicate commit under concurrent requests: same immutable receipt.
                     def retry(_):
                         with client() as hh:r=hh.post("/ui/manage/history-commit",headers=headers,json=exact);assert r.status_code==200;return r.json()
                     with ThreadPoolExecutor(max_workers=3) as pool:assert all(r==receipt for r in pool.map(retry,range(3)))
@@ -193,7 +203,6 @@ def main(old,new):
                     with client() as other:
                         other_header=web_login(other,"secondadmin",p2,origin)
                         assert other.post("/ui/manage/history-preview",headers=other_header,json=original).status_code in (403,404,409)
-                    # Deliberate invalid JWT signatures/scope; database key is fixture only.
                     with sqlite3.connect(db) as c:kid,k=c.execute("SELECT key_id,signing_key FROM web_jwt_signing").fetchone()
                     for modified in [{**claims,"aud":origin+"/mcp"},{**claims,"iss":"https://wrong.invalid/web-session"},{**claims,"iat":claims["iat"]+86400,"exp":claims["exp"]+86400},{**claims,"iat":int(time.time())-604801,"exp":int(time.time())-1}]:
                         wrong=jwt.encode(modified,k,algorithm="HS256",headers={"typ":"cp-web+jwt","kid":kid})
@@ -205,34 +214,31 @@ def main(old,new):
                         assert h.post("/ui/manage/history-preview",headers=web_headers(wrong,csrf,origin),json=original).status_code==401
                     alg_none=jwt.encode(claims,key="",algorithm="none",headers={"typ":"cp-web+jwt","kid":kid})
                     assert h.post("/ui/manage/history-preview",headers=web_headers(alg_none,csrf,origin),json=original).status_code==401
-                    # Multiple cookie values or duplicate header values must not select
-                    # whichever happens to be parsed first by the application.
                     assert h.post("/ui/manage/history-preview",headers={**headers,"Cookie":headers["Cookie"]+"; __Host-cp_web_session="+token},json=original).status_code==401
                     duplicate=[("Cookie",headers["Cookie"]),("Cookie",headers["Cookie"]),("Origin",origin),("X-CP-CSRF",csrf)]
                     assert h.post("/ui/manage/history-preview",headers=duplicate,json=original).status_code==401
-                # Actual restart persists the current cookie but not authenticated old OAuth as Web.
+
                 old_sid=claims["sid"];stop(server,proxy);server,proxy=launch(new)
-                page.reload();page.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000)
-                # A second real authenticated browser context can be revoked from the first session.
+                page.reload();page.get_by_role("button",name="设置",exact=True).wait_for(timeout=15000)
+
+                # Revoke second browser session from Settings -> Sessions.
                 other=browser.new_page();other.on("websocket",lambda ws:ws.on("close",lambda _:closed.append(True)));other.goto(origin)
                 other_token,other_csrf=browser_login(other,"fixtureadmin",pw)
-                other.get_by_role("button",name="管理",exact=True).wait_for(timeout=15000)
+                other.get_by_role("button",name="设置",exact=True).wait_for(timeout=15000)
                 other_sid=jwt.decode(other_token,options={"verify_signature":False})["sid"]
-                page.get_by_role("button",name="管理",exact=True).click()
-                page.get_by_role("tab",name="Web 会话",exact=True).click()
+                page.get_by_role("button",name="设置",exact=True).click()
+                page.get_by_role("button",name="登录会话",exact=True).click()
                 page.get_by_label("查找会话 ID 或姓名").fill(other_sid)
-                target=page.locator(".admin-list article").filter(has_text=other_sid)
-                target.get_by_role("button",name="撤销此会话").wait_for(timeout=15000)
-                page.once("dialog",lambda d:d.accept())
+                target=page.locator(f'tr[data-session-id="{other_sid}"]')
+                target.get_by_role("button",name="注销会话",exact=True).wait_for(timeout=15000)
                 with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/web/revoke") as revoked:
-                    target.get_by_role("button",name="撤销此会话").click()
+                    target.get_by_role("button",name="注销会话",exact=True).click()
                 assert revoked.value.status==200 and not revoked.value.json()["self_revoked"]
                 with client() as h:
                     assert h.post("/ui/manage/history-preview",headers=web_headers(other_token,other_csrf,origin),json=original).status_code==401
                 other.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000);assert closed
-                # Current OWNER permission is not the historical owner field nor global admin.
-                # Grant a second independent actual owner, then revoke the original's access
-                # while its browser is live. The old session and exact receipt must fail.
+                other.close()
+
                 def owner_role(h,hh,principal,enabled,target=existing):
                     with sqlite3.connect(db) as c:revision=str(c.execute("SELECT revision FROM projects WHERE id=?",(target,)).fetchone()[0])
                     return h.post("/ui/manage/business",headers=hh,json={"action":"memberSet","input":{"project_id":target,"principal_id":principal,"expected_revision":revision,"idempotency_key":uid(),"enabled":enabled,"roles":["OWNER"] if enabled else [],"reason":"synthetic exact history permission test"}})
@@ -247,32 +253,40 @@ def main(old,new):
                     assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code in (403,404)
                     assert owner_role(h,second_headers,owner,True).status_code==200
                     assert h.post("/ui/manage/history-commit",headers=headers,json=exact).status_code==200
-                # An explicitly delegated history project for another real owner
-                # returns only the creator's content-free own-batch acknowledgment,
-                # even on the original request. It never grants a membership.
+
+                # Delegated history project to secondadmin returns content-free receipt_limited acknowledgment.
                 delegation={"batch_id":uid(),"projects":[{"key":"delegated-project","name":"Delegated Fixture","repository_url":repo_url,"owner_principal_id":None,"link":{"mode":"metadata"},"tasks":[task("delegated","PARTIAL","Independent owner history fact")]}]}
                 delegated_file=root/"delegation.json";delegated_file.write_text(json.dumps(delegation))
-                page.get_by_role("button",name="管理",exact=True).click();page.get_by_role("tab",name="历史补录",exact=True).click()
                 def choose_delegate():
-                    page.get_by_label("历史批次 JSON").set_input_files(str(delegated_file))
-                    select_principal(page,"历史事实的实际所有者：Delegated Fixture","Second Owner")
-                    page.get_by_label("关联方式").select_option("create_trusted")
-                choose_delegate()
-                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as dp:page.get_by_role("button",name="生成服务端预览").click()
+                    page.get_by_role("button",name="项目",exact=True).click()
+                    page.get_by_role("button",name="补录历史",exact=True).click()
+                    dlg=page.get_by_role("dialog",name="补录历史项目与任务")
+                    dlg.get_by_label("选择已审阅的历史批次 JSON 文件").set_input_files(str(delegated_file))
+                    dlg.locator("select").first.select_option("create_trusted")
+                    dlg.get_by_text("高级：指定其他所有者 UUID（默认当前管理员）").click()
+                    dlg.get_by_label("所有者主体 UUID").fill(owner2)
+                    return dlg
+                dlg=choose_delegate()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as dp:dlg.get_by_role("button",name="执行服务端预检",exact=True).click()
                 assert dp.value.status==200
                 delegation=dp.value.request.post_data_json
                 delegated_input={"preview_id":dp.value.json()["preview_id"],"batch":delegation}
-                page.once("dialog",lambda d:d.accept())
-                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-commit") as ack:page.get_by_role("button",name="确认并提交历史补录").click()
+                dlg.get_by_role("button",name="确认写入历史事实",exact=True).click()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-commit") as ack:
+                    page.get_by_role("dialog",name="确认提交历史补录").get_by_role("button",name="确认提交",exact=True).click()
                 assert ack.value.status==200
                 minimal={"batch_id":delegation["batch_id"],"kind":"HISTORICAL_IMPORTED","success":True,"receipt_limited":True,"request_digest":dp.value.json()["digest"]}
                 assert ack.value.json()==minimal
-                page.get_by_text("已确认该批次成功。委托其他真人 OWNER 的项目内容不能由此回执读取。",exact=True).wait_for(timeout=15000)
-                choose_delegate()
-                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:page.get_by_role("button",name="生成服务端预览").click()
+                dlg.get_by_text("已确认该批次成功。委托其他真人 OWNER 的项目内容不能由此回执读取。",exact=True).wait_for(timeout=15000)
+                dlg.get_by_role("button",name="完成",exact=True).click()
+
+                dlg=choose_delegate()
+                with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/manage/history-preview") as reloaded:dlg.get_by_role("button",name="执行服务端预检",exact=True).click()
                 assert reloaded.value.status==200 and reloaded.value.json()=={"alreadyImported":True,"receipt":minimal}
-                page.get_by_text("此批次已提交，未重复写入。",exact=True).wait_for(timeout=15000)
-                assert page.get_by_role("button",name="确认并提交历史补录").count()==0
+                dlg.get_by_text("该批次此前已导入，未重复写入。",exact=True).wait_for(timeout=15000)
+                assert dlg.get_by_role("button",name="确认写入历史事实").count()==0
+                dlg.get_by_role("button",name="完成",exact=True).click()
+
                 with client() as h:
                     assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).json()==minimal
                     assert h.post("/ui/manage/history-preview",headers=headers,json=delegation).json()=={"alreadyImported":True,"receipt":minimal}
@@ -282,10 +296,11 @@ def main(old,new):
                     deny_archive={"operation_id":uid(),"task_id":delegated_task,"expected_revision":"1","archived":True,"reason":"creator is not actual OWNER"}
                     assert h.post("/ui/manage/history-archive",headers=headers,json=deny_archive).status_code in (403,404)
                 actual_owner=browser.new_page();actual_owner.goto(origin);browser_login(actual_owner,"secondadmin",p2)
-                actual_owner.get_by_title("Delegated Fixture · 历史记录").click(timeout=15000)
-                actual_owner.get_by_role("button",name="Independent owner history fact",exact=True).wait_for(timeout=15000)
+                actual_owner.get_by_role("button",name="项目",exact=True).click()
+                actual_owner.get_by_role("button",name="历史归档",exact=True).click()
+                actual_owner.get_by_text("Independent owner history fact",exact=True).wait_for(timeout=15000)
                 actual_owner.close()
-                assert page.get_by_title("Delegated Fixture · 历史记录").count()==0
+
                 with client() as h:
                     assert owner_role(h,second_headers,owner,True,delegated_project).status_code==200
                     full=h.post("/ui/manage/history-commit",headers=headers,json=delegated_input);assert full.status_code==200 and full.json()["projects"][0]["linked_project_id"]==delegated_project
@@ -294,24 +309,30 @@ def main(old,new):
                 page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
                 token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
                 with client() as h:
-                    # A once-held and revoked role must not fall into the limited
-                    # never-held-member receipt exception after fresh login.
                     assert h.post("/ui/manage/history-commit",headers=headers,json=delegated_input).status_code in (403,404)
                     assert h.post("/ui/manage/history-preview",headers=headers,json=delegation).status_code in (403,404)
-                # Actual cross-tab logout clears auth; exact old JWT remains blacklisted.
-                page.get_by_role("button",name="退出",exact=True).click()
+
+                # Logout invalidates JWT.
+                page.get_by_role("button",name="退出登录",exact=True).click()
                 page.get_by_role("button",name="登录",exact=True).wait_for(timeout=15000)
                 with client() as h:assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==401
-                # Emergency Web-only key rotation is a real protected UI operation.
+
+                # Emergency Web-only signing key rotation from Settings -> Account & Security (typed ROTATE confirm).
                 token,csrf=browser_login(page,"fixtureadmin",pw);headers=web_headers(token,csrf,origin)
                 active_peer=browser.new_page();active_peer.goto(origin);active_peer_token,active_peer_csrf=browser_login(active_peer,"secondadmin",p2)
-                page.get_by_role("button",name="管理",exact=True).click();page.get_by_role("tab",name="Web 会话",exact=True).click()
-                page.get_by_text("紧急撤销全部 Web 会话",exact=True).click()
+                page.get_by_role("button",name="设置",exact=True).click()
+                page.get_by_role("button",name="账号与安全",exact=True).click()
                 def rotate_attempt(secret):
-                    page.get_by_label("管理员当前密码").fill(secret);page.once("dialog",lambda d:d.accept())
+                    page.get_by_label("当前登录密码").fill(secret)
+                    page.get_by_role("button",name="轮换 Web 签名密钥",exact=True).click()
+                    cdlg=page.get_by_role("dialog",name="轮换 Web 签名密钥")
+                    cdlg.get_by_placeholder("ROTATE").fill("ROTATE")
                     with page.expect_response(lambda r:urlsplit(r.url).path=="/ui/web/rotate") as attempt:
-                        page.get_by_role("button",name="轮换 Web 签名密钥").click()
-                    return attempt.value.status
+                        cdlg.get_by_role("button",name="确认轮换并退出",exact=True).click()
+                    status_code=attempt.value.status
+                    if status_code!=204:
+                        cdlg.get_by_role("button",name="取消",exact=True).click()
+                    return status_code
                 assert rotate_attempt("wrong synthetic password")==403
                 with client() as h:assert h.post("/ui/manage/history-preview",headers=headers,json=original).status_code==200
                 assert rotate_attempt(pw)==204

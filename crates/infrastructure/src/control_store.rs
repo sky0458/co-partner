@@ -145,6 +145,7 @@ pub trait ControlTransaction: Send {
     async fn observe(
         &mut self,
         actor: &str,
+        admin: bool,
         q: &Observation,
         now: i64,
     ) -> ControlResult<ObservationPage>;
@@ -1607,10 +1608,11 @@ impl ControlTransaction for SqliteControlTransaction {
     async fn observe(
         &mut self,
         actor: &str,
+        admin: bool,
         q: &Observation,
         now: i64,
     ) -> ControlResult<ObservationPage> {
-        self.observer_read(actor, q, now).await
+        self.observer_read(actor, admin, q, now).await
     }
     async fn principal_by_subject(
         &mut self,

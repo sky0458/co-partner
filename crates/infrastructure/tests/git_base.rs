@@ -71,6 +71,20 @@ async fn verifies_actual_commit_and_ref_and_rejects_wrong_repo() {
         .unwrap();
     assert_eq!(proof.base_sha, base);
     assert_eq!(proof.target_sha, head);
+    let trusted_head = manager
+        .head_commit("https://example.invalid/project.git", "refs/heads/main")
+        .await
+        .unwrap();
+    assert_eq!(trusted_head.sha, head);
+    assert_eq!(trusted_head.subject, "head");
+    assert!(manager
+        .head_commit("https://example.invalid/other.git", "refs/heads/main")
+        .await
+        .is_err());
+    assert!(manager
+        .head_commit("https://example.invalid/project.git", "refs/heads/missing")
+        .await
+        .is_err());
     assert!(manager
         .verify_base(
             "https://example.invalid/other.git",

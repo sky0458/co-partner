@@ -6,19 +6,29 @@ export class ReviewFailure extends Error {
   }
 }
 export type Row = { id: string; [key: string]: any };
+export type TrustedHead = {
+  sha: string;
+  subject: string;
+};
+export type ConnectionStatus = "connected" | "reconnecting" | "offline";
 export type Meta = {
   admin?: boolean;
-  selectedProjectAvailable?: boolean;
   total?: number;
   attention?: number;
   claimability?: string;
   counts?: Record<string, number>;
+  stageCounts?: Record<string, number>;
+  board?: boolean;
   more?: boolean;
   bodyVersion?: string;
   bodyPageCount?: number;
   boundRepositories?: string[];
+  trustedRepositories?: string[];
   defaultRepository?: string;
   defaultBaseRef?: string;
+  trustedHead?: TrustedHead | null;
+  actorRoles?: string[];
+  allowedDeliveryModes?: string[];
 };
 export type View = {
   rows: Row[];
@@ -28,37 +38,35 @@ export type View = {
   state: "loading" | "live" | "stale" | "forbidden" | "error" | "signedOut";
   errorCode?: string;
 };
+export type Topic =
+  | "projects"
+  | "executors"
+  | "tasks"
+  | "detail"
+  | "body"
+  | "inbox"
+  | "manageClients"
+  | "manageClientInvitations"
+  | "manageKeys"
+  | "manageProject"
+  | "manageMembers"
+  | "manageRequirement"
+  | "webSessions"
+  | "historyProjects"
+  | "historyTasks"
+  | "historyDetail";
 export type Query = {
-  topic:
-    | "projects"
-    | "agents"
-    | "tasks"
-    | "detail"
-    | "body"
-    | "projectRef"
-    | "activeAgents"
-    | "manageMe"
-    | "manageUsers"
-    | "manageClients"
-    | "manageInvites"
-    | "manageClientInvitations"
-    | "manageKeys"
-    | "manageProject"
-    | "manageMembers"
-    | "manageRequirements"
-    | "manageRequirement"
-    | "manageReconcile"
-    | "manageDecisions"
-    | "webSessions"
-    | "historyProjects"
-    | "historyTasks"
-    | "historyDetail";
+  topic: Topic;
   version?: string;
   project?: string;
   requirement?: string;
   status?: string;
   agent?: string;
   priority?: number;
+  priorityBand?: "HIGH" | "MEDIUM" | "LOW";
+  stage?: "TODO" | "DEVELOP" | "VALIDATE" | "REVIEW" | "DELIVER" | "DONE";
+  includeArchived?: boolean;
+  board?: boolean;
   keyword?: string;
   page?: number;
   limit?: number;
@@ -243,6 +251,13 @@ type Slot = {
 export class LiveDesk {
   /** No automatic trust fallback: the UI must verify the server's cookie state. */
   onWebSessionLost?: () => void;
+  onConnectionChange?: (status: ConnectionStatus) => void;
+  private connStatus: ConnectionStatus = "offline";
+  private emitConnection(status: ConnectionStatus) {
+    if (this.connStatus === status) return;
+    this.connStatus = status;
+    this.onConnectionChange?.(status);
+  }
   private loseIdentity() {
     const wasWeb = !!this.webCsrf;
     this.logout();
@@ -433,7 +448,16 @@ export class LiveDesk {
     this.logout();
     if (!csrf) return;
     this.webCsrf = csrf;
+    this.emitConnection("reconnecting");
     for (const s of this.slots.values()) this.out(s, initial());
+    void this.connect(this.epoch);
+  }
+  /** Immediately triggers a reconnect attempt when authenticated and currently disconnected. */
+  reconnectNow() {
+    if (!this.authenticated || this.connecting || this.sock) return;
+    clearTimeout(this.timer);
+    this.backoff = 0;
+    this.emitConnection("reconnecting");
     void this.connect(this.epoch);
   }
   logout() {
@@ -465,12 +489,14 @@ export class LiveDesk {
     const socket = this.sock;
     this.sock = undefined;
     socket?.close();
+    this.emitConnection("offline");
     for (const s of this.slots.values())
       this.out(s, { ...initial(), state: "signedOut" });
   }
   private retry(e: number) {
     if (e !== this.epoch || !this.authenticated) return;
     clearInterval(this.ping);
+    this.emitConnection("reconnecting");
     for (const s of this.slots.values())
       this.out(s, { ...s.view, state: "stale" });
     clearTimeout(this.timer);
@@ -537,6 +563,7 @@ export class LiveDesk {
         this.connecting = undefined;
         this.backoff = 0;
         this.heartbeat = Date.now();
+        this.emitConnection("connected");
         for (const s of this.slots.values()) {
           s.view = { ...s.view, version: 0, seq: 0 };
           this.tell(s);

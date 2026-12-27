@@ -452,16 +452,13 @@ mod tests {
         let setup = auth.issue_web_setup().await.unwrap();
         let pw = "a synthetic long fixture password";
         let enrolled = auth
-            .web_enroll(
-                WebEnrollment {
-                    code: setup,
-                    csrf: "transport-check".into(),
-                    login: "fixture".into(),
-                    display: "Synthetic fixture".into(),
-                    password: pw.into(),
-                },
-                true,
-            )
+            .web_enroll(WebEnrollment {
+                code: setup,
+                csrf: "transport-check".into(),
+                login: "fixture".into(),
+                display: "Synthetic fixture".into(),
+                password: pw.into(),
+            })
             .await
             .unwrap();
         let a = auth.web_login("fixture", pw.into(), None).await.unwrap();
