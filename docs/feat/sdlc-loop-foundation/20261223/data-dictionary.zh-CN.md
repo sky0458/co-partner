@@ -2,6 +2,80 @@
 
 本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；身份授权模块明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。
 
+本字典表格和枚举体现 AI-native 现行语义；下方原始 SQL 注释保留历史版本，不改旧 DDL 或迁移校验和。详见 [现行流程与迁移契约](../../ai-native-unified-agent/20261228/workflow.zh-CN.md)。
+
+## `requirement_external_closures`
+
+需求外部结案事实：由真实授权 OWNER 记录特定不可变内容版本已在外部完成或被替代，保留证据来源及原运行取消关联，绝不伪造平台 DONE。
+
+| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
+|---|---|---|---|---|---|
+| `id` | TEXT | 否 | — | 1 | 独立结案事实 UUID，由服务端生成。 |
+| `project_id` | TEXT | 否 | — | — | 所属项目 UUID，参与复合外键和查询授权范围。 |
+| `requirement_id` | TEXT | 否 | — | — | 需求稳定 UUID，参与复合外键。 |
+| `requirement_version` | INTEGER | 否 | — | — | 精确冻结需求内容版本；同一版本最多一条不可更新、不可删除的结案记录。 |
+| `disposition` | TEXT | 否 | — | — | 外部处置类型，不对应平台运行 DONE。 取值：`EXTERNAL_COMPLETED`=外部真实完成，由 OWNER 记录外部来源；不表示平台交付；`SUPERSEDED`=该内容版本已被替代，不影响新版本。 |
+| `reason` | TEXT | 否 | — | — | 由真实 OWNER 记录的理由；1–4096 UTF8 字节。 |
+| `evidence_refs_json` | TEXT | 否 | — | — | 由领域层核验结构的外部证据引用数组，1–20 项且总编码不超过64KiB；引用不等于平台核验结果。 |
+| `occurred_at_ms` | INTEGER | 是 | — | — | 外部事实实际发生UTC毫秒时间，未知可空；不晚于记录时间。 |
+| `recorded_at_ms` | INTEGER | 否 | — | — | 可信服务端记录UTC毫秒时间，非客户端自报。 |
+| `recorded_by` | TEXT | 否 | — | — | 实际完成结案授权的人类 OWNER 主体 UUID。 |
+| `cancelled_run_id` | TEXT | 是 | — | — | 如存在经本次结案安全取消的运行，仅关联同项目、同需求真实 Run；未取消则为空。 |
+
+**约束（实际 DDL，主键、外键、唯一性、CHECK）：**
+
+```sql
+CREATE TABLE requirement_external_closures (
+    -- 字典：id — 独立结案事实 UUID，由服务端生成。
+    id TEXT PRIMARY KEY,
+    -- 字典：project_id — 所属项目 UUID，参与复合外键和查询授权范围。
+    project_id TEXT NOT NULL,
+    -- 字典：requirement_id — 需求稳定 UUID，参与复合外键。
+    requirement_id TEXT NOT NULL,
+    -- 字典：requirement_version — 精确冻结需求内容版本；同一版本最多一条不可更新、不可删除的结案记录。
+    requirement_version INTEGER NOT NULL CHECK (requirement_version >= 1),
+    -- 字典：disposition — 外部处置类型，不对应平台运行 DONE。
+    disposition TEXT NOT NULL CHECK (disposition IN ('EXTERNAL_COMPLETED','SUPERSEDED')),
+    -- 字典：reason — 由真实 OWNER 记录的理由；1–4096 UTF8 字节。
+    reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 4096),
+    -- 字典：evidence_refs_json — 由领域层核验结构的外部证据引用数组，1–20 项且总编码不超过64KiB；引用不等于平台核验结果。
+    evidence_refs_json TEXT NOT NULL CHECK (json_valid(evidence_refs_json) AND json_type(evidence_refs_json)='array' AND json_array_length(evidence_refs_json) BETWEEN 1 AND 20 AND length(CAST(evidence_refs_json AS BLOB))<=65536),
+    -- 字典：occurred_at_ms — 外部事实实际发生UTC毫秒时间，未知可空；不晚于记录时间。
+    occurred_at_ms INTEGER CHECK (occurred_at_ms IS NULL OR (occurred_at_ms>=0 AND occurred_at_ms<=recorded_at_ms)),
+    -- 字典：recorded_at_ms — 可信服务端记录UTC毫秒时间，非客户端自报。
+    recorded_at_ms INTEGER NOT NULL CHECK (recorded_at_ms>=0),
+    -- 字典：recorded_by — 实际完成结案授权的人类 OWNER 主体 UUID。
+    recorded_by TEXT NOT NULL REFERENCES principals(id),
+    -- 字典：cancelled_run_id — 如存在经本次结案安全取消的运行，仅关联同项目、同需求真实 Run；未取消则为空。
+    cancelled_run_id TEXT,
+    UNIQUE (project_id,requirement_id,requirement_version),
+    FOREIGN KEY (project_id,requirement_id,requirement_version) REFERENCES requirement_versions(project_id,requirement_id,version),
+    FOREIGN KEY (project_id,requirement_id,cancelled_run_id) REFERENCES requirement_runs(project_id,requirement_id,id)
+) STRICT;
+```
+
+**索引：**
+- `sqlite_autoindex_requirement_external_closures_1`：SQLite 根据主键/UNIQUE 约束自动创建。
+- `sqlite_autoindex_requirement_external_closures_2`：SQLite 根据主键/UNIQUE 约束自动创建。
+
+**不可变事实触发器（实际 DDL）：**
+- `requirement_external_closure_no_delete`
+
+```sql
+CREATE TRIGGER requirement_external_closure_no_delete BEFORE DELETE ON requirement_external_closures
+BEGIN
+    SELECT RAISE(ABORT,'external closure is immutable');
+END;
+```
+- `requirement_external_closure_no_update`
+
+```sql
+CREATE TRIGGER requirement_external_closure_no_update BEFORE UPDATE ON requirement_external_closures
+BEGIN
+    SELECT RAISE(ABORT,'external closure is immutable');
+END;
+```
+
 ## `web_jwt_signing`
 
 独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。
@@ -479,7 +553,7 @@ CREATE TABLE executor_profiles (
 | `repository_url` | TEXT | 否 | — | — | 经允许的项目 Git 仓库 URL，注册后不可变。 |
 | `target_ref` | TEXT | 否 | — | — | Git 完整目标引用，注册项目时确定；交付严格匹配。 |
 | `enabled` | INTEGER | 否 | — | — | 启用标志，0=禁用、1=启用；具体影响由领域规则决定。 |
-| `policy_version` | INTEGER | 否 | — | — | 项目策略正整数版本；Run 指向冻结快照。 |
+| `policy_version` | INTEGER | 否 | — | — | 项目当前策略正整数版本；普通更新不改变历史运行冻结策略。 |
 | `revision` | INTEGER | 否 | — | — | 乐观并发修订号，正整数，更新用 expected_revision CAS，与内容版本不同。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
@@ -520,13 +594,13 @@ CREATE TABLE projects (
 
 ## `project_members`
 
-项目成员角色：授权与撤销历史，禁止撤销最后 OWNER（领域规则）。
+项目成员角色：授权与撤销历史，新流程通用 Agent 与可选专职角色；禁止撤销最后 OWNER。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
 | `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
 | `principal_id` | TEXT | 否 | — | 2 | 认证主体 UUID，来自受信任注册而非请求自称。 |
-| `role` | TEXT | 否 | — | 3 | 角色分类，项目角色或任务角色；以所在表 CHECK 为准。 取值：`OWNER`=项目所有者；`EDITOR`=需求维护者；`DISPATCHER`=调度协调者；`DEVELOPER`=开发执行者；`VALIDATOR`=验证执行者；`REVIEWER`=独立代码审查者；`VERIFIER`=独立证据来源核验者；`READER`=项目只读成员。 |
+| `role` | TEXT | 否 | — | 3 | 项目角色；新流程 DEVELOPER 是通用 Agent，VALIDATOR/REVIEWER 是可选专职；旧流程依原阶段角色和身份约束。 取值：`OWNER`=项目所有者；`EDITOR`=需求维护者；`DISPATCHER`=调度协调者；`DEVELOPER`=通用 Agent（新流程开发/Review/Test；旧流程为开发执行者）；`VALIDATOR`=专职 Test 执行者（协议 VALIDATE）；`REVIEWER`=专职代码审查者，独立性依明确策略；`VERIFIER`=独立证据来源核验者（不要求每个新流程 Agent 兼任）；`READER`=项目只读成员。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `revoked_at_ms` | INTEGER | 是 | — | — | 成员撤权时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 
@@ -555,13 +629,13 @@ CREATE TABLE project_members (
 
 ## `project_policies`
 
-项目策略：不可变版本及内容摘要，Run 冻结使用指定版本。
+不可变项目策略版本及内容摘要；workflow 决定阶段顺序，Run 绑定其冻结版本。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
 | `project_id` | TEXT | 否 | — | 1 | 所属项目 UUID；复合外键明确项目隔离范围。 |
 | `version` | INTEGER | 否 | — | 2 | 所属聚合单调递增的正整数内容版本。 |
-| `policy_json` | TEXT | 否 | — | — | 规范化 JSON 对象：执行、租约、验证、审查及交付策略；按版本冻结。 |
+| `policy_json` | TEXT | 否 | — | — | 规范化 JSON 执行策略：workflow 缺省/NULL 为旧冻结顺序；新写入补 workflow，默认同一通用 Agent 可承担 Develop、Review、Test，review 与独立 Test 可显式配置，验证/交付安全门禁保留。 |
 | `digest` | TEXT | 否 | — | — | 策略规范 JSON 的 SHA-256 摘要（64 位十六进制字符）。 |
 | `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
@@ -699,7 +773,7 @@ CREATE TABLE requirement_versions (
 
 ## `requirement_runs`
 
-运行轮次：冻结需求版本、策略及基准提交；一个需求至多一轮非终态。
+运行轮次：冻结需求版本、策略及基准提交；仅符合条件并经 OWNER 明确双 CAS 迁移时更新策略指针，保留真实历史。一个需求至多一轮非终态。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -708,7 +782,7 @@ CREATE TABLE requirement_versions (
 | `requirement_id` | TEXT | 否 | — | — | 稳定需求 UUID，非内容版本或执行标识。 |
 | `requirement_version` | INTEGER | 否 | — | — | 运行冻结的需求内容版本号，正整数。 |
 | `run_no` | INTEGER | 否 | — | — | 同需求的运行轮次序号，正整数，保留历史。 |
-| `policy_version` | INTEGER | 否 | — | — | 项目策略正整数版本；Run 指向冻结快照。 |
+| `policy_version` | INTEGER | 否 | — | — | 绑定不可变策略正整数版本，决定运行阶段和冻结门禁；仅 OWNER 双 CAS 显式迁移符合条件的旧运行可更新，并追加旧新版本/摘要审计。 |
 | `base_sha` | TEXT | 否 | — | — | 冻结基准 Git 完整对象 ID（40 或 64 位十六进制），实际执行前核验归属。 |
 | `delivery_item_id` | TEXT | 否 | — | — | 该运行唯一交付 anchor 的工作项 UUID。 |
 | `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`ACTIVE`=运行已激活；`PAUSED`=人为暂停，不等同取消；`CANCELLING`=取消进行中/仍需对账；`CANCELLED`=已取消，不计为完成；`DONE`=满足领域门禁后完成。 |
@@ -813,7 +887,7 @@ CREATE TABLE run_base_proofs (
 
 ## `work_items`
 
-计划节点：冻结 DAG 的执行粒度，阶段和运行状态独立维护。
+计划节点：冻结 DAG 执行粒度；阶段与状态独立维护，按运行冻结流程推进。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -829,8 +903,8 @@ CREATE TABLE run_base_proofs (
 | `required_capabilities_json` | TEXT | 否 | — | — | JSON 数组：领取节点所需的登记能力。 |
 | `resource_keys_json` | TEXT | 否 | — | — | JSON 数组：经过规范化的排他资源键，非任意客户端授权。 |
 | `priority` | INTEGER | 否 | — | — | 调度优先级整数，0–100，大值优先。 |
-| `phase` | TEXT | 否 | — | — | 工作阶段（开发、验证、审查、交付），独立于状态。 取值：`DEVELOP`=开发阶段；`VALIDATE`=验证阶段；`REVIEW`=独立审查阶段；`DELIVER`=交付阶段。 |
-| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`QUEUED`=等待领取；`RUNNING`=有效执行运行中；`RETRY_WAIT`=等待退避后重试；`PAUSED`=人为暂停，不等同取消；`BLOCKED`=存在阻塞/未核实副作用；`NEEDS_INPUT`=等待人工决策；`APPROVED`=已通过审查门禁，等待交付授权；`CANCELLED`=已取消，不计为完成；`DONE`=满足领域门禁后完成。 |
+| `phase` | TEXT | 否 | — | — | 工作阶段，独立于状态。新流程 DEVELOP→REVIEW→VALIDATE（Test）→DELIVER；旧冻结流程 DEVELOP→VALIDATE→REVIEW→DELIVER。 取值：`DEVELOP`=开发阶段；`VALIDATE`=Test 验收阶段（协议原名 VALIDATE）；`REVIEW`=代码审查阶段（依策略独立）；`DELIVER`=交付阶段。 |
+| `state` | TEXT | 否 | — | — | 实体当前状态；含义与可达转移由该表枚举及领域状态机规定。 取值：`QUEUED`=等待领取；`RUNNING`=有效执行运行中；`RETRY_WAIT`=等待退避后重试；`PAUSED`=人为暂停，不等同取消；`BLOCKED`=存在阻塞/未核实副作用；`NEEDS_INPUT`=等待人工决策；`APPROVED`=已符合 Review、Test 等适用门禁，待真实交付授权；`CANCELLED`=已取消，不计为完成；`DONE`=满足领域门禁后完成。 |
 | `block_reason` | TEXT | 是 | — | — | 阻塞原因编码/描述，说明需要决策、对账或其他合法前置条件。 |
 | `paused_from` | TEXT | 是 | — | — | 暂停前状态，恢复时只允许回到合法状态。 取值：`QUEUED`=等待领取；`RETRY_WAIT`=等待退避后重试；`BLOCKED`=存在阻塞/未核实副作用。 |
 | `candidate_epoch` | INTEGER | 否 | 0 | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
@@ -841,7 +915,7 @@ CREATE TABLE run_base_proofs (
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `updated_at_ms` | INTEGER | 否 | — | — | 记录最后更新时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `ended_at_ms` | INTEGER | 是 | — | — | 运行/任务/执行/交付进入终态时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
-| `phase_required_capabilities_json` | TEXT | 是 | — | — | 只读冻结阶段能力矩阵，包含 DEVELOP、VALIDATE、REVIEW、DELIVER；NULL 表示沿用原通用清单。 |
+| `phase_required_capabilities_json` | TEXT | 是 | — | — | 冻结阶段能力矩阵；NULL 沿用原清单。新流程阶段标签不再形成机械身份阻塞，实际技术要求和授权仍检查。旧运行保留原规则。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -968,7 +1042,7 @@ CREATE TABLE work_item_dependencies (
 | `id` | TEXT | 否 | — | 1 | 独立执行尝试 UUID；服务端生成规范小写字符串。 |
 | `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
 | `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
-| `phase` | TEXT | 否 | — | — | 工作阶段（开发、验证、审查、交付），独立于状态。 取值：`DEVELOP`=开发阶段；`VALIDATE`=验证阶段；`REVIEW`=独立审查阶段。 |
+| `phase` | TEXT | 否 | — | — | 实际领取的独立阶段尝试（不是不同主体保证）；新旧顺序由运行冻结策略决定，交付不由 Agent 领取。 取值：`DEVELOP`=开发阶段；`VALIDATE`=Test 验收阶段（协议原名 VALIDATE）；`REVIEW`=代码审查阶段（依策略独立）。 |
 | `attempt_no` | INTEGER | 否 | — | — | 同工作项同阶段单调递增尝试序号，开发轮次变化也不重置。 |
 | `fence` | INTEGER | 否 | — | — | 该次执行的栅栏令牌，旧执行不能使用过期或被撤销的令牌写入。 |
 | `principal_id` | TEXT | 否 | — | — | 认证主体 UUID，来自受信任注册而非请求自称。 |
@@ -1182,7 +1256,7 @@ CREATE TABLE resource_reservations (
 
 ## `evidence`
 
-工程证据：绑定候选 epoch/SHA、来源及独立核验，不以客户端时间判断可信证据新旧。
+工程证据：绑定候选 epoch/SHA、可信来源及真实核验；Agent 可按授权请求可信 provider 核验，但不可自证或以客户端时间判断新旧。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -1198,13 +1272,13 @@ CREATE TABLE resource_reservations (
 | `external_ref` | TEXT | 是 | — | — | 外部系统提供的相关引用；不是身份、真实性或成功的证明。 |
 | `uri` | TEXT | 是 | — | — | 有界且受授权的证据引用 URI；绝不自动任意下载。 |
 | `sha256` | TEXT | 是 | — | — | 证据对象内容 SHA-256（64 位十六进制字符）。 |
-| `conclusion` | TEXT | 否 | — | — | 工程证据结论，不表示自身已经独立核验。 取值：`PASS`=通过；`FAIL`=不通过；`UNKNOWN`=结果未知，不能视为成功；`INFO`=仅信息性。 |
+| `conclusion` | TEXT | 否 | — | — | 工程证据结论，不等同真实可信 provider 核验或通过门禁。 取值：`PASS`=通过；`FAIL`=不通过；`UNKNOWN`=结果未知，不能视为成功；`INFO`=仅信息性。 |
 | `metadata_json` | TEXT | 否 | — | — | 有界脱敏 JSON 对象：可附可信来源相关结构信息，不藏关键业务状态。 |
-| `verification` | TEXT | 否 | — | — | 证据来源核验状态，门禁只接纳合规已核验结果。 取值：`REPORTED`=已报告，未独立核验；`VERIFIED`=可信来源已核验；`REJECTED`=核验拒绝。 |
-| `source_check_ref` | TEXT | 是 | — | — | 可信系统/独立验证者核验凭证引用。 |
+| `verification` | TEXT | 否 | — | — | REPORTED 是报告事实；VERIFIED 必须由服务端受信核验佐证精确候选及来源，不接受 Agent 自证；仅当前合规证据计入门禁。 取值：`REPORTED`=已报告，可信来源未核验；`VERIFIED`=可信来源已核验；`REJECTED`=核验拒绝。 |
+| `source_check_ref` | TEXT | 是 | — | — | 可信来源核验凭证引用，不以客户端自报代替服务端验证。 |
 | `provider_subject` | TEXT | 是 | — | — | 可信提供方稳定检查对象标识；含仓库、工作流/检查等规范全路径。 |
 | `provider_revision` | INTEGER | 是 | — | — | 由可信提供方核验的单调检查版本序号（非客户端提交时刻）。 |
-| `verified_by` | TEXT | 是 | — | — | 来源核验的真实授权主体 UUID。 |
+| `verified_by` | TEXT | 是 | — | — | 真实授权核验请求主体 UUID；可为独立 VERIFIER 或新流程获准请求受信 provider 核验的 Agent，仍必须有真实来源证据。 |
 | `verified_at_ms` | INTEGER | 是 | — | — | 证据来源独立核验时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `created_by` | TEXT | 否 | — | — | 创建记录的真实认证主体 UUID。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
@@ -1337,7 +1411,7 @@ CREATE TABLE evidence_provider_heads (
 
 ## `reviews`
 
-独立审查记录：绑定候选 SHA、审查人、结论和验收逐项证据。
+真实审查记录：绑定候选 SHA、实际审查人、结论及验收逐项证据；身份是否独立由冻结及现行策略决定。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -1347,7 +1421,7 @@ CREATE TABLE evidence_provider_heads (
 | `execution_id` | TEXT | 否 | — | — | 关联执行尝试 UUID，不代表调用者拥有该执行。 |
 | `candidate_epoch` | INTEGER | 否 | — | — | 候选轮次整数；0=未形成候选，正整数绑定具体 SHA。 |
 | `target_sha` | TEXT | 否 | — | — | 审查绑定的精确候选 Git SHA，不接受短 SHA。 |
-| `reviewer_id` | TEXT | 否 | — | — | 实际独立审查主体 UUID，不可为当前或继承贡献者。 |
+| `reviewer_id` | TEXT | 否 | — | — | 真实认证审查主体 UUID；按冻结与现行策略显式独立时排除当前/继承开发贡献者，否则允许同一通用 Agent，不能虚构独立身份。 |
 | `verdict` | TEXT | 否 | — | — | 审查结论：批准或请求修改。 取值：`APPROVE`=批准本次候选；`REQUEST_CHANGES`=要求修复后复审。 |
 | `summary` | TEXT | 否 | — | — | 有界执行或审查摘要，不保存凭据及大段敏感日志。 |
 | `criterion_results_json` | TEXT | 否 | — | — | JSON 数组：验收 ID、结论与证据 ID；必须覆盖责任范围。 |
@@ -1388,7 +1462,7 @@ CREATE TABLE reviews (
 ```
 
 **索引：**
-- `ix_review_gate`：按候选和独立审查主体筛查结论。
+- `ix_review_gate`：按候选和实际审查主体筛查结论，独立性由策略层校验。
   `CREATE INDEX ix_review_gate ON reviews(project_id,work_item_id,candidate_epoch,target_sha,reviewer_id,verdict)`
 - `ix_review_page`：审查按项目创建时间与标识分页。
   `CREATE INDEX ix_review_page ON reviews(project_id,created_at_ms,id)`
@@ -1399,7 +1473,7 @@ CREATE TABLE reviews (
 
 ## `findings`
 
-审查缺陷：稳定指纹、级别及独立复审关闭凭证。
+审查缺陷：稳定指纹、级别及实际复审关闭凭证；独立性按策略校验。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -1407,14 +1481,14 @@ CREATE TABLE reviews (
 | `project_id` | TEXT | 否 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
 | `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
 | `origin_review_id` | TEXT | 否 | — | — | 首次报告该缺陷的 Review UUID。 |
-| `severity` | TEXT | 否 | — | — | 缺陷严重程度；阻断级别由冻结策略决定。 取值：`BLOCKER`=阻断级；`HIGH`=高；`MEDIUM`=中；`LOW`=低；`INFO`=仅信息性。 |
+| `severity` | TEXT | 否 | — | — | 缺陷严重程度；按冻结及现行策略阻断级别决定是否阻断交付。 取值：`BLOCKER`=阻断级；`HIGH`=高；`MEDIUM`=中；`LOW`=低；`INFO`=仅信息性。 |
 | `fingerprint` | TEXT | 否 | — | — | 稳定缺陷指纹，同任务未关闭相同指纹不可重复。 |
 | `location` | TEXT | 是 | — | — | 可定位的代码路径/行号等缺陷位置，可为空。 |
 | `description` | TEXT | 否 | — | — | 缺陷业务描述及影响，有界文本。 |
 | `reproduction` | TEXT | 是 | — | — | 缺陷复现条件或步骤，有界文本。 |
-| `status` | TEXT | 否 | — | — | 缺陷是否待关闭或独立复审已关闭。 取值：`OPEN`=尚未解决；`RESOLVED`=已解决。 |
-| `resolution_review_id` | TEXT | 是 | — | — | 确认修复的独立复审 UUID。 |
-| `resolution_sha` | TEXT | 是 | — | — | 独立复审验证通过的修复候选完整 Git SHA。 |
+| `status` | TEXT | 否 | — | — | 缺陷未关闭或真实复审已关闭；复审独立性按明确策略执行。 取值：`OPEN`=尚未解决；`RESOLVED`=已解决。 |
+| `resolution_review_id` | TEXT | 是 | — | — | 确认修复的真实复审 UUID；须在较新候选验证，不伪造身份。 |
+| `resolution_sha` | TEXT | 是 | — | — | 实际复审验证的修复候选完整 Git SHA；不继承旧候选批准。 |
 | `created_at_ms` | INTEGER | 否 | — | — | 记录创建时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 | `resolved_at_ms` | INTEGER | 是 | — | — | 缺陷/决策完成解决时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 
@@ -1478,7 +1552,7 @@ CREATE TABLE findings (
 | `work_item_id` | TEXT | 否 | — | — | 关联工作项 UUID。 |
 | `review_id` | TEXT | 否 | — | 2 | 关联审查 UUID。 |
 | `finding_id` | TEXT | 否 | — | 3 | 关联缺陷 UUID。 |
-| `relation` | TEXT | 否 | — | 4 | 审查报告或确认解决该缺陷的关系类别。 取值：`REPORTED`=已报告，未独立核验；`RESOLVED`=已解决。 |
+| `relation` | TEXT | 否 | — | 4 | 审查报告或确认解决该缺陷的关系类别。 取值：`REPORTED`=已报告，可信来源未核验；`RESOLVED`=已解决。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**
 
@@ -1845,7 +1919,7 @@ CREATE TABLE idempotency_receipts (
 
 ## `audit_events`
 
-追加审计事件：记录事实与脱敏元数据，不作为事件溯源状态表。
+追加审计事实和脱敏元数据，不作事件溯源状态表；显式工作流迁移记录真实旧新策略和阶段转换。
 
 | 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |
 |---|---|---|---|---|---|
@@ -1853,10 +1927,10 @@ CREATE TABLE idempotency_receipts (
 | `project_id` | TEXT | 是 | — | — | 所属项目 UUID；复合外键明确项目隔离范围。 |
 | `aggregate_type` | TEXT | 否 | — | — | 事件所属业务聚合类别。 |
 | `aggregate_id` | TEXT | 否 | — | — | 事件关联聚合标识。 |
-| `event_type` | TEXT | 否 | — | — | 发生的明确业务事实类型。 |
+| `event_type` | TEXT | 否 | — | — | 真实业务事实类型；WORKFLOW_RUN_MIGRATED 与 WORKFLOW_PHASE_MIGRATED 记录经授权的旧运行迁移，不代表执行或验收完成。 |
 | `actor_id` | TEXT | 否 | — | — | 真实触发操作的认证主体 UUID。 |
 | `request_id` | TEXT | 否 | — | — | 服务端生成的相关请求标识，便于链路诊断。 |
-| `payload_json` | TEXT | 否 | — | — | 脱敏审计事件 JSON 对象，不包含密钥、完整敏感正文。 |
+| `payload_json` | TEXT | 否 | — | — | 脱敏 JSON；流程迁移记录旧新策略版本/摘要、Review 策略、workflow 与实际转换工作项，阶段迁移记录原候选 SHA/epoch 和前后阶段；不含密钥或完整敏感正文。 |
 | `occurred_at_ms` | INTEGER | 否 | — | — | 审计事实发生时间，UTC epoch 毫秒（INTEGER）；API 使用 RFC3339 UTC。 |
 
 **约束（实际 DDL，主键、外键、唯一性、CHECK）：**

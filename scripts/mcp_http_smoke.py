@@ -217,7 +217,7 @@ def main():
 
                 initialize=rpc("initialize",{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"independent-http-client","version":"1"}})
                 assert initialize["result"]["serverInfo"]["name"]=="co-partner" and initialize["result"]["protocolVersion"]=="2025-11-25",initialize
-                assert len(rpc("tools/list")["result"]["tools"])==41
+                assert len(rpc("tools/list")["result"]["tools"])==42
                 assert tool("co_partner_project_register",registration,stranger)["error"]["code"]=="FORBIDDEN"
                 assert tool("co_partner_project_register",registration,editor)["error"]["code"]=="FORBIDDEN"
                 assert tool("co_partner_project_get",{"project_id":project},editor)["ok"]
@@ -234,7 +234,7 @@ def main():
                             async with streamable_http_client(origin+"/mcp",http_client=http) as (r,w,_):
                                 async with ClientSession(r,w) as s:
                                     await s.initialize()
-                                    assert len((await s.list_tools()).tools)==41
+                                    assert len((await s.list_tools()).tools)==42
                                     view=await s.call_tool("co_partner_project_get",{"project_id":project})
                                     assert not view.isError and view.structuredContent["ok"]
                                     mut=await s.call_tool("co_partner_requirement_create",req)
@@ -316,7 +316,7 @@ def main():
                 assert request_http("POST","/mcp",body,revoke_access)[0]==401
                 oversized={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"co_partner_project_get","arguments":{"project_id":"x"*1_100_000}}}
                 assert request_http("POST","/mcp",oversized,editor)[0] in (400,413)
-            print("PASS actual Streamable HTTP: sole Bearer Key, old credentials/discovery rejected, real Web JWT human admin + owner boundaries, TLS official SDK 41 tools, identical valid read-only/full mutation negative/positive, idempotency, concurrent actor isolation, slow-request expiry/revocation, Host/Origin and size gates.")
+            print("PASS actual Streamable HTTP: sole Bearer Key, old credentials/discovery rejected, real Web JWT human admin + owner boundaries, TLS official SDK 42 tools, identical valid read-only/full mutation negative/positive, idempotency, concurrent actor isolation, slow-request expiry/revocation, Host/Origin and size gates.")
         finally:
             if bridge is not None:
                 bridge.shutdown()

@@ -11,7 +11,7 @@ Co-Partner 是独立的 AI Native SDLC 控制平面，不是需求编辑器或�
 - Rust workspace、Tokio、Axum、MCP SDK (rmcp)、SQLite + SQLx（首版）、Docker；后续 PostgreSQL 独立适配器。依赖与协议版本在接入前根据官方兼容性核验并锁定，不为预留功能引入无用依赖。
 - 四层按可编译组件隔离：entry (controller/schedule/listener) -> service -> domain -> infrastructure (repository/manager)。
 - contracts 仅为共享记录、错误、枚举与无副作用值类型，不是第五业务层；bootstrap 仅装配依赖。任何业务层不得依赖 bootstrap。
-- 同一组件内部私有 helper 允许；独立业务组件之间不允许同层调用。新增独立组件宜拆分 crate 以使依赖检查无歧义，不按每个函数拆 crate。禁止跨层服务定位、动态重导出、回调等架构绕行。
+- 同一组件内部私有 helper 允许；独立业务组件之间不允许同层调用。原先建议分 crate 以明确依赖，现由[单包模块与编译边界](../../../refactor/rust-business-architecture/20261227/rust-modules.md)取代，仅调整物理组织和检查方式。禁止跨层服务定位、动态重导出、回调等架构绕行。
 - 第一阶段每层一个组件即可；扩展独立领域时通过 service 编排。跨领域一致性由同一 use case 的事务边界、domain 的业务不变量和 repository 的原子技术操作协作实现；不得为了事务使 service 直接调用 SQLx/数据库。
 - MCP 只作为传输入口，不是任务存储；独立业务状态机不依赖 MCP Tasks 扩展。
 

@@ -4,7 +4,8 @@
     EVIDENCE_KIND_LABEL,
     EVIDENCE_VERIF_LABEL,
     EXEC_STATE_LABEL,
-    PHASES,
+    workflowPhaseOrder,
+    isAiNativeWorkflow,
     PHASE_LABEL,
     REQ_STATUS_LABEL,
     SEVERITY_LABEL,
@@ -13,14 +14,17 @@
     freshKey,
     priorityInfo,
     relativeTime,
+    reqBadgeTone,
     shortSha,
     workBadgeTone,
   } from "$lib/labels";
   import { feedback } from "$lib/toasts.svelte";
   import Icon from "$lib/ui/Icon.svelte";
+  import Modal from "$lib/ui/Modal.svelte";
   import MarkdownView from "$lib/ui/MarkdownView.svelte";
   import HumanReviewPanel from "./HumanReviewPanel.svelte";
   import DeliveryPanel from "./DeliveryPanel.svelte";
+  import ExternalClosureModal from "./ExternalClosureModal.svelte";
   import type { RequirementModalKind } from "./RequirementModals.svelte";
 
   let {
@@ -56,6 +60,41 @@
   let cachedReq = $state<Row | null>(null);
   let busyOp = $state("");
   let intentHandled = $state(false);
+  let migrationOpen = $state(false);
+  let closureTarget = $state<{
+    project_id: string;
+    requirement_id: string;
+    expected_revision: string;
+    expected_version: string;
+    expected_run_revision?: string;
+    title: string;
+  } | null>(null);
+  let closureSubmitted = $state<string | null>(null);
+  let migrationProject = $state<View>(initial());
+  let migration = $state<{
+    projectId: string;
+    runId: string;
+    runRevision: string;
+    projectRevision: string;
+    frozenIndependent: boolean;
+    frozenApprovals: number;
+    policy: any;
+  } | null>(null);
+  let migrationReason = $state("");
+  let migrationBusy = $state(false);
+  let migrationConfirmed = $state(false);
+
+  $effect(() => {
+    const pid = projectId;
+    if (!pid || !migrationOpen) return;
+    migrationProject = initial();
+    return desk.observe(
+      { topic: "manageProject", project: pid, limit: 1 },
+      (v) => {
+        migrationProject = v;
+      },
+    );
+  });
 
   $effect(() => {
     const _key = `${projectId}:${requirementId}`;
@@ -69,6 +108,12 @@
     body = initial();
     cachedReq = null;
     intentHandled = false;
+    migrationOpen = false;
+    closureTarget = null;
+    closureSubmitted = null;
+    migration = null;
+    migrationReason = "";
+    migrationConfirmed = false;
   });
 
   $effect(() => {
@@ -144,6 +189,67 @@
   );
   const runs = $derived(byKind.run ?? []);
   const latestRun = $derived(runs[0] ?? null);
+  const closures = $derived(byKind.externalClosure ?? []);
+  const currentClosure = $derived(
+    closures.find((c) => String(c.data?.version) === String(req?.version)) ??
+      null,
+  );
+  const headStatus = $derived(detail.meta.currentHeadStatus ?? "");
+  const isClosed = $derived(
+    (closureSubmitted !== null && closureSubmitted === String(req?.version)) ||
+      !!currentClosure ||
+      ["EXTERNAL_COMPLETED", "SUPERSEDED"].includes(headStatus),
+  );
+  const closureEligible = $derived(
+    detail.state === "live" &&
+      detailPage === 0 &&
+      (detail.meta.actorRoles ?? []).includes("OWNER") &&
+      !req?.archived &&
+      !isClosed &&
+      detail.meta.externalClosureEligible === true &&
+      ["READY", "DRAFT"].includes(headStatus) &&
+      !!req?.revision &&
+      !!req?.version &&
+      (headStatus !== "READY" || !!detail.meta.currentRunRevision),
+  );
+  const closureCurrent = $derived(
+    !!closureTarget &&
+      closureEligible &&
+      closureTarget.project_id === projectId &&
+      closureTarget.requirement_id === requirementId &&
+      closureTarget.expected_revision === String(req?.revision) &&
+      closureTarget.expected_version === String(req?.version) &&
+      (closureTarget.expected_run_revision ?? null) ===
+        (headStatus === "READY"
+          ? String(detail.meta.currentRunRevision)
+          : null),
+  );
+  function openClosure() {
+    if (!closureEligible) return;
+    closureTarget = {
+      project_id: projectId,
+      requirement_id: requirementId,
+      expected_revision: String(req.revision),
+      expected_version: String(req.version),
+      ...(headStatus === "READY"
+        ? { expected_run_revision: String(detail.meta.currentRunRevision) }
+        : {}),
+      title: req.title,
+    };
+  }
+  function closureSuccess() {
+    closureSubmitted = closureTarget?.expected_version ?? null;
+    closureTarget = null;
+    detailPage = 0;
+    desk.refreshObservation({
+      topic: "detail",
+      project: projectId,
+      requirement: requirementId,
+      page: 0,
+      limit: 60,
+    });
+  }
+
   const items = $derived(
     latestRun
       ? (byKind.item ?? []).filter((i) => i.data?.runId === latestRun.data?.id)
@@ -174,6 +280,107 @@
   const isVerifier = $derived(hasRole("VERIFIER"));
   const isReviewer = $derived(hasRole("REVIEWER"));
 
+  const mayMigrate = $derived(
+    isOwner &&
+      detail.state === "live" &&
+      latestRun?.data?.state === "ACTIVE" &&
+      !latestRun.data.workflow,
+  );
+  $effect(() => {
+    if (
+      !migrationOpen ||
+      migration ||
+      !mayMigrate ||
+      migrationProject.state !== "live"
+    )
+      return;
+    const current = migrationProject.rows[0];
+    const frozen = latestRun?.data?.reviewPolicy;
+    if (
+      !current?.policy?.review ||
+      !current.revision ||
+      !latestRun?.data?.id ||
+      !latestRun.data.revision ||
+      typeof frozen?.independent !== "boolean" ||
+      !Number.isInteger(frozen?.min_distinct_approvals) ||
+      frozen.min_distinct_approvals < 1
+    )
+      return;
+    const policy = JSON.parse(JSON.stringify(current.policy));
+    policy.workflow ??= { independent_test: false };
+    policy.review.independent = Boolean(
+      policy.review.independent || frozen.independent,
+    );
+    policy.review.min_distinct_approvals = Math.max(
+      Number(policy.review.min_distinct_approvals),
+      frozen.min_distinct_approvals,
+    );
+    migration = {
+      projectId,
+      runId: latestRun.data.id,
+      runRevision: String(latestRun.data.revision),
+      projectRevision: String(current.revision),
+      frozenIndependent: frozen.independent,
+      frozenApprovals: frozen.min_distinct_approvals,
+      policy,
+    };
+  });
+  const migrationCurrent = $derived(
+    Boolean(
+      migration &&
+      mayMigrate &&
+      migrationProject.state === "live" &&
+      migration.projectId === projectId &&
+      migration.runId === latestRun?.data?.id &&
+      migration.runRevision === String(latestRun?.data?.revision) &&
+      migration.projectRevision === String(migrationProject.rows[0]?.revision),
+    ),
+  );
+  function openMigration() {
+    migration = null;
+    migrationReason = "";
+    migrationConfirmed = false;
+    migrationOpen = true;
+  }
+  async function submitMigration(e: Event) {
+    e.preventDefault();
+    if (
+      !migration ||
+      !migrationCurrent ||
+      !migrationConfirmed ||
+      !migrationReason.trim() ||
+      migrationBusy
+    )
+      return;
+    const snapshot = JSON.parse(JSON.stringify(migration));
+    migrationBusy = true;
+    try {
+      await desk.manage("business", {
+        action: "projectPolicy",
+        input: {
+          project_id: snapshot.projectId,
+          idempotency_key: freshKey("workflow-migrate"),
+          expected_revision: snapshot.projectRevision,
+          policy: snapshot.policy,
+          reason: migrationReason.trim(),
+          migrate_run: {
+            run_id: snapshot.runId,
+            expected_run_revision: snapshot.runRevision,
+          },
+        },
+      });
+      migrationOpen = false;
+      feedback.toast("旧运行迁移已提交；等待服务端实时状态刷新。");
+    } catch (err) {
+      feedback.toast(
+        err instanceof Error ? err.message : "迁移未完成，请重新检查当前运行",
+        { tone: "error" },
+      );
+    } finally {
+      migrationBusy = false;
+    }
+  }
+
   const reviewableItem = $derived(
     items.find(
       (i) =>
@@ -194,6 +401,7 @@
 
   const pri = $derived(priorityInfo(req?.priority));
 
+  const phaseOrder = $derived(workflowPhaseOrder(latestRun?.data?.workflow));
   const currentPhaseIdx = $derived.by(() => {
     if (!latestRun) return -1;
     if (latestRun.data?.state === "DONE") return 4;
@@ -201,7 +409,7 @@
       (i) => !["DONE", "CANCELLED"].includes(i.data?.state),
     );
     if (!active) return 3;
-    return PHASES.indexOf(active.data?.phase);
+    return phaseOrder.indexOf(active.data?.phase);
   });
 
   const timelineRows = $derived.by(() => {
@@ -432,7 +640,7 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape" && !closureTarget) onClose();
   }
 </script>
 
@@ -462,7 +670,18 @@
             {#if Boolean(req.archived)}
               <span class="bd warn">已归档</span>
             {/if}
-            {#if latestRun}
+            {#if isClosed}
+              <span
+                class={`bd ${reqBadgeTone(currentClosure?.data?.disposition ?? headStatus)}`}
+                >{REQ_STATUS_LABEL[
+                  currentClosure?.data?.disposition ?? headStatus
+                ] ?? "外部结案已提交"}</span
+              >
+            {:else if headStatus}
+              <span class={`bd ${reqBadgeTone(headStatus)}`}
+                >{REQ_STATUS_LABEL[headStatus] ?? headStatus}</span
+              >
+            {:else if latestRun}
               <span class="bd info">
                 {REQ_STATUS_LABEL[latestRun.data.state] ?? latestRun.data.state}
                 <code class="code-tag">{latestRun.data.state}</code>
@@ -505,7 +724,7 @@
           </button>
         {/if}
 
-        {#if canDispatch && (!latestRun || latestRun.data.state === "CANCELLED" || latestRun.data.state === "DONE")}
+        {#if !isClosed && canDispatch && (!latestRun || latestRun.data.state === "CANCELLED" || latestRun.data.state === "DONE")}
           <button
             type="button"
             class="btn pri sm"
@@ -527,7 +746,12 @@
           </button>
         {/if}
 
-        {#if pendingReconciles[0] && latestRun && isOwner}
+        {#if closureEligible}<button
+            type="button"
+            class="btn sm"
+            onclick={openClosure}>外部结案</button
+          >{/if}
+        {#if !isClosed && pendingReconciles[0] && latestRun && isOwner}
           <button
             type="button"
             class="btn danger sm"
@@ -568,7 +792,7 @@
           </button>
         {/if}
 
-        {#if latestRun && canDispatch}
+        {#if !isClosed && latestRun && canDispatch}
           {#if latestRun.data.state === "ACTIVE"}
             <button
               type="button"
@@ -696,6 +920,47 @@
         </div>
       {/if}
 
+      {#if closures.length > 0 && detail.state === "live"}
+        <div class="sec-t">外部结案事实</div>
+        {#each closures.map((closure) => closure.data) as c (c.id)}
+          <div class="panel">
+            <div class="pb">
+              <div class="row">
+                <span class={`bd ${reqBadgeTone(c.disposition)}`}
+                  >{REQ_STATUS_LABEL[c.disposition] ?? c.disposition}</span
+                ><span class="small muted"
+                  >v{c.version} · {String(c.version) === String(req.version)
+                    ? "当前版本"
+                    : "历史版本"}</span
+                >
+              </div>
+              <p style="white-space:pre-wrap;overflow-wrap:anywhere;">
+                {c.reason}
+              </p>
+              <div class="small muted">
+                记录人：{c.recordedByLabel ?? c.recordedBy} · 记录时间：{exactTime(
+                  c.recordedAt,
+                )}
+              </div>
+              <div class="small muted">
+                实际发生时间：{c.occurredAt == null
+                  ? "未指定"
+                  : exactTime(c.occurredAt)}{c.cancelledRunId
+                  ? ` · 已取消未执行运行 ${c.cancelledRunId}`
+                  : ""}
+              </div>
+              {#each c.evidenceRefs ?? [] as ref, i (i)}<div
+                  class="small"
+                  style="overflow-wrap:anywhere;"
+                >
+                  {ref.label} · {ref.uri}{ref.sha256
+                    ? ` · SHA256 ${ref.sha256}`
+                    : ""}
+                </div>{/each}
+            </div>
+          </div>
+        {/each}
+      {/if}
       {#if tab === "overview"}
         {#if pendingReconciles.length > 0}
           <div class="callout bad">
@@ -748,7 +1013,14 @@
           </div>
         {/each}
 
-        {#if !latestRun}
+        {#if isClosed}
+          <div class="callout info">
+            <strong>当前版本已外部结案，不是平台验收完成。</strong>
+            <div class="small muted">
+              保留历史运行和证据，不生成虚假执行结果。
+            </div>
+          </div>
+        {:else if !latestRun}
           <div class="callout info">
             <Icon name="rocket" size={16} />
             <div class="grow">
@@ -777,8 +1049,20 @@
             {/if}
           </div>
         {:else}
+          {#if !latestRun.data.workflow}
+            <div class="row">
+              <span class="small muted"
+                >既有运行 · 冻结流程为开发 → Test → Review → 交付</span
+              >
+              {#if mayMigrate}
+                <button type="button" class="btn sm" onclick={openMigration}
+                  >检查迁移至新流程</button
+                >
+              {/if}
+            </div>
+          {/if}
           <div class="stepper" aria-label="执行流水线阶段">
-            {#each PHASES as phase, idx (phase)}
+            {#each phaseOrder as phase, idx (phase)}
               {@const isDone = idx < currentPhaseIdx}
               {@const isCur = idx === currentPhaseIdx}
               {@const isAlert =
@@ -1081,7 +1365,7 @@
         {/if}
       {:else if tab === "evidence"}
         <div class="sec-t">
-          验证与测试证据
+          Test 与核验证据
           <span class="bd">{evidences.length}</span>
         </div>
         <div class="panel">
@@ -1159,12 +1443,13 @@
         </div>
 
         {#if reviewableItem && isReviewer}
-          {#key `${reviewableItem.data.id}:${reviewableItem.data.candidateSha}`}
+          {#key `${reviewableItem.data.id}:${reviewableItem.data.candidateSha}:${latestRun?.data?.policyVersion}:${isAiNativeWorkflow(latestRun?.data?.workflow)}`}
             <HumanReviewPanel
               {desk}
               project={projectId}
               item={reviewableItem.data.id}
               sha={reviewableItem.data.candidateSha}
+              workflow={latestRun?.data?.workflow}
             />
           {/key}
         {/if}
@@ -1239,7 +1524,7 @@
           </div>
         {/if}
 
-        {#if latestRun}
+        {#if latestRun && !isClosed}
           <DeliveryPanel
             {desk}
             {projectId}
@@ -1309,3 +1594,110 @@
     {/if}
   </div>
 </aside>
+
+{#if migrationOpen}
+  <Modal
+    title="迁移当前旧运行"
+    onClose={() => !migrationBusy && (migrationOpen = false)}
+  >
+    <form
+      id="cp-migrate-workflow"
+      onsubmit={submitMigration}
+      style="display:grid;gap:12px;"
+    >
+      <div class="callout warn">
+        将追加项目策略版本，并仅在服务端确认当前旧运行无活跃租约、未对账事项及不兼容阶段记录时，切换为开发
+        → Review → Test →
+        交付。已有证据不代替后续审核或验收。新项目策略对后续运行和当前授权有影响。若旧冻结与现行项目策略存在其他差异，服务端拒绝迁移，保留原流程。
+      </div>
+      {#if migration}
+        <div class="small">
+          旧冻结 Review：{migration.frozenIndependent
+            ? "要求独立"
+            : "不要求独立"}，至少 {migration.frozenApprovals} 位不同批准者。以下默认保留旧冻结与现行策略中更强的约束；可明确调整。
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migration.policy.review.independent}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 要求独立 Review（不同于开发者）</label
+        >
+        <div class="field">
+          <label for="cp-migrate-min">最少不同 Review 批准者</label><input
+            id="cp-migrate-min"
+            type="number"
+            min="1"
+            class="inp"
+            bind:value={migration.policy.review.min_distinct_approvals}
+            disabled={!migrationCurrent || migrationBusy}
+          />
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migration.policy.workflow.independent_test}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 要求独立 Test（不同于开发者与批准者）</label
+        >
+        {#if !migrationCurrent}
+          <div class="callout warn">
+            项目或运行版本已改变，请关闭并重新检查。
+          </div>
+        {/if}
+        <div class="field">
+          <label for="cp-migrate-reason"
+            >迁移原因（必填；若降低独立门禁，请写明理由）</label
+          ><textarea
+            id="cp-migrate-reason"
+            class="inp"
+            rows="3"
+            required
+            bind:value={migrationReason}
+            disabled={!migrationCurrent || migrationBusy}
+          ></textarea>
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migrationConfirmed}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 我确认更新项目执行策略并迁移此运行，保留真实证据与独立性选择。</label
+        >
+      {:else}
+        <div class="small muted">
+          等待服务端返回冻结 Review
+          策略、当前项目策略与双修订号；数据缺失时不得在界面盲写。请通过 MCP
+          读取并由项目所有者明确迁移。
+        </div>
+      {/if}
+    </form>
+    {#snippet footer()}
+      <button
+        type="button"
+        class="btn"
+        disabled={migrationBusy}
+        onclick={() => (migrationOpen = false)}>取消</button
+      >
+      <button
+        type="submit"
+        form="cp-migrate-workflow"
+        class="btn pri"
+        disabled={!migrationCurrent ||
+          !migrationConfirmed ||
+          !migrationReason.trim() ||
+          migrationBusy}>确认迁移</button
+      >
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if closureTarget}
+  <ExternalClosureModal
+    {desk}
+    target={closureTarget}
+    current={closureCurrent}
+    onClose={() => (closureTarget = null)}
+    onSuccess={closureSuccess}
+  />
+{/if}

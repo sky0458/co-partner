@@ -565,7 +565,7 @@
       </div>
 
       <div class="field">
-        <label>勾选具体项目角色</label>
+        <label>高级：具体项目角色</label>
         <div class="roles">
           {#each Object.entries(ROLE_INFO) as [code, info] (code)}
             {@const checked = memberModal.roles.includes(code)}

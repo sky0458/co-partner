@@ -17,22 +17,22 @@
 
 所有变更均沿 `entry -> service -> domain -> infrastructure` 单向调用，公共契约仅存放于 `contracts`：
 
-- **`crates/contracts`**
-  - [`observer.rs`](../../../crates/contracts/src/observer.rs)：新增 `Topic::Inbox`、`Topic::Executors`，为 `Observation` 增加 `board`、`stage`、`priority_band`、`include_archived` 查询参数；移除不再使用的 `Topic::ManageInvites`。
-  - [`web_admin.rs`](../../../crates/contracts/src/web_admin.rs)：移除 `InviteHuman`、`RevokeInvite`、`SetAdministrator`；为 `RotateClientKey` 新增 `grace_seconds: Option<i64>` 轮换宽限期字段。
-- **`crates/infrastructure`**
-  - [`git_manager.rs`](../../../crates/infrastructure/src/git_manager.rs) / [`git_manager/registry.rs`](../../../crates/infrastructure/src/git_manager/registry.rs)：为 `TrustedGit` 增加 `head_commit(repository, target_ref)`，读取本地受信仓库当前 `HEAD` SHA、提交主题与时间，用于激活需求时自动预填基准提交。
-  - [`access_key.rs`](../../../crates/infrastructure/src/access_key.rs) / [`native_admin.rs`](../../../crates/infrastructure/src/native_admin.rs)：基于现有 `mcp_access_keys.expires_at_sec` 零迁移实现密钥轮换宽限期（`1..=604800` 秒，支持立即吊销 `0` 秒及不设宽限保留旧密钥）；同步收口单管理员身份管理命令与错误码。
-  - [`observer.rs`](../../../crates/infrastructure/src/observer.rs) / [`tasks.sql`](../../../crates/infrastructure/src/observer/tasks.sql) / [`detail.sql`](../../../crates/infrastructure/src/observer/detail.sql) / [`inbox.sql`](../../../crates/infrastructure/src/observer/inbox.sql)：
+- **`src/contracts`**
+  - [`observer.rs`](../../../../src/contracts/observer.rs)：新增 `Topic::Inbox`、`Topic::Executors`，为 `Observation` 增加 `board`、`stage`、`priority_band`、`include_archived` 查询参数；移除不再使用的 `Topic::ManageInvites`。
+  - [`web_admin.rs`](../../../../src/contracts/web_admin.rs)：移除 `InviteHuman`、`RevokeInvite`、`SetAdministrator`；为 `RotateClientKey` 新增 `grace_seconds: Option<i64>` 轮换宽限期字段。
+- **`src/repository` 与 `src/manager`**
+  - [`git_manager.rs`](../../../../src/manager/git_manager.rs) / [`git_manager/registry.rs`](../../../../src/manager/git_manager/registry.rs)：为 `TrustedGit` 增加 `head_commit(repository, target_ref)`，读取本地受信仓库当前 `HEAD` SHA、提交主题与时间，用于激活需求时自动预填基准提交。
+  - [`access_key.rs`](../../../../src/repository/identity/access_key.rs) / [`native_admin.rs`](../../../../src/repository/identity/native_admin.rs)：基于现有 `mcp_access_keys.expires_at_sec` 零迁移实现密钥轮换宽限期（`1..=604800` 秒，支持立即吊销 `0` 秒及不设宽限保留旧密钥）；同步收口单管理员身份管理命令与错误码。
+  - [`observer.rs`](../../../../src/repository/transaction/observer.rs) / [`tasks.sql`](../../../../src/repository/transaction/observer/tasks.sql) / [`detail.sql`](../../../../src/repository/transaction/observer/detail.sql) / [`inbox.sql`](../../../../src/repository/transaction/observer/inbox.sql)：
     - `tasks.sql` 新增 6 阶段流水线 `stage` 派生、阶段统计 `stageCounts`、优先级分段过滤、归档开关、工作项状态 `workState`、待对账/待决策标记及看板模式分阶段取数；
     - `detail.sql` 改为结构化英文键名输出并保持 100 条大验收项分页及真实 UTF-8 字节预算；
     - 新增 `inbox.sql` 聚合当前登录者的待对账执行、待人工决策、待验证证据、待独立审查与待授权交付事项；
     - 新增 `Topic::Executors` 聚合执行器画像、关联客户端与在途执行状态；
     - 详情元数据按需返回当前项目成员角色 `actorRoles` 与受信仓库 `trustedHead`。
-- **`crates/domain` 与 `crates/service`**
-  - [`crates/domain/src/control.rs`](../../../crates/domain/src/control.rs) 与 [`crates/service/src/control.rs`](../../../crates/service/src/control.rs)：补充受信仓库 `HEAD` 查询能力及 Web 业务操作编排，支持 `evidenceVerify`、`deliveryPrepare`、`deliveryConfirm`（严格执行独立验证/交付门禁与项目所有者授权校验，不放宽任何域不变量）。
-- **`crates/entry`**
-  - [`crates/entry/src/workbench.rs`](../../../crates/entry/src/workbench.rs)：移除 `/ui/invitation` 路由；注册 `evidenceVerify`、`deliveryPrepare`、`deliveryConfirm` 到 `/ui/manage/business`；扩展静态 SPA 白名单路由（`/inbox`、`/requirements/:pid/:rid`、`/projects/:pid`、`/connections/:agent`、`/settings`、`/connect`）以支持深链直达与刷新恢复。
+- **`src/domain` 与 `src/service`**
+  - [`src/domain/observer.rs`](../../../../src/domain/observer.rs) 与 [`src/service/observer.rs`](../../../../src/service/observer.rs)：补充受信仓库 `HEAD` 查询能力及 Web 业务操作编排，支持 `evidenceVerify`、`deliveryPrepare`、`deliveryConfirm`（严格执行独立验证/交付门禁与项目所有者授权校验，不放宽任何域不变量）。
+- **`src/controller`**
+  - [`src/controller/workbench/mod.rs`](../../../../src/controller/workbench/mod.rs)：移除 `/ui/invitation` 路由；注册 `evidenceVerify`、`deliveryPrepare`、`deliveryConfirm` 到 `/ui/manage/business`；扩展静态 SPA 白名单路由（`/inbox`、`/requirements/:pid/:rid`、`/projects/:pid`、`/connections/:agent`、`/settings`、`/connect`）以支持深链直达与刷新恢复。
 
 ## 3. 前端模块化重构（`frontend-svelte/`）
 

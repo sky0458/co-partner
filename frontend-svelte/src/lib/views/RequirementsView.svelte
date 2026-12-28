@@ -237,6 +237,12 @@
     { key: "ACTIVE", label: "进行中", val: counts.ACTIVE ?? 0 },
     { key: "ATTENTION", label: "需要关注", val: tasks.meta.attention ?? 0 },
     { key: "DONE", label: "已完成", val: counts.DONE ?? 0 },
+    {
+      key: "EXTERNAL_COMPLETED",
+      label: "外部完成",
+      val: counts.EXTERNAL_COMPLETED ?? 0,
+    },
+    { key: "SUPERSEDED", label: "已被替代", val: counts.SUPERSEDED ?? 0 },
   ]);
 </script>
 
@@ -392,6 +398,9 @@
     <div class="grow">当前账号无权观察该范围的需求列表。</div>
   </div>
 {:else if viewMode === "board"}
+  <div class="small muted mb0">
+    看板按当前阶段分组；既有运行仍按冻结流程执行。
+  </div>
   <div class="board" data-testid="requirements-board">
     {#each PIPELINE_STAGES as st (st.key)}
       {@const colRows = groupedByStage[st.key] ?? []}

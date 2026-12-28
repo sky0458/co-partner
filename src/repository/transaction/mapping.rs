@@ -1,0 +1,301 @@
+use super::*;
+
+// Reading row fields is intentionally fallible; corrupted values do not panic.
+macro_rules! record {
+    ($row:expr, $typ:ident, $($field:ident),+ $(,)?) => {
+        Ok($typ { $($field: $row.try_get(stringify!($field)).map_err(storage)?),+ })
+    };
+}
+pub(super) fn principal_row(row: SqliteRow) -> ControlResult<Principal> {
+    record!(row, Principal, id, kind, display_name, enabled)
+}
+pub(super) fn history_project_row(row: SqliteRow) -> ControlResult<HistoricalProjectRow> {
+    record!(
+        row,
+        HistoricalProjectRow,
+        id,
+        key,
+        name,
+        repository_url,
+        owner_principal_id,
+        linked_project_id,
+        linked_batch_id,
+        created_by,
+        batch_id,
+        imported_at_ms
+    )
+}
+pub(super) fn history_task_row(row: SqliteRow) -> ControlResult<HistoricalTaskRow> {
+    record!(
+        row,
+        HistoricalTaskRow,
+        id,
+        history_project_id,
+        key,
+        external_status,
+        payload_json,
+        batch_id,
+        imported_by,
+        imported_at_ms,
+        revision,
+        archived_at_ms
+    )
+}
+pub(super) fn project_row(row: SqliteRow) -> ControlResult<ProjectRow> {
+    record!(
+        row,
+        ProjectRow,
+        id,
+        slug,
+        name,
+        repository_url,
+        target_ref,
+        enabled,
+        policy_version,
+        revision,
+        created_at_ms,
+        updated_at_ms
+    )
+}
+pub(super) fn policy_row(row: SqliteRow) -> ControlResult<PolicyRow> {
+    record!(
+        row,
+        PolicyRow,
+        project_id,
+        version,
+        policy_json,
+        digest,
+        created_by,
+        created_at_ms
+    )
+}
+pub(super) fn requirement_row(row: SqliteRow) -> ControlResult<RequirementRow> {
+    record!(
+        row,
+        RequirementRow,
+        id,
+        project_id,
+        external_ref,
+        head_version,
+        revision,
+        created_by,
+        created_at_ms,
+        updated_at_ms
+    )
+}
+pub(super) fn version_row(row: SqliteRow) -> ControlResult<VersionRow> {
+    record!(
+        row,
+        VersionRow,
+        repository_base_json,
+        project_id,
+        requirement_id,
+        version,
+        title,
+        body_markdown,
+        acceptance_json,
+        references_json,
+        priority,
+        content_sha256,
+        created_by,
+        created_at_ms
+    )
+}
+pub(super) fn run_row(row: SqliteRow) -> ControlResult<RunRow> {
+    record!(
+        row,
+        RunRow,
+        repository_base_json,
+        id,
+        project_id,
+        requirement_id,
+        requirement_version,
+        policy_version,
+        run_no,
+        base_sha,
+        delivery_item_id,
+        state,
+        revision,
+        created_at_ms,
+        ended_at_ms,
+        has_execution,
+        base_verified,
+        policy_digest
+    )
+}
+pub(super) fn decision_record(row: SqliteRow) -> ControlResult<DecisionRow> {
+    record!(
+        row,
+        DecisionRow,
+        id,
+        project_id,
+        run_id,
+        work_item_id,
+        execution_id,
+        question,
+        options_json,
+        allow_free_text,
+        state,
+        response_json,
+        requested_by,
+        resolved_by,
+        revision,
+        created_at_ms,
+        resolved_at_ms
+    )
+}
+pub(super) fn delivery_record(row: SqliteRow) -> ControlResult<DeliveryRow> {
+    record!(
+        row,
+        DeliveryRow,
+        id,
+        project_id,
+        run_id,
+        work_item_id,
+        candidate_epoch,
+        candidate_sha,
+        target_ref,
+        expected_target_sha,
+        mode,
+        state,
+        authorized_by,
+        confirmed_by,
+        external_ref,
+        observed_sha,
+        reason,
+        revision,
+        created_at_ms,
+        updated_at_ms,
+        ended_at_ms
+    )
+}
+pub(super) fn internal_storage_encoding() -> ControlError {
+    ControlError {
+        code: ErrorCode::InternalError,
+        message: "Encoding frozen stage matrix failed.".into(),
+        retryable: false,
+        details: Default::default(),
+    }
+}
+pub(super) fn work_record(row: SqliteRow) -> ControlResult<WorkRow> {
+    record!(
+        row,
+        WorkRow,
+        id,
+        project_id,
+        run_id,
+        plan_key,
+        role,
+        title,
+        instructions,
+        criterion_ids_json,
+        allowed_paths_json,
+        required_capabilities_json,
+        phase_required_capabilities_json,
+        resource_keys_json,
+        priority,
+        phase,
+        state,
+        block_reason,
+        paused_from,
+        candidate_epoch,
+        candidate_sha,
+        fence_seq,
+        revision,
+        available_at_ms,
+        created_at_ms
+    )
+}
+pub(super) fn execution_record(row: SqliteRow) -> ControlResult<ExecutionRow> {
+    record!(
+        row,
+        ExecutionRow,
+        id,
+        project_id,
+        work_item_id,
+        phase,
+        attempt_no,
+        fence,
+        principal_id,
+        engine,
+        model_label,
+        state,
+        lease_duration_ms,
+        leased_at_ms,
+        lease_expires_at_ms,
+        hard_deadline_ms,
+        heartbeat_seq,
+        last_heartbeat_at_ms,
+        candidate_epoch,
+        candidate_sha,
+        work_ref,
+        external_ref,
+        outcome_code,
+        summary,
+        ended_at_ms,
+        reconciliation_state
+    )
+}
+pub(super) fn evidence_record(row: SqliteRow) -> ControlResult<EvidenceRow> {
+    record!(
+        row,
+        EvidenceRow,
+        id,
+        project_id,
+        work_item_id,
+        execution_id,
+        candidate_epoch,
+        candidate_sha,
+        kind,
+        source,
+        check_key,
+        external_ref,
+        uri,
+        sha256,
+        conclusion,
+        metadata_json,
+        verification,
+        source_check_ref,
+        provider_subject,
+        provider_revision,
+        verified_by,
+        verified_at_ms,
+        created_by,
+        created_at_ms
+    )
+}
+pub(super) fn finding_record(row: SqliteRow) -> ControlResult<FindingRow> {
+    record!(
+        row,
+        FindingRow,
+        id,
+        project_id,
+        work_item_id,
+        origin_review_id,
+        origin_epoch,
+        severity,
+        fingerprint,
+        location,
+        description,
+        reproduction,
+        status,
+        resolution_review_id,
+        resolution_sha,
+        created_at_ms,
+        resolved_at_ms
+    )
+}
+pub(super) fn receipt_row(row: SqliteRow) -> ControlResult<ReceiptRow> {
+    record!(
+        row,
+        ReceiptRow,
+        principal_id,
+        scope_key,
+        project_id,
+        tool_name,
+        idempotency_key,
+        request_sha256,
+        result_json,
+        created_at_ms
+    )
+}

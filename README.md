@@ -1,15 +1,37 @@
 # Co-Partner
 
-AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
+AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / review / test loops, optionally separating review and test identities, independent of a particular AI harness.
 
-> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
+> Local v1 candidate: native SQLite + 42 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
 
 ## 接入与管理（访问密钥版）
 
 管理员打开「连接与凭据 → 新建接入邀请」，选择已存在的代理、设置权限上限，复制一次性邀请链接。接收人在链接中登记客户端名称，安全保存一次性显示的密钥。Muse、Dot 等客户端只需填入 **Streamable HTTP 地址** 和 **Bearer Access Key**。不需要回调、客户端密钥交换或登录代理；人类账号照常通过网页登录。
 
 - [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
-- 本候选尚未正式切换；原有机器客户端需要新邀请，原凭证不会迁移。独立 Web 会话和业务数据必须保留。
+- 历史 OAuth→Access Key 切换需要客户端重新邀请；已接入 Access Key 的现役客户端不因本次 AI-native 流程调整而重新登记。独立 Web 会话、凭据及业务数据保留。
+
+## Version 0.1.8 — 2026-12-28 · 真实外部结案候选（文档里程碑）
+
+- 增加一个 OWNER 显式 co_partner_requirement_close_external：外部真实完成或被替代，区别于平台 DONE；只接受 DRAFT 或完全未执行 READY 双CAS。
+- 0019独立不可变结案表保留具体需求版本、Owner、真实记录时间、可选外部发生时间、理由和证据指针。旧Run排队计划真实取消，不创建虚假执行/Review/Test/交付。Web详情与看板/统计及MCP查询同步，原16只读工具不变。
+- [真实外部完成与替代结案决策及回退](docs/feat/requirement-external-closure/20261228/decision.zh-CN.md)。旧版本运行库需先备份，新SQLx迁移不可由旧二进制直接解释；未正式发布。
+
+## Version 0.1.7 — 2026-12-28 · AI-native 统一 Agent 流程候选（文档里程碑）
+
+沿用 README 的候选里程碑编号；当前 Cargo 软件包版本仍为 0.1.3，未在本次变更中正式发布新软件包版本。
+
+- 用户在平台外进行需求分析，确认后冻结可执行需求；默认 `DEVELOP → REVIEW → VALIDATE（Test）→ DELIVER`，同一获得项目授权的真实 Agent 可分别领取开发、Review、Test，无需三个角色或换模型。
+- 默认 1 位批准者，不强制独立 Review/Test；可以显式启用独立 Review、独立 Test 或多位不同批准者。可信 Git、证据权威核验、租约、项目成员和 OWNER 交付授权保持，不以自述或角色名称代替真实证据。
+- 已冻结的旧工作流保留顺序和门禁；仅在满足实际候选、执行状态、双版本 CAS 等条件并经 OWNER 明确同意时迁移；不批量改写历史、不丢弃实际证据、不自动启动领取或交付。
+- 混合阶段 DAG 的列表/看板/状态分面和阶段串按每个 Run 的冻结工作流排序；当前策略更新不会改变旧 Run 的显示顺序。追加回归及原 10k WSS 性能实测通过（热筛选 P95 48.5ms、提交可见 P95 62.2ms、HWM 153500 KiB）。
+- [当前流程、MCP 客户端与迁移契约](docs/feat/ai-native-unified-agent/20261228/workflow.zh-CN.md)；旧文档中的强制独立与先验证后审查仅描述原流程，不是新建项目默认。云端候选真实端到端门禁已通过：Rust 75 项、Python 16 项、MCP/原流程及五个 AI-native 场景、实际 Release HTTP/WS 与 Chromium；10k 行热筛选 P95 48.2ms、提交到可见 P95 49.6ms，服务 HWM 175304 KiB（未改变原预算）。远端 CI、现役数据快照与正式部署仍需验证。
+
+## Version 0.1.6 — 2026-12-28 · Rust 业务分层候选
+
+- 后端合为一个 Cargo 包和一个对外程序。按业务拆分入口、用例、领域和事务接口，保留独立的外部系统适配层。
+- 工作项与审核列表批量读取当前页事实。人工审核从工作台入口移到用例层，领取重放时重读当前租约。
+- [架构检查](scripts/architecture_gate.py)在默认构建和资格测试配置下隔离编译真实组件。[决策记录](docs/refactor/rust-business-architecture/20261227/rust-modules.md)说明边界、回归范围和限制。
 
 ## Version 0.1.5 — 2026-12-27 · 密钥状态同步修复候选
 
@@ -43,7 +65,7 @@ Svelte 5 + TypeScript 的独立只读工作台：需求列表/看板、项目、
 独立前端构建目录：`frontend-svelte/`。唯一正式构建命令：`npm ci && npm run build`（Node 24）；生成 `build/`。唯一集成运行入口仍是仓库根构建的 Rust 二进制，不需要启动 Node 或前端开发服务器：
 
 ```sh
-cargo build --locked --release -p co-partner-bootstrap
+cargo build --locked --release -p co-partner
 # 在原有可信 HTTPS 反代、静态访问密钥、loopback 等 serve-http 配置下：
 CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partner serve-http /absolute/private/control.db
 ```
@@ -118,9 +140,15 @@ CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partn
 controller / schedule / listener -> service -> domain -> repository / manager
 ```
 
-Rust workspace, shared data-only contracts, independent layer crates. All application calls must follow the adjacent-layer direction; no sibling business calls or skipped layers. See [AGENTS.md](AGENTS.md) and the [implementation instruction](docs/feat/sdlc-loop-foundation/20261223/implementation-instructions.md).
+One Rust package builds the `co-partner` executable. [Bootstrap](src/bootstrap.rs) wires typed components. [Controllers](src/controller) adapt MCP, HTTP and scheduled work. [Services](src/service) coordinate use cases across independent [domains](src/domain). Domains use [repositories](src/repository) for persistence and [managers](src/manager) for external systems. Only [data contracts](src/contracts) are shared across layers.
+
+See [AGENTS.md](AGENTS.md) for mandatory dependency rules and the [architecture decision](docs/refactor/rust-business-architecture/20261227/rust-modules.md) for the compiler checks and an end-to-end review example.
 
 ## Detailed design
+
+- [AI-native current workflow and client contract](docs/feat/ai-native-unified-agent/20261228/workflow.zh-CN.md) (takes precedence for workflow and role semantics)
+
+The following foundation designs describe the original implementation and remain reference material; for phase order, identity separation and policy migration use the current contract above.
 
 - [Complete MCP API v1](docs/feat/sdlc-loop-foundation/20261223/mcp-api-design.md)
 - [SQLite data model v1](docs/feat/sdlc-loop-foundation/20261223/data-model-design.md)
@@ -138,8 +166,8 @@ From the repository root, with Rust stable and Python 3.11+:
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/architecture_gate.py
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 python3 scripts/data_dictionary.py --check
 ```
 
