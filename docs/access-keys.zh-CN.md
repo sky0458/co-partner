@@ -37,3 +37,18 @@
 已登记的 Access Key 与 Web JWT 不因工作流或外部结案升级而轮换、注销或重新登记。Mac 小O手动 helper v4 固定了三套明确的服务端形状：现役 dac4784（41/16）、核心 c355904（41/16，策略更新增加可选 migrate_run）、外部结案（42/16，Owner 专属新增 co_partner_requirement_close_external）。它仍仅授权原有 41 种客户端操作（16 只读、25 手动写）；精确发现新工具但不允许普通 Agent 本地 plan/read/apply 调用它。verify 的 tools 仍是41个受支持接口，在42服务上额外报告 server_tools 和 owner_only_tools。未知/变更的工具名、权限标记、输入字段与必填项仍拒绝发现；旧服务未公布新可选字段时拒绝提交该意图。外部结案通过真实人类项目 Owner 的管理入口完成，不伪造身份。
 
 正式部署顺序：先隔离Mac真实Swift/TLS三套协议验收；按现有安装的同一公开 issuer/client profile 编译候选，Keychain命名空间与已保存条目完全不变。仅在授权部署时原位替换 helper 并验证旧实际服务仍可读/写，再按明确批准的备份和迁移方案升级核心或外部结案服务，验证相应精确协议及现有项目。失败不得自动重新登记、删除Keychain项或降级白名单。普通 Muse MCP 客户端继续使用原 Bearer Access Key，重新发现 catalog 可见服务端42接口，但 Owner-only 由服务端实际角色门禁拒绝，原41行为保留。
+
+## Mac helper 手动写入：私有结果目录
+
+手动 `apply` 仍必须提交与 `plan` 完全相同的原始请求字节、未过期的意图摘要、批准引用以及原幂等键。结果文件必须**尚不存在**，其父目录应是当前用户拥有的本地 0700 私有目录，且无扩展 ACL。推荐直接使用系统 `mktemp -d`，不需要手工解析符号链接：
+
+```sh
+result_dir="$(mktemp -d /tmp/copartner-result.XXXXXX)"
+# 如果希望使用系统 per-user TMPDIR，亦可使用 result_dir="$(mktemp -d)"。
+# 继续使用已经审批的 --intent、--approval-ref 和完全相同的标准输入；
+# 仅将 --result 的值设为 "$result_dir/result.json"。
+```
+
+允许 macOS 固定的根级 `/tmp` 与 `/private/tmp`、`/var` 与 `/private/var` 两组等价拼写。helper 对字面系统别名核验 root 所有权、固定目标与 inode，再从固定根逐组件用 `O_NOFOLLOW` 打开物理目录；`/private/tmp` 是 root-owned 1777 sticky 共享锚点，不允许直接写结果。不是一般的 realpath 或任意符号链接支持；嵌套符号链接、非私有目录、已存在文件或链接、换 inode、扩展 ACL/硬链接均拒绝。提交前与原子无覆盖发布前均重新核验路径和保留项，结果只保存到已校验的 0600 文件，不进入 stdout/日志。
+
+本地路径错误额外输出固定安全码，如 `RESULT_PARENT_NOT_PRIVATE`（请使用新 0700 私有目录）、`RESULT_PARENT_PATH_UNSAFE`（普通符号链接或目录不安全）、`RESULT_TARGET_UNAVAILABLE`（目标不为空或不可确认）、`RESULT_RESERVATION_CHANGED`（路径或私有保留项在过程中发生变化）。其他固定码区分路径形状、系统锚点、保留/存储/发布错误。错误不会回显提交路径、请求字节、凭据或结果正文；仍以 `Rejected before mutation` 和 `Write outcome unconfirmed` 两类阶段提示区分是否已发出业务调用。若已发出调用，先查真实项目/审计；如需人工重试，保持审批绑定、原请求字节与原幂等键，使用新的私有空目标，切勿自动重试或另造幂等键。此修复不改变 41/16 客户端、42 Owner-only 服务端发现、Access Key、原用户 profile/Keychain 命名空间或后端部署。

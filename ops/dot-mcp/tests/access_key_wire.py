@@ -1,5 +1,5 @@
 """Local HTTPS wire test: compile-time transient CA and synthetic credential provider only; no user Keychain, trust changes, or production network."""
-import pty, select, time, uuid, errno, base64, contextlib, copy, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading
+import pty, select, time, uuid, errno, base64, contextlib, copy, http.server, json, os, secrets, shutil, ssl, subprocess, sys, tempfile, threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from build import generate,profile,SNAP,OWNER_EXTENSION
@@ -10,12 +10,25 @@ def run(*args):
 def main():
     with tempfile.TemporaryDirectory(prefix='copartner-fixture-') as td,contextlib.ExitStack() as stack:
         root=Path(td).resolve()
+        assert sys.platform=='darwin', 'Real macOS fixture required'
+        def disposable_dir(template):
+            alias=Path(run('mktemp','-d',template).decode().strip())
+            stack.callback(shutil.rmtree, alias)
+            assert alias.is_dir() and alias.stat().st_mode & 0o777==0o700
+            return alias
+        # Actual shell mktemp semantics and the native per-user temporary directory.
+        native_path=Path(run('getconf','DARWIN_USER_TEMP_DIR').decode().strip())
+        var_probe=disposable_dir(native_path/'copartner-var.XXXXXX').resolve()
+        tmp_alias=disposable_dir('/tmp/copartner-path.XXXXXX')
+        tmp_root=tmp_alias.resolve()
+        assert str(var_probe).startswith('/private/var/') and str(tmp_alias).startswith('/tmp/') and str(tmp_root).startswith('/private/tmp/')
         extended_tools=json.loads(SNAP.read_text())
         core_tools=[copy.deepcopy(t) for t in extended_tools if t['name']!=OWNER_EXTENSION]
         legacy_tools=copy.deepcopy(core_tools)
         next(t for t in legacy_tools if t['name']=='co_partner_project_policy_update')['inputSchema']['properties'].pop('migrate_run')
         tools=legacy_tools
         raw='cpk_'+secrets.token_urlsafe(32);calls=[];tickets={};validkeys={};swift=Path(__file__).resolve().parents[1]
+        effects={};on_list=None;on_write=None
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args):pass
             def send(self,status,data):
@@ -34,11 +47,21 @@ def main():
                 m=json.loads(self.rfile.read(int(self.headers['Content-Length'])));op=m['method'];calls.append(op)
                 if op=='notifications/initialized':return self.send(202,None)
                 if op=='initialize': result={'protocolVersion':'2025-11-25','serverInfo':{'name':'co-partner','version':'fixture'},'capabilities':{}}
-                elif op=='tools/list':result={'tools':tools}
+                elif op=='tools/list':
+                    if on_list:on_list()
+                    result={'tools':tools}
                 elif op=='tools/call':
                     tool=m['params']['name'];calls.append(tool)
                     if tool=='co_partner_project_list': value={'items':[{'id':'fixture-project'}]}
-                    elif tool=='co_partner_requirement_create':value={'id':'fixture-result'}
+                    elif tool=='co_partner_requirement_create':
+                        a=m['params']['arguments'];idem=a['idempotency_key']
+                        # A synthetic idempotent service: distinguish network attempts
+                        # from durable effects; the same approved intent may re-query
+                        # after uncertainty, but cannot create a second effect.
+                        if idem not in effects:effects[idem]=(a,{'id':str(uuid.uuid4())})
+                        assert effects[idem][0]==a
+                        value=effects[idem][1]
+                        if on_write:on_write()
                     else:return self.send(403,None)
                     result={'isError':False,'structuredContent':{'ok':True,'result':value},'content':[]}
                 else:return self.send(400,None)
@@ -62,7 +85,10 @@ def main():
         with binding.open('a') as f:
             f.write('let fixtureCA = "'+base64.b64encode(run('openssl','x509','-in',ca,'-outform','DER')).decode()+'"'+chr(10))
             f.write('let fixtureBox = '+json.dumps(str(root/'isolated-fixture-store.json'))+chr(10))
-        exe=root/'fixture';run('swiftc','-parse-as-library',binding,swift/'Transport.swift',swift/'Main.swift',swift/'CallIntent.swift',swift/'tests/FixtureTrust.swift',swift/'tests/FixtureStore.swift','-o',exe)
+        shared=[binding,swift/'Transport.swift',swift/'Discovery.swift',swift/'CallIntent.swift',swift/'tests/FixtureTrust.swift',swift/'tests/FixtureStore.swift']
+        probe=root/'path-probe';run('swiftc','-parse-as-library',*shared,swift/'tests/PathProbe.swift','-o',probe)
+        print(run(probe,var_probe,tmp_root).decode().strip(),flush=True)
+        exe=root/'fixture';run('swiftc','-parse-as-library',*shared,swift/'Main.swift','-o',exe)
         def ticket(mode):
             i=str(uuid.uuid4());k='cpk_'+secrets.token_urlsafe(32);t='cpi_'+secrets.token_urlsafe(32);tickets[t]=(i,k,mode)
             return i,origin+'/connect#invite='+t
@@ -103,10 +129,17 @@ def main():
                 os.close(master)
         def en(cmd,confirm,link,ok=True):
             tty(cmd,[('并回车：',confirm),('不回显）：',link)],ok)
-        def cli(args,data=b'',ok=True):
+        def cli(args,data=b'',ok=True,code=None,attempted=None):
             p=subprocess.run([exe]+args,input=data,capture_output=True,timeout=25)
             assert (p.returncode==0)==ok,(args[0],p.stderr.decode()[:250])
-            assert raw.encode() not in p.stdout+p.stderr
+            assert all(k.encode() not in p.stdout+p.stderr for k in [raw,*validkeys])
+            if code:
+                assert ('Private result rejected: '+code+'.').encode() in p.stderr,p.stderr[:250]
+                assert not p.stdout and str(args[-1]).encode() not in p.stderr
+            if attempted is not None:
+                assert (b'Write outcome unconfirmed.' in p.stderr)==attempted,p.stderr[:250]
+                assert (b'Rejected before mutation.' in p.stderr)==(not attempted),p.stderr[:250]
+                if attempted:assert b'keep identical idempotency key. No automatic retry.' in p.stderr
             return json.loads(p.stdout) if ok else None
         ident,link=ticket('ok')
         tty('enroll',[('并回车：','NOT_REGISTER')],False);assert not calls
@@ -164,10 +197,67 @@ def main():
         cli(['replace-key'],ok=False)
         inp=json.dumps({'name':'co_partner_requirement_create','arguments':{'project_id':'00000000-0000-4000-8000-000000000001','idempotency_key':'fixture-idempotent-001','title':'Fixture','body_markdown':'Fixture','acceptance_criteria':[{'id':'a','text':'fixture'}]}}).encode()
         count=len(calls);cli(['read'],inp,False);plan=cli(['plan'],inp);assert not plan['submitted'] and len(calls)==count
-        args=['apply','--intent',plan['intent_sha256'],str(plan['expires_unix']),'--approval-ref','fixture-case','--result',str(root/'result')]
-        cli(args,inp+b' ',False);assert len(calls)==count
+        args=['apply','--intent',plan['intent_sha256'],str(plan['expires_unix']),'--approval-ref','fixture-case','--result',str(tmp_alias/'wire-result')]
+        cli(args,inp+b' ',False,attempted=False);assert len(calls)==count
+        assert not effects
+        # Invalid destinations are rejected before even discovery/credentials on
+        # the wire. The literal Mac /tmp alias must work without path rewriting.
+        bad_parent=tmp_root/'wire-mode';bad_parent.mkdir(mode=0o700);bad_parent.chmod(0o755)
+        symlink=tmp_root/'wire-link';symlink.symlink_to(var_probe,target_is_directory=True)
+        occupied=tmp_root/'wire-existing';occupied.write_bytes(b'untouched')
+        dangling=tmp_root/'wire-dangling';dangling.symlink_to(var_probe/'nonexistent')
+        for path,code in [
+            ('relative/out','RESULT_PATH_INVALID'),
+            (str(tmp_alias)+'/../escape','RESULT_PATH_INVALID'),
+            ('/tmp/copartner-shared-'+uuid.uuid4().hex,'RESULT_PARENT_NOT_PRIVATE'),
+            (str(tmp_root/'wire-mode'/'no'),'RESULT_PARENT_NOT_PRIVATE'),
+            (str(tmp_alias/'wire-link'/'no'),'RESULT_PARENT_PATH_UNSAFE'),
+            (str(occupied),'RESULT_TARGET_UNAVAILABLE'),
+            (str(dangling),'RESULT_TARGET_UNAVAILABLE'),
+        ]:
+            cli(args[:-1]+[path],inp,False,code,False)
+            assert len(calls)==count and not effects
+        assert occupied.read_bytes()==b'untouched' and not (var_probe/'no').exists()
         result=cli(args,inp);assert result['result_saved'] and calls[-1]=='co_partner_requirement_create'
-        assert (root/'result').stat().st_mode & 0o777==0o600
+        output=tmp_root/'wire-result';assert output.stat().st_mode & 0o777==0o600
+        assert json.loads(output.read_bytes())=={'ok':True,'result':effects['fixture-idempotent-001'][1]}
+        assert 'result' not in result and len(effects)==1
+        before=len(calls);cli(args,inp,False,'RESULT_TARGET_UNAVAILABLE',False)
+        assert len(calls)==before and len(effects)==1
+        # Explicit manual replay via the physical spelling retains the approval
+        # bytes and idempotency key; there is still only one durable effect.
+        replay=tmp_root/'wire-replay'
+        assert cli(args[:-1]+[str(replay)],inp)['result_saved']
+        assert replay.read_bytes()==output.read_bytes() and replay.stat().st_mode & 0o777==0o600 and len(effects)==1
+        # Rename the private directory during tools/list, after reservation but
+        # before mutation. A fresh still-private directory is NOT the approved inode.
+        race=tmp_root/'wire-race';moved=tmp_root/'wire-race-moved';race.mkdir(mode=0o700)
+        def replace_parent():
+            race.rename(moved);race.mkdir(mode=0o700)
+        on_list=replace_parent;before=len(calls)
+        cli(args[:-1]+[str(tmp_alias/'wire-race'/'out')],inp,False,'RESULT_RESERVATION_CHANGED',False)
+        on_list=None
+        assert 'tools/call' not in calls[before:] and len(effects)==1
+        assert not (race/'out').exists() and not (moved/'out').exists()
+        # A receipt pathname conflict after the service has committed must not
+        # clobber the conflicting entry or claim the mutation was never sent.
+        altered=json.loads(inp);altered['arguments']['idempotency_key']='fixture-idempotent-post-rpc'
+        post=json.dumps(altered).encode();post_plan=cli(['plan'],post)
+        post_target=tmp_root/'post-conflict'
+        post_args=['apply','--intent',post_plan['intent_sha256'],str(post_plan['expires_unix']),'--approval-ref','fixture-post-rpc','--result',str(tmp_alias/'post-conflict')]
+        on_write=lambda:post_target.write_bytes(b'preserve-conflict')
+        cli(post_args,post,False,'RESULT_RESERVATION_CHANGED',True)
+        on_write=None
+        assert post_target.read_bytes()==b'preserve-conflict' and len(effects)==2
+        post_replay=tmp_root/'post-replay'
+        assert cli(post_args[:-1]+[str(post_replay)],post)['result_saved']
+        assert json.loads(post_replay.read_bytes())['result']==effects['fixture-idempotent-post-rpc'][1] and len(effects)==2
+        # The usual per-user temporary Directory still works for the same exact
+        # original request without changing credentials or approval bytes.
+        standard=var_probe/'wire-standard'
+        assert cli(args[:-1]+[str(standard).removeprefix('/private')],inp)['result_saved']
+        assert standard.read_bytes()==output.read_bytes() and len(effects)==2
+        print('PASS: real /tmp/canonical/TMPDIR apply, explicit byte-bound idempotent replay, private no-clobber and before/after-RPC diagnostics',flush=True)
         assert 'unexpected GET' not in calls
         newid,newlink=ticket('ok')
         en('re-enroll','REPLACE '+ident,newlink); assert cli(['verify'])['registered_client_id']==newid
