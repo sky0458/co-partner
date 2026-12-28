@@ -11,6 +11,12 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 - [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
 - 本候选尚未正式切换；原有机器客户端需要新邀请，原凭证不会迁移。独立 Web 会话和业务数据必须保留。
 
+## Version 0.1.6 — 2026-12-28 · Rust 业务分层候选
+
+- 后端合为一个 Cargo 包和一个对外程序。按业务拆分入口、用例、领域和事务接口，保留独立的外部系统适配层。
+- 工作项与审核列表批量读取当前页事实。人工审核从工作台入口移到用例层，领取重放时重读当前租约。
+- [架构检查](scripts/architecture_gate.py)在默认构建和资格测试配置下隔离编译真实组件。[决策记录](docs/refactor/rust-business-architecture/20261227/rust-modules.md)说明边界、回归范围和限制。
+
 ## Version 0.1.5 — 2026-12-27 · 密钥状态同步修复候选
 
 - 密钥签发、轮换、废弃、删除及停用客户端后，立即通过现有 WebSocket 重新同步对应视图；不再展示过时密钥操作。一次性密钥回执独立显示，不依赖网络同步完成。测试覆盖主动延迟旧消息及新快照，不放宽后台认证门禁。
@@ -43,7 +49,7 @@ Svelte 5 + TypeScript 的独立只读工作台：需求列表/看板、项目、
 独立前端构建目录：`frontend-svelte/`。唯一正式构建命令：`npm ci && npm run build`（Node 24）；生成 `build/`。唯一集成运行入口仍是仓库根构建的 Rust 二进制，不需要启动 Node 或前端开发服务器：
 
 ```sh
-cargo build --locked --release -p co-partner-bootstrap
+cargo build --locked --release -p co-partner
 # 在原有可信 HTTPS 反代、静态访问密钥、loopback 等 serve-http 配置下：
 CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partner serve-http /absolute/private/control.db
 ```
@@ -118,7 +124,9 @@ CO_PARTNER_WORKBENCH_ASSETS="$PWD/frontend-svelte/build" target/release/co-partn
 controller / schedule / listener -> service -> domain -> repository / manager
 ```
 
-Rust workspace, shared data-only contracts, independent layer crates. All application calls must follow the adjacent-layer direction; no sibling business calls or skipped layers. See [AGENTS.md](AGENTS.md) and the [implementation instruction](docs/feat/sdlc-loop-foundation/20261223/implementation-instructions.md).
+One Rust package builds the `co-partner` executable. [Bootstrap](src/bootstrap.rs) wires typed components. [Controllers](src/controller) adapt MCP, HTTP and scheduled work. [Services](src/service) coordinate use cases across independent [domains](src/domain). Domains use [repositories](src/repository) for persistence and [managers](src/manager) for external systems. Only [data contracts](src/contracts) are shared across layers.
+
+See [AGENTS.md](AGENTS.md) for mandatory dependency rules and the [architecture decision](docs/refactor/rust-business-architecture/20261227/rust-modules.md) for the compiler checks and an end-to-end review example.
 
 ## Detailed design
 
@@ -138,8 +146,8 @@ From the repository root, with Rust stable and Python 3.11+:
 python3 -m unittest discover -s scripts -p 'test_*.py'
 python3 scripts/architecture_gate.py
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 python3 scripts/data_dictionary.py --check
 ```
 

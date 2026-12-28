@@ -12,7 +12,7 @@ jobs:
         with: {node-version: '24', cache: npm, cache-dependency-path: frontend-svelte/package-lock.json}
       - name: Build this exact candidate and static assets
         run: |
-          cargo build --locked -p co-partner-bootstrap
+          cargo build --locked -p co-partner
           cd frontend-svelte
           npm ci
           npm run build
@@ -31,8 +31,10 @@ jobs:
           python3 scripts/mcp_http_smoke.py target/debug/co-partner
       - name: Historical stdio fixture transport only, isolated from production build
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/fixture" cargo build --locked -p co-partner-bootstrap --features qualification-fixtures
-          cargo test --locked -p co-partner-domain --test durable_requirement scoped_multi_repository_claims_create_isolated_worktrees_and_conservatively_retire -- --exact
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fixture" cargo build --locked -p co-partner --features qualification-fixtures
+          scenario=workspace::scoped_multi_repository_claims_create_isolated_worktrees_and_conservatively_retire
+          cargo test --locked -p co-partner --test durable_requirement -- --list | grep -Fx "$scenario: test"
+          cargo test --locked -p co-partner --test durable_requirement "$scenario" -- --exact
           python3 scripts/mcp_stdio_smoke.py "$RUNNER_TEMP/fixture/debug/co-partner" --human-browser
           python3 scripts/mcp_stdio_smoke.py "$RUNNER_TEMP/fixture/debug/co-partner" --delivery-caps
           python3 scripts/mcp_concurrent_reaper.py "$RUNNER_TEMP/fixture/debug/co-partner"

@@ -228,82 +228,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "co-partner-bootstrap"
-version = "0.1.3"
-dependencies = [
- "co-partner-domain",
- "co-partner-entry",
- "co-partner-infrastructure",
- "co-partner-service",
- "tokio",
-]
-
-[[package]]
-name = "co-partner-contracts"
-version = "0.1.3"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "co-partner-domain"
-version = "0.1.3"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "co-partner-contracts",
- "co-partner-infrastructure",
- "hex",
- "hmac",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "co-partner-entry"
-version = "0.1.3"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "co-partner-contracts",
- "co-partner-service",
- "rmcp",
- "rpassword",
- "rustix",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "url",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "co-partner-infrastructure"
+name = "co-partner"
 version = "0.1.3"
 dependencies = [
  "argon2",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
- "co-partner-contracts",
  "getrandom 0.4.4",
  "hex",
+ "hmac",
  "jsonwebtoken",
  "reqwest",
+ "rmcp",
+ "rpassword",
  "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -311,18 +252,10 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tower",
  "url",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "co-partner-service"
-version = "0.1.3"
-dependencies = [
- "co-partner-contracts",
- "co-partner-domain",
- "serde_json",
 ]
 
 [[package]]
