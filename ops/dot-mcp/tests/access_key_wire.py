@@ -85,7 +85,7 @@ def main():
         with binding.open('a') as f:
             f.write('let fixtureCA = "'+base64.b64encode(run('openssl','x509','-in',ca,'-outform','DER')).decode()+'"'+chr(10))
             f.write('let fixtureBox = '+json.dumps(str(root/'isolated-fixture-store.json'))+chr(10))
-        shared=[binding,swift/'Transport.swift',swift/'CallIntent.swift',swift/'tests/FixtureTrust.swift',swift/'tests/FixtureStore.swift']
+        shared=[binding,swift/'Transport.swift',swift/'Discovery.swift',swift/'CallIntent.swift',swift/'tests/FixtureTrust.swift',swift/'tests/FixtureStore.swift']
         probe=root/'path-probe';run('swiftc','-parse-as-library',*shared,swift/'tests/PathProbe.swift','-o',probe)
         print(run(probe,var_probe,tmp_root).decode().strip(),flush=True)
         exe=root/'fixture';run('swiftc','-parse-as-library',*shared,swift/'Main.swift','-o',exe)

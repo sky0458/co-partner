@@ -2,15 +2,21 @@
 import Foundation
 import Darwin
 
-private enum ProbeError: Error { case unexpectedSuccess, invariant, wrongCode }
-private func denied(_ expected: PrivateResultFailure, _ test: () throws -> Void) throws {
+private enum ProbeError: Error {
+    case unexpectedSuccess(UInt)
+    case invariant(UInt)
+    case wrongCode(UInt, PrivateResultFailure, PrivateResultFailure)
+}
+private func denied(_ expected: PrivateResultFailure, line: UInt = #line, _ test: () throws -> Void) throws {
     do { try test() } catch let reason as PrivateResultFailure {
-        guard reason == expected else { throw ProbeError.wrongCode }
+        guard reason == expected else { throw ProbeError.wrongCode(line, expected, reason) }
         return
     }
-    throw ProbeError.unexpectedSuccess
+    throw ProbeError.unexpectedSuccess(line)
 }
-private func require(_ condition: Bool) throws { if !condition { throw ProbeError.invariant } }
+private func require(_ condition: Bool, line: UInt = #line) throws {
+    if !condition { throw ProbeError.invariant(line) }
+}
 
 @main struct PathProbe {
     static func main() throws {
