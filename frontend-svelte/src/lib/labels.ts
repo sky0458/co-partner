@@ -62,6 +62,8 @@ export const REQ_STATUS_LABEL: Record<string, string> = {
   CANCELLING: "取消中",
   CANCELLED: "已取消",
   DONE: "已完成",
+  EXTERNAL_COMPLETED: "外部完成",
+  SUPERSEDED: "已被替代",
   ATTENTION: "需要关注",
 };
 
@@ -235,6 +237,10 @@ export function reqBadgeTone(status: string): string {
       return "warn";
     case "DONE":
       return "ok";
+    case "EXTERNAL_COMPLETED":
+      return "info";
+    case "SUPERSEDED":
+      return "warn";
     default:
       return "";
   }

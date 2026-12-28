@@ -4,16 +4,17 @@ WITH permitted AS (
  SELECT r.id,r.project_id,p.name AS project,p.slug AS project_slug,v.title,v.priority,r.head_version,r.revision,r.updated_at_ms,r.archived_at_ms IS NOT NULL AS archived,
  run.id AS run_id,run.revision AS run_revision,run.state AS run_state,
  json_type(fp.policy_json,'$.workflow') IS 'object' AS native_flow,
- run.id IS NOT NULL AND (
+ c.id IS NULL AND run.id IS NOT NULL AND (
   run.state='PAUSED'
   OR EXISTS(SELECT 1 FROM work_items wi WHERE wi.run_id=run.id AND wi.project_id=r.project_id AND (wi.state IN ('BLOCKED','NEEDS_INPUT','PAUSED','RETRY_WAIT') OR wi.block_reason IS NOT NULL))
   OR EXISTS(SELECT 1 FROM decisions d WHERE d.run_id=run.id AND d.project_id=r.project_id AND d.state='OPEN')
   OR EXISTS(SELECT 1 FROM executions e JOIN work_items wi ON wi.project_id=e.project_id AND wi.id=e.work_item_id WHERE wi.run_id=run.id AND e.project_id=r.project_id AND e.reconciliation_state='PENDING')
  ) AS attention,
- CASE WHEN run.id IS NULL THEN 'DRAFT' WHEN run.state='ACTIVE' AND NOT EXISTS(
+ CASE WHEN c.id IS NOT NULL THEN c.disposition WHEN run.id IS NULL THEN 'DRAFT' WHEN run.state='ACTIVE' AND NOT EXISTS(
   SELECT 1 FROM work_items wi JOIN executions e ON e.project_id=wi.project_id AND e.work_item_id=wi.id WHERE wi.run_id=run.id AND wi.project_id=r.project_id
  ) THEN 'READY' ELSE run.state END AS status,
  CASE
+  WHEN c.id IS NOT NULL THEN 'DONE'
   WHEN run.id IS NULL OR run.state='CANCELLED' THEN 'TODO'
   WHEN run.state='DONE' THEN 'DONE'
   ELSE coalesce((
@@ -33,6 +34,7 @@ WITH permitted AS (
  CROSS JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
  LEFT JOIN requirement_runs run ON run.id=(SELECT u.id FROM requirement_runs u WHERE u.project_id=r.project_id AND u.requirement_id=r.id AND u.requirement_version=r.head_version ORDER BY run_no DESC LIMIT 1)
  LEFT JOIN project_policies fp ON fp.project_id=run.project_id AND fp.version=run.policy_version
+ LEFT JOIN requirement_external_closures c ON (c.project_id,c.requirement_id,c.requirement_version)=(r.project_id,r.id,r.head_version)
  WHERE (?10 OR r.archived_at_ms IS NULL)
  AND (?3 IS NULL OR v.priority=?3)
  AND (?11 IS NULL OR (?11='HIGH' AND v.priority>=70) OR (?11='MEDIUM' AND v.priority>=40 AND v.priority<70) OR (?11='LOW' AND v.priority<40))

@@ -202,6 +202,8 @@ pub(super) fn derived(state: &str, has_execution: bool) -> ControlResult<Require
         "CANCELLING" => Ok(RequirementStatus::Cancelling),
         "CANCELLED" => Ok(RequirementStatus::Cancelled),
         "DONE" => Ok(RequirementStatus::Done),
+        "EXTERNAL_COMPLETED" => Ok(RequirementStatus::ExternalCompleted),
+        "SUPERSEDED" => Ok(RequirementStatus::Superseded),
         _ => Err(internal()),
     }
 }
@@ -258,10 +260,43 @@ pub(super) fn requirement_result(
     head_run: Option<&RunRow>,
     run: Option<&RunRow>,
 ) -> ControlResult<RequirementResult> {
-    let status = head_run
-        .map(|r| derived(&r.state, r.has_execution))
-        .transpose()?
-        .unwrap_or(RequirementStatus::Draft);
+    requirement_result_with_closure(row, head, selected, head_run, run, None, None)
+}
+pub(super) fn external_closure_dto(row: &ExternalClosureRow) -> ControlResult<ExternalClosure> {
+    Ok(ExternalClosure {
+        id: row.id.clone(),
+        project_id: row.project_id.clone(),
+        requirement_id: row.requirement_id.clone(),
+        requirement_version: row.requirement_version.to_string(),
+        disposition: match row.disposition.as_str() {
+            "EXTERNAL_COMPLETED" => ExternalClosureDisposition::ExternalCompleted,
+            "SUPERSEDED" => ExternalClosureDisposition::Superseded,
+            _ => return Err(internal()),
+        },
+        reason: row.reason.clone(),
+        evidence_refs: serde_json::from_str(&row.evidence_refs_json).map_err(|_| internal())?,
+        occurred_at: row.occurred_at_ms.map(dt).transpose()?,
+        recorded_at: dt(row.recorded_at_ms)?,
+        recorded_by: row.recorded_by.clone(),
+        cancelled_run_id: row.cancelled_run_id.clone(),
+    })
+}
+pub(super) fn requirement_result_with_closure(
+    row: &RequirementRow,
+    head: &VersionRow,
+    selected: &VersionRow,
+    head_run: Option<&RunRow>,
+    run: Option<&RunRow>,
+    head_status: Option<RequirementStatus>,
+    selected_closure: Option<&ExternalClosureRow>,
+) -> ControlResult<RequirementResult> {
+    let status = match head_status {
+        Some(status) => status,
+        None => head_run
+            .map(|r| derived(&r.state, r.has_execution))
+            .transpose()?
+            .unwrap_or(RequirementStatus::Draft),
+    };
     Ok(RequirementResult {
         requirement: Requirement {
             id: row.id.clone(),
@@ -290,6 +325,7 @@ pub(super) fn requirement_result(
             created_at: dt(selected.created_at_ms)?,
         },
         run: run.map(run_dto).transpose()?,
+        external_closure: selected_closure.map(external_closure_dto).transpose()?,
     })
 }
 pub(super) fn summary_dto(facts: SummaryFacts) -> ControlResult<StatusSummary> {

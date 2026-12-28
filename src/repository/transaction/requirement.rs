@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 const REQUIREMENT_UPDATED: &str = "MAX(r.updated_at_ms,COALESCE((SELECT MAX(MAX(x.updated_at_ms,COALESCE((SELECT MAX(w.updated_at_ms) FROM work_items w WHERE w.project_id=x.project_id AND w.run_id=x.id),0))) FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version),0))";
 const REQUIREMENT_COLUMNS: &str =
     "r.id,r.project_id,r.external_ref,r.head_version,r.revision,r.created_by,r.created_at_ms";
@@ -27,6 +28,18 @@ pub trait RequirementRepository: Send {
         after: &PagePosition,
         limit: i64,
     ) -> ControlResult<Vec<RunRow>>;
+    async fn external_closure(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        version: i64,
+    ) -> ControlResult<Option<ExternalClosureRow>>;
+    async fn insert_external_closure(&mut self, row: &ExternalClosureRow) -> ControlResult<()>;
+    async fn external_closure_dispositions(
+        &mut self,
+        project: &str,
+        items: &[RequirementRow],
+    ) -> ControlResult<BTreeMap<String, String>>;
     async fn requirement(
         &mut self,
         project: &str,
@@ -74,8 +87,10 @@ impl RequirementRepository for SqliteTransaction {
             crate::contracts::v1::RequirementStatus::Cancelling => "CANCELLING",
             crate::contracts::v1::RequirementStatus::Cancelled => "CANCELLED",
             crate::contracts::v1::RequirementStatus::Done => "DONE",
+            crate::contracts::v1::RequirementStatus::ExternalCompleted => "EXTERNAL_COMPLETED",
+            crate::contracts::v1::RequirementStatus::Superseded => "SUPERSEDED",
         });
-        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) WHERE r.project_id=? AND r.archived_at_ms IS NULL AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
+        sqlx::query(&format!("SELECT {REQUIREMENT_COLUMNS},{REQUIREMENT_UPDATED} AS updated_at_ms FROM requirements r JOIN requirement_versions v ON v.project_id=r.project_id AND v.requirement_id=r.id AND v.version=r.head_version LEFT JOIN requirement_runs rr ON rr.project_id=r.project_id AND rr.id=(SELECT x.id FROM requirement_runs x WHERE x.project_id=r.project_id AND x.requirement_id=r.id AND x.requirement_version=r.head_version ORDER BY x.run_no DESC LIMIT 1) LEFT JOIN requirement_external_closures c ON (c.project_id,c.requirement_id,c.requirement_version)=(r.project_id,r.id,r.head_version) WHERE r.project_id=? AND r.archived_at_ms IS NULL AND (? IS NULL OR r.external_ref=?) AND (? IS NULL OR v.priority=?) AND (? IS NULL OR {REQUIREMENT_UPDATED}>=?) AND (? IS NULL OR CASE WHEN c.id IS NOT NULL THEN c.disposition WHEN rr.id IS NULL THEN 'DRAFT' WHEN rr.state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=rr.project_id AND w.run_id=rr.id) THEN 'READY' ELSE rr.state END=?) AND (r.created_at_ms,r.id)>(?,?) ORDER BY r.created_at_ms,r.id LIMIT ?")).bind(&f.project_id).bind(&f.external_ref).bind(&f.external_ref).bind(f.priority.map(i64::from)).bind(f.priority.map(i64::from)).bind(updated_since).bind(updated_since).bind(status).bind(status).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(requirement_row).collect()
     }
     async fn versions_page(
         &mut self,
@@ -94,6 +109,44 @@ impl RequirementRepository for SqliteTransaction {
         limit: i64,
     ) -> ControlResult<Vec<RunRow>> {
         sqlx::query(&format!("{RUN_SELECT} WHERE r.project_id=? AND r.requirement_id=? AND r.run_no>? ORDER BY r.run_no LIMIT ?")).bind(project).bind(requirement).bind(after.time).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(run_row).collect()
+    }
+    async fn external_closure(
+        &mut self,
+        project: &str,
+        requirement: &str,
+        version: i64,
+    ) -> ControlResult<Option<ExternalClosureRow>> {
+        sqlx::query("SELECT * FROM requirement_external_closures WHERE project_id=? AND requirement_id=? AND requirement_version=?")
+            .bind(project).bind(requirement).bind(version).fetch_optional(&mut *self.tx).await.map_err(storage)?
+            .map(|row| record!(row, ExternalClosureRow, id, project_id, requirement_id, requirement_version, disposition, reason, evidence_refs_json, occurred_at_ms, recorded_at_ms, recorded_by, cancelled_run_id)).transpose()
+    }
+    async fn insert_external_closure(&mut self, row: &ExternalClosureRow) -> ControlResult<()> {
+        sqlx::query("INSERT INTO requirement_external_closures(id,project_id,requirement_id,requirement_version,disposition,reason,evidence_refs_json,occurred_at_ms,recorded_at_ms,recorded_by,cancelled_run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&row.id).bind(&row.project_id).bind(&row.requirement_id).bind(row.requirement_version)
+            .bind(&row.disposition).bind(&row.reason).bind(&row.evidence_refs_json).bind(row.occurred_at_ms)
+            .bind(row.recorded_at_ms).bind(&row.recorded_by).bind(&row.cancelled_run_id)
+            .execute(&mut *self.tx).await.map_err(storage)?;
+        Ok(())
+    }
+    async fn external_closure_dispositions(
+        &mut self,
+        project: &str,
+        items: &[RequirementRow],
+    ) -> ControlResult<BTreeMap<String, String>> {
+        if items.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let page = serde_json::to_string(
+            &items
+                .iter()
+                .filter(|r| r.project_id == project)
+                .map(|r| (&r.id, r.head_version))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| internal_storage_encoding())?;
+        let rows: Vec<(String,String)> = sqlx::query_as("SELECT c.requirement_id,c.disposition FROM json_each(?) j JOIN requirement_external_closures c ON c.project_id=? AND c.requirement_id=json_extract(j.value,'$[0]') AND c.requirement_version=json_extract(j.value,'$[1]')")
+            .bind(page).bind(project).fetch_all(&mut *self.tx).await.map_err(storage)?;
+        Ok(rows.into_iter().collect())
     }
     async fn requirement(
         &mut self,

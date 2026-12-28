@@ -1,0 +1,770 @@
+{
+  "co_partner_audit_list": {
+    "destructive": false,
+    "properties": [
+      "after_seq",
+      "aggregate_id",
+      "aggregate_type",
+      "cursor",
+      "limit",
+      "project_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_decision_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "limit",
+      "project_id",
+      "run_id",
+      "status",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_decision_resolve": {
+    "destructive": true,
+    "properties": [
+      "decision_id",
+      "expected_revision",
+      "free_text",
+      "idempotency_key",
+      "option_id",
+      "project_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "decision_id",
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason"
+    ]
+  },
+  "co_partner_delivery_confirm": {
+    "destructive": true,
+    "properties": [
+      "delivery_id",
+      "evidence_ids",
+      "expected_revision",
+      "external_ref",
+      "idempotency_key",
+      "observed_sha",
+      "outcome",
+      "project_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "delivery_id",
+      "evidence_ids",
+      "expected_revision",
+      "idempotency_key",
+      "outcome",
+      "project_id",
+      "reason"
+    ]
+  },
+  "co_partner_delivery_get": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "limit",
+      "project_id",
+      "run_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id",
+      "run_id"
+    ]
+  },
+  "co_partner_delivery_prepare": {
+    "destructive": true,
+    "properties": [
+      "candidate_sha",
+      "expected_revision",
+      "expected_target_sha",
+      "idempotency_key",
+      "mode",
+      "project_id",
+      "reason",
+      "run_id"
+    ],
+    "read": false,
+    "required": [
+      "candidate_sha",
+      "expected_revision",
+      "expected_target_sha",
+      "idempotency_key",
+      "mode",
+      "project_id",
+      "reason",
+      "run_id"
+    ]
+  },
+  "co_partner_evidence_add": {
+    "destructive": false,
+    "properties": [
+      "candidate_sha",
+      "check_key",
+      "conclusion",
+      "execution_id",
+      "external_ref",
+      "fence",
+      "idempotency_key",
+      "kind",
+      "metadata",
+      "project_id",
+      "sha256",
+      "source",
+      "uri"
+    ],
+    "read": false,
+    "required": [
+      "conclusion",
+      "execution_id",
+      "fence",
+      "idempotency_key",
+      "kind",
+      "project_id",
+      "source"
+    ]
+  },
+  "co_partner_evidence_attest": {
+    "destructive": true,
+    "properties": [
+      "candidate_epoch",
+      "candidate_sha",
+      "check_key",
+      "conclusion",
+      "execution_id",
+      "external_ref",
+      "idempotency_key",
+      "kind",
+      "project_id",
+      "reason",
+      "run_id",
+      "sha256",
+      "source",
+      "source_check_ref",
+      "uri",
+      "work_item_id"
+    ],
+    "read": false,
+    "required": [
+      "candidate_epoch",
+      "conclusion",
+      "idempotency_key",
+      "kind",
+      "project_id",
+      "reason",
+      "run_id",
+      "source",
+      "source_check_ref",
+      "work_item_id"
+    ]
+  },
+  "co_partner_evidence_list": {
+    "destructive": false,
+    "properties": [
+      "candidate_sha",
+      "cursor",
+      "execution_id",
+      "kind",
+      "limit",
+      "project_id",
+      "verification",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_evidence_verify": {
+    "destructive": true,
+    "properties": [
+      "evidence_id",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "source_check_ref",
+      "verification"
+    ],
+    "read": false,
+    "required": [
+      "evidence_id",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "source_check_ref",
+      "verification"
+    ]
+  },
+  "co_partner_execution_get": {
+    "destructive": false,
+    "properties": [
+      "execution_id",
+      "project_id"
+    ],
+    "read": true,
+    "required": [
+      "execution_id",
+      "project_id"
+    ]
+  },
+  "co_partner_execution_heartbeat": {
+    "destructive": false,
+    "properties": [
+      "execution_id",
+      "fence",
+      "heartbeat_seq",
+      "idempotency_key",
+      "progress_summary",
+      "project_id"
+    ],
+    "read": false,
+    "required": [
+      "execution_id",
+      "fence",
+      "heartbeat_seq",
+      "idempotency_key",
+      "project_id"
+    ]
+  },
+  "co_partner_execution_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "limit",
+      "phase",
+      "project_id",
+      "run_id",
+      "state",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_execution_reconcile": {
+    "destructive": true,
+    "properties": [
+      "evidence_ids",
+      "execution_id",
+      "idempotency_key",
+      "outcome",
+      "project_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "evidence_ids",
+      "execution_id",
+      "idempotency_key",
+      "outcome",
+      "project_id",
+      "reason"
+    ]
+  },
+  "co_partner_execution_report": {
+    "destructive": true,
+    "properties": [
+      "candidate_sha",
+      "decision_request",
+      "evidence_ids",
+      "execution_id",
+      "external_ref",
+      "failure_code",
+      "fence",
+      "idempotency_key",
+      "outcome",
+      "project_id",
+      "summary"
+    ],
+    "read": false,
+    "required": [
+      "execution_id",
+      "fence",
+      "idempotency_key",
+      "outcome",
+      "project_id",
+      "summary"
+    ]
+  },
+  "co_partner_executor_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "enabled",
+      "limit",
+      "phase",
+      "project_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_executor_register": {
+    "destructive": true,
+    "properties": [
+      "capabilities",
+      "enabled",
+      "engine",
+      "expected_revision",
+      "idempotency_key",
+      "model_label",
+      "principal_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "capabilities",
+      "enabled",
+      "engine",
+      "idempotency_key",
+      "principal_id",
+      "reason"
+    ]
+  },
+  "co_partner_finding_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "limit",
+      "project_id",
+      "severity",
+      "status",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_project_get": {
+    "destructive": false,
+    "properties": [
+      "project_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_project_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "enabled",
+      "limit"
+    ],
+    "read": true,
+    "required": []
+  },
+  "co_partner_project_member_set": {
+    "destructive": true,
+    "properties": [
+      "enabled",
+      "expected_revision",
+      "idempotency_key",
+      "principal_id",
+      "project_id",
+      "reason",
+      "roles"
+    ],
+    "read": false,
+    "required": [
+      "enabled",
+      "expected_revision",
+      "idempotency_key",
+      "principal_id",
+      "project_id",
+      "reason",
+      "roles"
+    ]
+  },
+  "co_partner_project_policy_update": {
+    "destructive": false,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "policy",
+      "project_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "policy",
+      "project_id",
+      "reason"
+    ]
+  },
+  "co_partner_project_register": {
+    "destructive": false,
+    "properties": [
+      "idempotency_key",
+      "name",
+      "owner_principal_id",
+      "policy",
+      "repository_url",
+      "slug",
+      "target_ref"
+    ],
+    "read": false,
+    "required": [
+      "idempotency_key",
+      "name",
+      "owner_principal_id",
+      "policy",
+      "repository_url",
+      "slug",
+      "target_ref"
+    ]
+  },
+  "co_partner_project_set_enabled": {
+    "destructive": true,
+    "properties": [
+      "enabled",
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason"
+    ],
+    "read": false,
+    "required": [
+      "enabled",
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason"
+    ]
+  },
+  "co_partner_requirement_activate": {
+    "destructive": false,
+    "properties": [
+      "base_sha",
+      "expected_revision",
+      "idempotency_key",
+      "plan",
+      "project_id",
+      "requirement_id",
+      "rerun_from",
+      "version"
+    ],
+    "read": false,
+    "required": [
+      "base_sha",
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "requirement_id",
+      "version"
+    ]
+  },
+  "co_partner_requirement_cancel": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ]
+  },
+  "co_partner_requirement_create": {
+    "destructive": false,
+    "properties": [
+      "acceptance_criteria",
+      "body_markdown",
+      "external_ref",
+      "idempotency_key",
+      "priority",
+      "project_id",
+      "references",
+      "repository_base",
+      "title"
+    ],
+    "read": false,
+    "required": [
+      "acceptance_criteria",
+      "body_markdown",
+      "idempotency_key",
+      "project_id",
+      "title"
+    ]
+  },
+  "co_partner_requirement_get": {
+    "destructive": false,
+    "properties": [
+      "project_id",
+      "requirement_id",
+      "run_id",
+      "version"
+    ],
+    "read": true,
+    "required": [
+      "project_id",
+      "requirement_id"
+    ]
+  },
+  "co_partner_requirement_history": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "kind",
+      "limit",
+      "project_id",
+      "requirement_id"
+    ],
+    "read": true,
+    "required": [
+      "kind",
+      "project_id",
+      "requirement_id"
+    ]
+  },
+  "co_partner_requirement_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "external_ref",
+      "limit",
+      "priority",
+      "project_id",
+      "status",
+      "updated_since"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_requirement_pause": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ]
+  },
+  "co_partner_requirement_resume": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "run_id"
+    ]
+  },
+  "co_partner_requirement_update": {
+    "destructive": true,
+    "properties": [
+      "acceptance_criteria",
+      "body_markdown",
+      "expected_revision",
+      "idempotency_key",
+      "priority",
+      "project_id",
+      "reason",
+      "references",
+      "repository_base",
+      "requirement_id",
+      "title"
+    ],
+    "read": false,
+    "required": [
+      "acceptance_criteria",
+      "body_markdown",
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "requirement_id",
+      "title"
+    ]
+  },
+  "co_partner_review_list": {
+    "destructive": false,
+    "properties": [
+      "cursor",
+      "limit",
+      "project_id",
+      "target_sha",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_review_submit": {
+    "destructive": true,
+    "properties": [
+      "criterion_results",
+      "evidence_ids",
+      "execution_id",
+      "fence",
+      "findings",
+      "idempotency_key",
+      "project_id",
+      "resolved_finding_ids",
+      "summary",
+      "target_sha",
+      "verdict"
+    ],
+    "read": false,
+    "required": [
+      "criterion_results",
+      "execution_id",
+      "fence",
+      "findings",
+      "idempotency_key",
+      "project_id",
+      "resolved_finding_ids",
+      "summary",
+      "target_sha",
+      "verdict"
+    ]
+  },
+  "co_partner_work_item_cancel": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ]
+  },
+  "co_partner_work_item_claim": {
+    "destructive": false,
+    "properties": [
+      "capabilities",
+      "idempotency_key",
+      "lease_seconds",
+      "phase",
+      "project_id",
+      "work_item_id"
+    ],
+    "read": false,
+    "required": [
+      "idempotency_key",
+      "project_id"
+    ]
+  },
+  "co_partner_work_item_get": {
+    "destructive": false,
+    "properties": [
+      "project_id",
+      "work_item_id"
+    ],
+    "read": true,
+    "required": [
+      "project_id",
+      "work_item_id"
+    ]
+  },
+  "co_partner_work_item_list": {
+    "destructive": false,
+    "properties": [
+      "capabilities",
+      "cursor",
+      "eligible_only",
+      "limit",
+      "phase",
+      "project_id",
+      "requirement_id",
+      "run_id",
+      "state"
+    ],
+    "read": true,
+    "required": [
+      "project_id"
+    ]
+  },
+  "co_partner_work_item_pause": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ]
+  },
+  "co_partner_work_item_resume": {
+    "destructive": true,
+    "properties": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ],
+    "read": false,
+    "required": [
+      "expected_revision",
+      "idempotency_key",
+      "project_id",
+      "reason",
+      "work_item_id"
+    ]
+  }
+}

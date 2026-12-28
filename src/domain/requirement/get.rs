@@ -56,12 +56,27 @@ impl RequirementDomain {
             tx.latest_run(&row.project_id, &row.id, Some(selected))
                 .await?
         };
-        let result = requirement_result(
+        let head_closure = tx
+            .external_closure(&row.project_id, &row.id, row.head_version)
+            .await?;
+        let selected_closure = if selected == row.head_version {
+            head_closure.clone()
+        } else {
+            tx.external_closure(&row.project_id, &row.id, selected)
+                .await?
+        };
+        let head_status = head_closure
+            .as_ref()
+            .map(|c| derived(&c.disposition, false))
+            .transpose()?;
+        let result = requirement_result_with_closure(
             &row,
             &head,
             &version,
             head_run.as_ref(),
             selected_run.as_ref(),
+            head_status,
+            selected_closure.as_ref(),
         )?;
         tx.commit().await?;
         Ok(result)

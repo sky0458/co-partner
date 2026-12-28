@@ -108,6 +108,7 @@ pub enum BusinessMutation {
     RequirementCreate(RequirementCreate),
     RequirementUpdate(RequirementUpdate),
     RequirementArchive(ArchiveRequirement),
+    RequirementCloseExternal(RequirementCloseExternal),
     RequirementActivate(RequirementActivate),
     RunPause(RunControl),
     RunResume(RunControl),

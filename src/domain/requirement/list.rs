@@ -45,6 +45,9 @@ impl RequirementDomain {
             },
             |r| Ok(r.clone()),
         )?;
+        let dispositions = tx
+            .external_closure_dispositions(&input.project_id, &page.items)
+            .await?;
         let mut items = Vec::new();
         for r in page.items {
             let head = tx
@@ -54,7 +57,20 @@ impl RequirementDomain {
             let run = tx
                 .latest_run(&r.project_id, &r.id, Some(r.head_version))
                 .await?;
-            let dto = requirement_result(&r, &head, &head, run.as_ref(), run.as_ref())?.requirement;
+            let head_status = dispositions
+                .get(&r.id)
+                .map(|s| derived(s, false))
+                .transpose()?;
+            let dto = requirement_result_with_closure(
+                &r,
+                &head,
+                &head,
+                run.as_ref(),
+                run.as_ref(),
+                head_status,
+                None,
+            )?
+            .requirement;
             if input.status.is_none_or(|v| v == dto.derived_status) {
                 items.push(dto);
             }

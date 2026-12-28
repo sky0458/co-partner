@@ -187,7 +187,7 @@ def main():
             ).fetchone() == (None,)
             assert c.execute(
                 "SELECT max(version) FROM _sqlx_migrations WHERE success=1"
-            ).fetchone() == (18,)
+             ).fetchone() == (19,)
 
         # Exact old owner explicitly binds a new Web password; preserve original
         # principal and roles.  A newly enrolled administrator has no inherited
@@ -228,7 +228,7 @@ def main():
                         async with streamable_http_client(origin + "/mcp", http_client=http) as (rd, wr, _):
                             async with ClientSession(rd, wr) as session:
                                 await session.initialize()
-                                assert len((await session.list_tools()).tools) == 41
+                                assert len((await session.list_tools()).tools) == 42
                                 result = await session.call_tool("co_partner_requirement_get", {
                                     "project_id": project, "requirement_id": req})
                                 assert not result.isError

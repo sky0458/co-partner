@@ -14,6 +14,7 @@
     freshKey,
     priorityInfo,
     relativeTime,
+    reqBadgeTone,
     shortSha,
     workBadgeTone,
   } from "$lib/labels";
@@ -23,6 +24,7 @@
   import MarkdownView from "$lib/ui/MarkdownView.svelte";
   import HumanReviewPanel from "./HumanReviewPanel.svelte";
   import DeliveryPanel from "./DeliveryPanel.svelte";
+  import ExternalClosureModal from "./ExternalClosureModal.svelte";
   import type { RequirementModalKind } from "./RequirementModals.svelte";
 
   let {
@@ -59,6 +61,15 @@
   let busyOp = $state("");
   let intentHandled = $state(false);
   let migrationOpen = $state(false);
+  let closureTarget = $state<{
+    project_id: string;
+    requirement_id: string;
+    expected_revision: string;
+    expected_version: string;
+    expected_run_revision?: string;
+    title: string;
+  } | null>(null);
+  let closureSubmitted = $state<string | null>(null);
   let migrationProject = $state<View>(initial());
   let migration = $state<{
     projectId: string;
@@ -98,6 +109,8 @@
     cachedReq = null;
     intentHandled = false;
     migrationOpen = false;
+    closureTarget = null;
+    closureSubmitted = null;
     migration = null;
     migrationReason = "";
     migrationConfirmed = false;
@@ -176,6 +189,67 @@
   );
   const runs = $derived(byKind.run ?? []);
   const latestRun = $derived(runs[0] ?? null);
+  const closures = $derived(byKind.externalClosure ?? []);
+  const currentClosure = $derived(
+    closures.find((c) => String(c.data?.version) === String(req?.version)) ??
+      null,
+  );
+  const headStatus = $derived(detail.meta.currentHeadStatus ?? "");
+  const isClosed = $derived(
+    (closureSubmitted !== null && closureSubmitted === String(req?.version)) ||
+      !!currentClosure ||
+      ["EXTERNAL_COMPLETED", "SUPERSEDED"].includes(headStatus),
+  );
+  const closureEligible = $derived(
+    detail.state === "live" &&
+      detailPage === 0 &&
+      (detail.meta.actorRoles ?? []).includes("OWNER") &&
+      !req?.archived &&
+      !isClosed &&
+      detail.meta.externalClosureEligible === true &&
+      ["READY", "DRAFT"].includes(headStatus) &&
+      !!req?.revision &&
+      !!req?.version &&
+      (headStatus !== "READY" || !!detail.meta.currentRunRevision),
+  );
+  const closureCurrent = $derived(
+    !!closureTarget &&
+      closureEligible &&
+      closureTarget.project_id === projectId &&
+      closureTarget.requirement_id === requirementId &&
+      closureTarget.expected_revision === String(req?.revision) &&
+      closureTarget.expected_version === String(req?.version) &&
+      (closureTarget.expected_run_revision ?? null) ===
+        (headStatus === "READY"
+          ? String(detail.meta.currentRunRevision)
+          : null),
+  );
+  function openClosure() {
+    if (!closureEligible) return;
+    closureTarget = {
+      project_id: projectId,
+      requirement_id: requirementId,
+      expected_revision: String(req.revision),
+      expected_version: String(req.version),
+      ...(headStatus === "READY"
+        ? { expected_run_revision: String(detail.meta.currentRunRevision) }
+        : {}),
+      title: req.title,
+    };
+  }
+  function closureSuccess() {
+    closureSubmitted = closureTarget?.expected_version ?? null;
+    closureTarget = null;
+    detailPage = 0;
+    desk.refreshObservation({
+      topic: "detail",
+      project: projectId,
+      requirement: requirementId,
+      page: 0,
+      limit: 60,
+    });
+  }
+
   const items = $derived(
     latestRun
       ? (byKind.item ?? []).filter((i) => i.data?.runId === latestRun.data?.id)
@@ -566,7 +640,7 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") onClose();
+    if (e.key === "Escape" && !closureTarget) onClose();
   }
 </script>
 
@@ -596,7 +670,18 @@
             {#if Boolean(req.archived)}
               <span class="bd warn">已归档</span>
             {/if}
-            {#if latestRun}
+            {#if isClosed}
+              <span
+                class={`bd ${reqBadgeTone(currentClosure?.data?.disposition ?? headStatus)}`}
+                >{REQ_STATUS_LABEL[
+                  currentClosure?.data?.disposition ?? headStatus
+                ] ?? "外部结案已提交"}</span
+              >
+            {:else if headStatus}
+              <span class={`bd ${reqBadgeTone(headStatus)}`}
+                >{REQ_STATUS_LABEL[headStatus] ?? headStatus}</span
+              >
+            {:else if latestRun}
               <span class="bd info">
                 {REQ_STATUS_LABEL[latestRun.data.state] ?? latestRun.data.state}
                 <code class="code-tag">{latestRun.data.state}</code>
@@ -639,7 +724,7 @@
           </button>
         {/if}
 
-        {#if canDispatch && (!latestRun || latestRun.data.state === "CANCELLED" || latestRun.data.state === "DONE")}
+        {#if !isClosed && canDispatch && (!latestRun || latestRun.data.state === "CANCELLED" || latestRun.data.state === "DONE")}
           <button
             type="button"
             class="btn pri sm"
@@ -661,7 +746,12 @@
           </button>
         {/if}
 
-        {#if pendingReconciles[0] && latestRun && isOwner}
+        {#if closureEligible}<button
+            type="button"
+            class="btn sm"
+            onclick={openClosure}>外部结案</button
+          >{/if}
+        {#if !isClosed && pendingReconciles[0] && latestRun && isOwner}
           <button
             type="button"
             class="btn danger sm"
@@ -702,7 +792,7 @@
           </button>
         {/if}
 
-        {#if latestRun && canDispatch}
+        {#if !isClosed && latestRun && canDispatch}
           {#if latestRun.data.state === "ACTIVE"}
             <button
               type="button"
@@ -830,6 +920,47 @@
         </div>
       {/if}
 
+      {#if closures.length > 0 && detail.state === "live"}
+        <div class="sec-t">外部结案事实</div>
+        {#each closures.map((closure) => closure.data) as c (c.id)}
+          <div class="panel">
+            <div class="pb">
+              <div class="row">
+                <span class={`bd ${reqBadgeTone(c.disposition)}`}
+                  >{REQ_STATUS_LABEL[c.disposition] ?? c.disposition}</span
+                ><span class="small muted"
+                  >v{c.version} · {String(c.version) === String(req.version)
+                    ? "当前版本"
+                    : "历史版本"}</span
+                >
+              </div>
+              <p style="white-space:pre-wrap;overflow-wrap:anywhere;">
+                {c.reason}
+              </p>
+              <div class="small muted">
+                记录人：{c.recordedByLabel ?? c.recordedBy} · 记录时间：{exactTime(
+                  c.recordedAt,
+                )}
+              </div>
+              <div class="small muted">
+                实际发生时间：{c.occurredAt == null
+                  ? "未指定"
+                  : exactTime(c.occurredAt)}{c.cancelledRunId
+                  ? ` · 已取消未执行运行 ${c.cancelledRunId}`
+                  : ""}
+              </div>
+              {#each c.evidenceRefs ?? [] as ref, i (i)}<div
+                  class="small"
+                  style="overflow-wrap:anywhere;"
+                >
+                  {ref.label} · {ref.uri}{ref.sha256
+                    ? ` · SHA256 ${ref.sha256}`
+                    : ""}
+                </div>{/each}
+            </div>
+          </div>
+        {/each}
+      {/if}
       {#if tab === "overview"}
         {#if pendingReconciles.length > 0}
           <div class="callout bad">
@@ -882,7 +1013,14 @@
           </div>
         {/each}
 
-        {#if !latestRun}
+        {#if isClosed}
+          <div class="callout info">
+            <strong>当前版本已外部结案，不是平台验收完成。</strong>
+            <div class="small muted">
+              保留历史运行和证据，不生成虚假执行结果。
+            </div>
+          </div>
+        {:else if !latestRun}
           <div class="callout info">
             <Icon name="rocket" size={16} />
             <div class="grow">
@@ -1386,7 +1524,7 @@
           </div>
         {/if}
 
-        {#if latestRun}
+        {#if latestRun && !isClosed}
           <DeliveryPanel
             {desk}
             {projectId}
@@ -1552,4 +1690,14 @@
       >
     {/snippet}
   </Modal>
+{/if}
+
+{#if closureTarget}
+  <ExternalClosureModal
+    {desk}
+    target={closureTarget}
+    current={closureCurrent}
+    onClose={() => (closureTarget = null)}
+    onSuccess={closureSuccess}
+  />
 {/if}

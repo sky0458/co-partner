@@ -207,10 +207,12 @@
         >
           {p.repository}
         </div>
-        <div class="stat-row">
+        <div class="stat-row" style="flex-wrap:wrap;">
           <div><b>{p.requirements ?? 0}</b>需求</div>
           <div><b>{p.active ?? 0}</b>进行中</div>
-          <div><b>{p.done ?? 0}</b>已完成</div>
+          <div><b>{p.done ?? 0}</b>平台完成</div>
+          <div><b>{p.externalCompleted ?? 0}</b>外部完成</div>
+          <div><b>{p.superseded ?? 0}</b>已被替代</div>
           <div><b>{p.members ?? 0}</b>成员</div>
           {#if Number(p.inflight ?? 0) > 0}
             <div>

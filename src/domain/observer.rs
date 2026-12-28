@@ -59,6 +59,8 @@ impl ObserverDomain {
                             | "CANCELLING"
                             | "CANCELLED"
                             | "DONE"
+                            | "EXTERNAL_COMPLETED"
+                            | "SUPERSEDED"
                             | "ATTENTION"
                     )
                 }
@@ -193,6 +195,46 @@ impl ObserverDomain {
                 Utc::now().timestamp_millis(),
             )
             .await?;
+        if q.topic == Topic::Detail {
+            let project = q.project.as_deref().ok_or_else(internal)?;
+            let id = q.requirement.as_deref().ok_or_else(internal)?;
+            let requirement = tx.requirement(project, id).await?.ok_or_else(not_found)?;
+            let head_run = tx
+                .latest_run(project, id, Some(requirement.head_version))
+                .await?;
+            let closure = tx
+                .external_closure(project, id, requirement.head_version)
+                .await?;
+            let status = if let Some(c) = closure.as_ref() {
+                derived(&c.disposition, false)?
+            } else if let Some(run) = head_run.as_ref() {
+                derived(&run.state, run.has_execution)?
+            } else {
+                RequirementStatus::Draft
+            };
+            let owner = tx
+                .roles(project, &actor.principal_id)
+                .await?
+                .iter()
+                .any(|r| r == "OWNER")
+                && tx
+                    .principal(&actor.principal_id)
+                    .await?
+                    .is_some_and(|p| p.kind == "HUMAN");
+            let eligible = owner
+                && external_closure_target(
+                    &mut tx,
+                    &requirement,
+                    head_run.as_ref(),
+                    closure.is_some(),
+                )
+                .await?
+                .is_some();
+            page.meta["currentHeadStatus"] = json!(enum_text(status)?);
+            page.meta["currentRunRevision"] =
+                json!(head_run.as_ref().map(|r| r.revision.to_string()));
+            page.meta["externalClosureEligible"] = json!(eligible);
+        }
         let project_for_head = if matches!(q.topic, Topic::Detail | Topic::Projects) {
             if let Some(project) = q.project.as_deref() {
                 tx.project(project).await?

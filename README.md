@@ -2,7 +2,7 @@
 
 AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / review / test loops, optionally separating review and test identities, independent of a particular AI harness.
 
-> Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
+> Local v1 candidate: native SQLite + 42 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
 
 ## 接入与管理（访问密钥版）
 
@@ -10,6 +10,12 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 
 - [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
 - 历史 OAuth→Access Key 切换需要客户端重新邀请；已接入 Access Key 的现役客户端不因本次 AI-native 流程调整而重新登记。独立 Web 会话、凭据及业务数据保留。
+
+## Version 0.1.8 — 2026-12-28 · 真实外部结案候选（文档里程碑）
+
+- 增加一个 OWNER 显式 co_partner_requirement_close_external：外部真实完成或被替代，区别于平台 DONE；只接受 DRAFT 或完全未执行 READY 双CAS。
+- 0019独立不可变结案表保留具体需求版本、Owner、真实记录时间、可选外部发生时间、理由和证据指针。旧Run排队计划真实取消，不创建虚假执行/Review/Test/交付。Web详情与看板/统计及MCP查询同步，原16只读工具不变。
+- [真实外部完成与替代结案决策及回退](docs/feat/requirement-external-closure/20261228/decision.zh-CN.md)。旧版本运行库需先备份，新SQLx迁移不可由旧二进制直接解释；未正式发布。
 
 ## Version 0.1.7 — 2026-12-28 · AI-native 统一 Agent 流程候选（文档里程碑）
 

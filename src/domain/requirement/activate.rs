@@ -38,6 +38,13 @@ impl RequirementDomain {
                 )
                 .await?
                 .ok_or_else(not_found)?;
+            if pre
+                .external_closure(&input.project_id, &input.requirement_id, v.version)
+                .await?
+                .is_some()
+            {
+                return Err(error(ErrorCode::InvalidTransition,"This immutable requirement version has an external closure; create a new version to begin work."));
+            }
             let b = self.validate_repository_base(
                 &input.project_id,
                 decode_repo(&v.repository_base_json)?,
@@ -104,6 +111,13 @@ impl RequirementDomain {
                 ErrorCode::PlanFrozen,
                 "Only the current version can be activated.",
             ));
+        }
+        if tx
+            .external_closure(&project.id, &requirement.id, version)
+            .await?
+            .is_some()
+        {
+            return Err(error(ErrorCode::InvalidTransition,"This immutable requirement version has an external closure; create a new version to begin work."));
         }
         let previous = tx
             .latest_run(&input.project_id, &input.requirement_id, None)

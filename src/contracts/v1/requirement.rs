@@ -117,6 +117,54 @@ pub struct RequirementGet {
     pub version: Option<String>,
     pub run_id: Option<String>,
 }
+/// Explicit human Owner disposition; never a synthetic platform delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExternalClosureDisposition {
+    ExternalCompleted,
+    Superseded,
+}
+/// Owner-confirmed conclusion on a specific immutable current requirement version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementCloseExternal {
+    pub project_id: String,
+    pub requirement_id: String,
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
+    pub expected_revision: String,
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
+    pub expected_version: String,
+    /// READY requires this exact current Run revision; DRAFT must omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_run_revision: Option<String>,
+    #[schemars(length(min = 16, max = 128), regex(pattern = r"^[!-~]+$"))]
+    pub idempotency_key: String,
+    pub disposition: ExternalClosureDisposition,
+    #[schemars(length(min = 1, max = 4096))]
+    pub reason: String,
+    /// Source pointers explicitly provided by Owner; never fetched or treated as provider proofs.
+    #[schemars(length(min = 1, max = 20))]
+    pub evidence_refs: Vec<RequirementReference>,
+    /// Known actual external occurrence, when available; never fabricate a date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    pub occurred_at: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalClosure {
+    pub id: String,
+    pub project_id: String,
+    pub requirement_id: String,
+    pub requirement_version: String,
+    pub disposition: ExternalClosureDisposition,
+    pub reason: String,
+    pub evidence_refs: Vec<RequirementReference>,
+    pub occurred_at: Option<String>,
+    pub recorded_at: String,
+    pub recorded_by: String,
+    pub cancelled_run_id: Option<String>,
+}
 /// Derived requirement state; not a mutable status column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -128,6 +176,8 @@ pub enum RequirementStatus {
     Cancelling,
     Cancelled,
     Done,
+    ExternalCompleted,
+    Superseded,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +217,9 @@ pub struct RequirementResult {
     pub requirement: Requirement,
     pub version: RequirementVersion,
     pub run: Option<Run>,
+    /// Owner-attested external conclusion of the selected immutable version, not platform DONE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_closure: Option<ExternalClosure>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

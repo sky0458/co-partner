@@ -127,6 +127,20 @@ pub struct RequirementRow {
     pub updated_at_ms: i64,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalClosureRow {
+    pub id: String,
+    pub project_id: String,
+    pub requirement_id: String,
+    pub requirement_version: i64,
+    pub disposition: String,
+    pub reason: String,
+    pub evidence_refs_json: String,
+    pub occurred_at_ms: Option<i64>,
+    pub recorded_at_ms: i64,
+    pub recorded_by: String,
+    pub cancelled_run_id: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionRow {
     pub repository_base_json: Option<String>,
     pub project_id: String,

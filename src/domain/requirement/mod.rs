@@ -10,6 +10,7 @@ pub struct RequirementDomain {
 mod activate;
 mod archive;
 mod base;
+mod closure;
 mod content;
 mod get;
 mod list;

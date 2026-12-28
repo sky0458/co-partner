@@ -165,6 +165,7 @@ async fn web_business(
         RequirementCreate(v) => result!(requirement, requirement_create, v),
         RequirementUpdate(v) => result!(requirement, requirement_update, v),
         RequirementArchive(v) => result!(requirement, web_requirement_archive, v),
+        RequirementCloseExternal(v) => result!(requirement, requirement_close_external, v),
         RequirementActivate(v) => result!(requirement, requirement_activate, v),
         RunPause(v) => result!(run, requirement_pause, v),
         RunResume(v) => result!(run, requirement_resume, v),

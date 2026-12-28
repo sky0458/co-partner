@@ -40,6 +40,14 @@ const migratedProject = "11111111-1111-4111-8111-111111111111";
 const migratedRequirement = "22222222-2222-4222-8222-222222222222";
 const migratedRun = "33333333-3333-4333-8333-333333333333";
 let migrationBody;
+const closedDraft = "88888888-8888-4888-8888-888888888881";
+const closedReady = "88888888-8888-4888-8888-888888888882";
+const closureReader = "88888888-8888-4888-8888-888888888883";
+const closureDone = "88888888-8888-4888-8888-888888888884";
+const closureFixtures = [closedDraft, closedReady, closureReader, closureDone];
+const closureResults = new Map();
+const closureRequests = [];
+
 const modernRequirement = "44444444-4444-4444-8444-444444444444";
 const humanLegacyRequirement = "55555555-5555-4555-8555-555555555555";
 const humanReviewSha = "c".repeat(40);
@@ -114,6 +122,14 @@ const server = createServer(async (req, res) => {
             expires_sec: Math.floor(Date.now() / 1000) + 900,
           });
         }
+        return json({ ok: true });
+      }
+      if (
+        url === "/ui/manage/business" &&
+        body.action === "requirementCloseExternal"
+      ) {
+        closureRequests.push(body.input);
+        closureResults.set(body.input.requirement_id, body.input);
         return json({ ok: true });
       }
       if (url === "/ui/manage/business" && body.action === "projectPolicy") {
@@ -258,6 +274,90 @@ ws.on("connection", (socket) =>
     if (q.topic === "tasks") {
       rows = [];
       meta = { total: 0, attention: 0, counts: {}, stageCounts: {} };
+    }
+    if (q.topic === "detail" && closureFixtures.includes(q.requirement)) {
+      const id = q.requirement;
+      const result = closureResults.get(id);
+      const status =
+        result?.disposition ??
+        (id === closedReady ? "READY" : id === closureDone ? "DONE" : "DRAFT");
+      rows = [
+        {
+          id: "closure-req",
+          kind: "requirement",
+          data: {
+            id,
+            title: "Fixture closure",
+            version: 2,
+            revision: result ? "10" : "9",
+            projectId: migratedProject,
+            projectName: "Fixture project",
+            projectSlug: "fixture",
+            priority: 50,
+          },
+        },
+        {
+          id: "old-closure",
+          kind: "externalClosure",
+          data: {
+            id: "old-closure",
+            version: 1,
+            disposition: "SUPERSEDED",
+            reason: "旧版本真实替代",
+            evidenceRefs: [
+              {
+                label: "旧证据",
+                uri: "https://example.invalid/pr/1",
+                sha256: null,
+              },
+            ],
+            recordedAt: Date.parse("2026-12-01T10:00:00Z"),
+            recordedByLabel: "Fixture Owner",
+            occurredAt: null,
+            cancelledRunId: null,
+          },
+        },
+      ];
+      if (id === closedReady)
+        rows.push({
+          id: "closure-run",
+          kind: "run",
+          data: {
+            id: migratedRun,
+            state: result ? "CANCELLED" : "ACTIVE",
+            revision: result ? "8" : "7",
+            version: 2,
+            runNo: 2,
+            baseSha: "a".repeat(40),
+            workflow: { independent_test: false },
+          },
+        });
+      if (result)
+        rows.push({
+          id: "new-closure",
+          kind: "externalClosure",
+          data: {
+            id: "new-closure",
+            version: 2,
+            disposition: result.disposition,
+            reason: result.reason,
+            evidenceRefs: result.evidence_refs,
+            recordedAt: Date.parse("2026-12-28T10:00:00Z"),
+            recordedByLabel: "Fixture Owner",
+            occurredAt: result.occurred_at
+              ? Date.parse(result.occurred_at)
+              : null,
+            cancelledRunId: id === closedReady ? migratedRun : null,
+          },
+        });
+      meta = {
+        currentHeadStatus: status,
+        externalClosureEligible:
+          !result && [closedDraft, closedReady].includes(id),
+        currentRunRevision: id === closedReady ? (result ? "8" : "7") : null,
+        actorRoles: id === closureReader ? ["READER"] : ["OWNER"],
+        total: rows.length,
+      };
     }
     if (q.topic === "detail" && q.requirement === migratedRequirement) {
       rows = [
@@ -614,6 +714,79 @@ try {
       .waitFor({ state: "hidden" });
   }
 
+  for (const requirement of [
+    closedDraft,
+    closedReady,
+    closureReader,
+    closureDone,
+  ]) {
+    await p.goto(base + "/requirements/" + migratedProject + "/" + requirement);
+    await p.getByText("旧版本真实替代", { exact: true }).waitFor();
+    const entry = p.getByRole("button", { name: "外部结案", exact: true });
+    if ([closureReader, closureDone].includes(requirement)) {
+      assert.equal(await entry.count(), 0);
+    } else {
+      await entry.click();
+      const dialog = p.getByRole("dialog", { name: "外部结案" });
+      const confirm = dialog.getByRole("button", {
+        name: "确认外部结案",
+        exact: true,
+      });
+      assert.equal(await confirm.isEnabled(), false);
+      const disposition =
+        requirement === closedDraft ? "EXTERNAL_COMPLETED" : "SUPERSEDED";
+      await dialog.getByLabel("结案类型（必选）").selectOption(disposition);
+      await dialog.getByLabel("真实结案原因").fill("实际外部事实，未平台验收");
+      await dialog.getByLabel("证据 1 名称").fill("外部审核记录");
+      await dialog
+        .getByLabel("证据 1 HTTPS 地址")
+        .fill("http://example.invalid/pr/2");
+      await dialog
+        .getByText("我确认上述外部事实真实，且不将其冒充平台验收或交付结果。")
+        .click();
+      assert.equal(await confirm.isEnabled(), false);
+      await dialog
+        .getByLabel("证据 1 HTTPS 地址")
+        .fill("https://example.invalid/pr/2?secret=not-a-real-secret");
+      assert.equal(await confirm.isEnabled(), false);
+      await dialog
+        .getByLabel("证据 1 HTTPS 地址")
+        .fill("https://example.invalid/pr/2#fragment");
+      assert.equal(await confirm.isEnabled(), false);
+      await dialog
+        .getByLabel("证据 1 HTTPS 地址")
+        .fill("https://example.invalid/pr/2");
+      await confirm.click();
+      await dialog.waitFor({ state: "hidden" });
+      await p.getByText("实际外部事实，未平台验收", { exact: true }).waitFor();
+      assert.equal(await entry.count(), 0);
+      const input = closureRequests.at(-1);
+      assert.equal(input.project_id, migratedProject);
+      assert.equal(input.requirement_id, requirement);
+      assert.equal(input.expected_revision, "9");
+      assert.equal(input.expected_version, "2");
+      assert.equal(
+        input.expected_run_revision,
+        requirement === closedReady ? "7" : undefined,
+      );
+      assert.equal(input.disposition, disposition);
+      assert.deepEqual(input.evidence_refs, [
+        {
+          label: "外部审核记录",
+          uri: "https://example.invalid/pr/2",
+          sha256: null,
+        },
+      ]);
+      assert.equal(input.occurred_at, undefined);
+      assert.equal(typeof input.idempotency_key, "string");
+    }
+    await p.getByRole("button", { name: "关闭需求详情", exact: true }).click();
+    await p
+      .getByRole("button", { name: "关闭需求详情", exact: true })
+      .waitFor({ state: "hidden" });
+  }
+  assert.equal(closureRequests.length, 2);
+
   const second = await ctx.newPage();
   await second.goto(base);
   await second
@@ -633,7 +806,7 @@ try {
   assert(!requests.some((r) => r.url.includes("/oauth")));
   assert.deepEqual(failures, []);
   console.log(
-    "PASS synthetic Chromium: native login + HttpOnly, refresh, 3-step client onboarding wizard, explicit history preview/commit/browse, explicit owner workflow migration preserving frozen review gates, legacy vs AI-native human review evidence gate, current JWT revocation and cross-tab logout.",
+    "PASS synthetic Chromium: native login + HttpOnly, refresh, 3-step client onboarding wizard, explicit history preview/commit/browse, explicit owner workflow migration preserving frozen review gates, legacy vs AI-native human review evidence gate, explicit owner external closure (DRAFT/READY, double CAS, historical facts and non-owner/DONE denial), current JWT revocation and cross-tab logout.",
   );
 } finally {
   await browser?.close();

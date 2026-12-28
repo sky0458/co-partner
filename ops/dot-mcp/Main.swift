@@ -2,27 +2,49 @@ import Foundation
 import CryptoKit
 import Darwin
 
-/// Discovery must agree with the pinned contract before a name can be dispatched.
-/// In particular a write cannot masquerade as a read using an annotation alone.
+/// Each known server variant is a complete, exact reviewed contract. An unrecognized
+/// extra, removed name, or changed authorization/argument shape fails closed.
+private func catalogMatches(_ all:[Obj], _ pinned:[String:Obj]) -> Bool {
+    guard all.count==pinned.count,
+          Set(all.compactMap{$0["name"] as? String})==Set(pinned.keys) else {return false}
+    for tool in all {
+        guard let n=tool["name"] as? String, let p=pinned[n],
+              let a=tool["annotations"] as? Obj, let read=a["readOnlyHint"] as? Bool,
+              let risk=a["destructiveHint"] as? Bool, read == (p["read"] as? Bool),
+              risk == (p["destructive"] as? Bool), a["idempotentHint"] as? Bool==true,
+              let schema=tool["inputSchema"] as? Obj, schema["additionalProperties"] as? Bool==false,
+              let props=schema["properties"] as? Obj,
+              Set(props.keys)==Set(p["properties"] as? [String] ?? []),
+              Set(schema["required"] as? [String] ?? [])==Set(p["required"] as? [String] ?? []),
+              tool["outputSchema"] is Obj else {return false}
+    }
+    return true
+}
 func discover(_ s:URLSession,_ access:String) async throws -> [Obj] {
-    let i=try await rpc(s,access,1,"initialize",["protocolVersion":protocolVersion,"capabilities":[:],"clientInfo":["name":"co-partner-dot-manual","version":"3"]])
+    let i=try await rpc(s,access,1,"initialize",["protocolVersion":protocolVersion,"capabilities":[:],"clientInfo":["name":"co-partner-dot-manual","version":"4"]])
     guard i["protocolVersion"] as? String==protocolVersion,
           (i["serverInfo"] as? Obj)?["name"] as? String=="co-partner" else {throw Fail.invalid}
     _=try await rpc(s,access,nil,"notifications/initialized")
     let list=try await rpc(s,access,2,"tools/list")
     guard let all=list["tools"] as? [Obj], list["nextCursor"]==nil,
-          all.count==approvedCatalog.count, Set(all.compactMap{$0["name"] as? String})==Set(approvedCatalog.keys) else {throw Fail.invalid}
-    for tool in all {
-        guard let n=tool["name"] as? String, let p=approvedCatalog[n],
-              let a=tool["annotations"] as? Obj, let read=a["readOnlyHint"] as? Bool,
-              let risk=a["destructiveHint"] as? Bool, read == (p["read"] as? Bool),
-              risk == (p["destructive"] as? Bool), a["idempotentHint"] as? Bool==true,
-              let schema=tool["inputSchema"] as? Obj, let props=schema["properties"] as? Obj,
-              Set(props.keys)==Set(p["properties"] as? [String] ?? []),
-              Set(schema["required"] as? [String] ?? [])==Set(p["required"] as? [String] ?? []),
-              tool["outputSchema"] is Obj else {throw Fail.invalid}
-    }
+          [legacyServerCatalog,approvedCatalog,extendedServerCatalog].contains(where:{catalogMatches(all,$0)})
+    else {throw Fail.invalid}
     return all
+}
+/// Only the original approved client tools are callable, even when the exact
+/// newer server lists an additional human-Owner command.
+private func supportedTools(_ all:[Obj]) -> [Obj] {
+    all.filter { tool in
+        guard let name=tool["name"] as? String else {return false}
+        return approvedCatalog[name] != nil
+    }
+}
+private func ensureAdvertised(_ intent:CallIntent,_ tools:[Obj]) throws {
+    guard let t=tools.first(where:{$0["name"] as? String==intent.name}),
+          let schema=t["inputSchema"] as? Obj,let props=schema["properties"] as? Obj,
+          Set(intent.arguments.keys).isSubset(of:Set(props.keys)),
+          Set(schema["required"] as? [String] ?? []).isSubset(of:Set(intent.arguments.keys))
+    else {throw Fail.denied}
 }
 
 func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Obj {
@@ -47,7 +69,7 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
             if args==["self-test"] {
                 let sample=Data(#"{"name":"co_partner_project_list","arguments":{}}"#.utf8)
                 let check=try CallIntent(sample)
-                guard check.isRead, approvedCatalog.count==41, validSecret(Data(("cpk_"+String(repeating:"A",count:43)).utf8)), !validSecret(Data(repeating:65,count:43)),
+                guard check.isRead, approvedCatalog.count==41, legacyServerCatalog.count==41, extendedServerCatalog.count==42, approvedCatalog[ownerOnlyExtension]==nil, extendedServerCatalog[ownerOnlyExtension] != nil, validSecret(Data(("cpk_"+String(repeating:"A",count:43)).utf8)), !validSecret(Data(repeating:65,count:43)),
                       (try? check.preview(now:0,registration:"00000000-0000-4000-8000-000000000000")) == nil else {throw Fail.invalid}
                 print("PASS: local pinned profile, catalog and manual read/write boundary; no network or credentials");return
             }
@@ -65,14 +87,23 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
             let s=session();defer{s.invalidateAndCancel()}
             var (boundID,data)=try loadCredential(); defer{data.resetBytes(in:0..<data.count)}
             let a=String(decoding:data,as:UTF8.self), all=try await discover(s,a)
-            if args==["tools"] {try emit(all);return}
+            let supported=supportedTools(all)
+            if args==["tools"] {try emit(supported);return}
             if args==["verify"] {
                 let probe=try CallIntent(Data(#"{"name":"co_partner_project_list","arguments":{}}"#.utf8))
                 let p=try await call(s,a,probe)
                 guard let items=(p["result"] as? Obj)?["items"] as? [Obj] else {throw Fail.invalid}
-                try emit(["initialize":"PASS","tools":all.count,"read_only":approvedCatalog.values.filter{$0["read"] as? Bool==true}.count,"project_list":"PASS","visible_projects":items.count,"registered_client_id":boundID,"automatic_execution":false]);return
+                var result:Obj=["initialize":"PASS","tools":supported.count,"read_only":approvedCatalog.values.filter{$0["read"] as? Bool==true}.count,"project_list":"PASS","visible_projects":items.count,"registered_client_id":boundID,"automatic_execution":false]
+                // Keep the existing 41-interface report for both older exact catalogs.
+                // The expanded server count is separately identified; it is not a grant.
+                if all.count != supported.count {
+                    result["server_tools"]=all.count
+                    result["owner_only_tools"]=[ownerOnlyExtension]
+                }
+                try emit(result);return
             }
             guard let value=intent else {throw Fail.invalid}
+            try ensureAdvertised(value,supported)
             if let privateResult=sink {
                 try value.verifyBinding(expires:expiration,digest:digest,now:now(),registration:boundID)
                 try privateResult.verifyReservation()

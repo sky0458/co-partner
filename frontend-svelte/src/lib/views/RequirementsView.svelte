@@ -237,6 +237,12 @@
     { key: "ACTIVE", label: "进行中", val: counts.ACTIVE ?? 0 },
     { key: "ATTENTION", label: "需要关注", val: tasks.meta.attention ?? 0 },
     { key: "DONE", label: "已完成", val: counts.DONE ?? 0 },
+    {
+      key: "EXTERNAL_COMPLETED",
+      label: "外部完成",
+      val: counts.EXTERNAL_COMPLETED ?? 0,
+    },
+    { key: "SUPERSEDED", label: "已被替代", val: counts.SUPERSEDED ?? 0 },
   ]);
 </script>
 
