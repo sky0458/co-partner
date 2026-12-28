@@ -1,0 +1,31 @@
+name: Mac Dot helper qualification
+on:
+  push:
+    paths:
+      - 'ops/dot-mcp/**'
+      - 'docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json'
+      - '.github/workflows/dot-helper-qualification.yml'
+  pull_request:
+    paths:
+      - 'ops/dot-mcp/**'
+      - 'docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json'
+      - '.github/workflows/dot-helper-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  mac-helper:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Real Darwin private path, TLS wire and approval/receipt boundary
+        run: python3 ops/dot-mcp/tests/access_key_wire.py
+      - name: Build production helper with disposable public profile, offline self-test
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python3 ops/dot-mcp/build.py --issuer https://localhost:8443 --client-profile ci-fixture --output "$work/copartner-dot"
+          "$work/copartner-dot" self-test

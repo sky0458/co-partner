@@ -134,6 +134,7 @@ func call(_ s:URLSession,_ access:String,_ intent:CallIntent) async throws -> Ob
         } catch Fail.enrollmentUnconfirmed {fputs("登记请求已发起，邀请可能已消耗；此次未更新本机凭据。请先在管理工作台核对并撤销孤立登记，再生成新邀请。不要自动重试。\n",stderr);exit(1)}
         catch Fail.keychain(let code) {fputs("Keychain status \(code); no credentials printed.\n",stderr);exit(1)}
         catch Fail.rejected(let code) {fputs("Co-Partner rejected this call: \(code).\n",stderr);exit(1)}
+        catch let path as PrivateResultFailure { fputs("Private result rejected: \(path.rawValue).\n",stderr); failure(attempted) }
         catch let limit as WireBoundary { fputs("Transport stopped: \(limit.rawValue).\n",stderr); failure(attempted) }
         catch Fail.http(let code) {fputs("HTTP \(code).\n",stderr);failure(attempted)}
         catch {failure(attempted)}
