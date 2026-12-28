@@ -20,7 +20,7 @@ FIXER = "00000000-0000-4000-8000-000000000008"
 REVIEWER2 = "00000000-0000-4000-8000-000000000009"
 SNAPSHOT = Path(__file__).resolve().parents[1] / "docs/feat/sdlc-loop-foundation/20261223/mcp-stdio-tools.snapshot.json"
 TOOLS = {"co_partner_project_register", "co_partner_project_get", "co_partner_requirement_create",
-         "co_partner_requirement_update", "co_partner_requirement_get",
+         "co_partner_requirement_update", "co_partner_requirement_get", "co_partner_requirement_close_external",
          "co_partner_project_policy_update", "co_partner_project_set_enabled", "co_partner_requirement_activate", "co_partner_executor_register", "co_partner_project_member_set", "co_partner_work_item_claim", "co_partner_execution_heartbeat", "co_partner_execution_report", "co_partner_evidence_add", "co_partner_evidence_verify", "co_partner_review_submit","co_partner_delivery_prepare","co_partner_delivery_confirm","co_partner_evidence_attest","co_partner_project_list","co_partner_delivery_get","co_partner_evidence_list","co_partner_execution_list","co_partner_requirement_pause","co_partner_requirement_resume","co_partner_requirement_cancel","co_partner_work_item_pause","co_partner_work_item_resume","co_partner_work_item_cancel","co_partner_execution_reconcile","co_partner_decision_resolve","co_partner_decision_list","co_partner_executor_list","co_partner_requirement_list","co_partner_requirement_history","co_partner_work_item_list","co_partner_work_item_get","co_partner_execution_get","co_partner_review_list","co_partner_finding_list","co_partner_audit_list"}
 
 class Client:
@@ -168,6 +168,9 @@ def main():
         with Client(binary,db,ADMIN,admin=True) as admin:
             tools=admin.request("tools/list")["result"]["tools"]
             assert set(t["name"] for t in tools)==TOOLS
+            assert sum(t["annotations"]["readOnlyHint"] for t in tools)==16
+            close=next(t for t in tools if t["name"]=="co_partner_requirement_close_external")
+            assert close["annotations"]["readOnlyHint"] is False and close["annotations"]["destructiveHint"] is True
             for tool in tools:
                 assert tool["inputSchema"]["additionalProperties"] is False
                 assert "outputSchema" in tool
@@ -1080,7 +1083,7 @@ def main():
                 resumed=worker.tool("co_partner_work_item_claim",{"project_id":limit_project,"idempotency_key":key(972),"work_item_id":rerun["result"]["work_items"][0]["id"],"phase":"DEVELOP"})
                 assert resumed["ok"] and resumed["result"]["claimed"],resumed
         print("Actual transient failure + STOPPED reconciliation exhausted frozen attempt budget: BLOCKED, resume/claim rejected, explicit cancelled Run and new rerun eligible.")
-        print("MCP stdio 2025-11-25 initialize/tools/list/call: 41 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
+        print("MCP stdio 2025-11-25 initialize/tools/list/call: 42 implemented tools; original envelope replay across processes, version CAS, cross-project and forged actor rejection passed.")
 
 if __name__=="__main__":
     main()

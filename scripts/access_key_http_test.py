@@ -37,7 +37,7 @@ def check(binary):
      async with httpx.AsyncClient(verify=tls,trust_env=False,headers={"Authorization":"Bearer "+raw}) as http:
       async with streamable_http_client(client["mcp_url"],http_client=http) as (r,w,_):
        async with ClientSession(r,w) as s:
-        await s.initialize();assert len((await s.list_tools()).tools)==41
+        await s.initialize();assert len((await s.list_tools()).tools)==42
         view=await s.call_tool("co_partner_project_list",{});assert not view.isError,view.content
         mut=await s.call_tool("co_partner_project_register",{});assert mut.isError
     asyncio.run(verify())
@@ -66,6 +66,6 @@ def check(binary):
      expected=[("MCP_KEY_CREATED",actor,cid,kid,None),("MCP_KEY_CREATED",actor,d["client_id"],deferred.json()["id"],None),("MCP_KEY_CREATED",administrator,cid,spare["id"],None),("MCP_KEY_ROTATED",administrator,cid,rot["id"],kid),("MCP_KEY_DELETED",administrator,cid,spare["id"],None),("MCP_KEY_CREATED",administrator,cid,exp["id"],None),("MCP_KEY_REVOKED",administrator,cid,rot["id"],None)]
      assert set(audit)==set(expected) and len(audit)==len(expected), audit
      assert not any(v in "\n".join(c.iterdump()) for v in [raw,ticket,rot["access_key"],code,spare["access_key"],d["receipt"]]);assert c.execute('pragma integrity_check').fetchone()==('ok',)
-    print("PASS: real HTTPS + MCP SDK initialize, 41 tools, project_list, denied write; 5-way registration race, grant bounds, one-shot scoped receipt, expiry, rotation/deletion/revocation, no old auth, no stored secret",flush=True)
+    print("PASS: real HTTPS + MCP SDK initialize, 42 tools, project_list, denied write; 5-way registration race, grant bounds, one-shot scoped receipt, expiry, rotation/deletion/revocation, no old auth, no stored secret",flush=True)
   finally:bridge.shutdown();bridge.server_close();p.terminate();p.wait(timeout=10)
 if __name__=="__main__":check(str(Path(sys.argv[1]).resolve()))

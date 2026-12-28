@@ -21,6 +21,12 @@ facts(kind,record_id,at_ms,data) AS (
  ) FROM subject
  UNION ALL SELECT 'criterion',cast(j.key AS TEXT),0,j.value FROM subject s,json_each(s.acceptance_json) j
  UNION ALL SELECT 'version',cast(version AS TEXT),created_at_ms,json_object('version',version,'title',title,'priority',priority) FROM requirement_versions WHERE project_id=?1 AND requirement_id=?2
+ UNION ALL SELECT 'externalClosure',c.id,c.recorded_at_ms,json_object(
+  'id',c.id,'version',c.requirement_version,'disposition',c.disposition,'reason',c.reason,
+  'evidenceRefs',json(c.evidence_refs_json),'occurredAt',c.occurred_at_ms,'recordedAt',c.recorded_at_ms,
+  'recordedBy',c.recorded_by,'recordedByLabel',p.display_name,'cancelledRunId',c.cancelled_run_id
+ ) FROM requirement_external_closures c JOIN principals p ON p.id=c.recorded_by
+ WHERE c.project_id=?1 AND c.requirement_id=?2
  UNION ALL SELECT 'run',r.id,r.updated_at_ms,json_object(
   'id',r.id,'revision',CAST(r.revision AS TEXT),'state',r.state,'baseSha',r.base_sha,
   'baseRef',json_extract(r.repository_base_json,'$.base_ref'),'repository',json_extract(r.repository_base_json,'$.repository_url'),
@@ -79,12 +85,13 @@ encoded AS MATERIALIZED (
  ROW_NUMBER() OVER(ORDER BY
   CASE kind
    WHEN 'requirement' THEN 0
-   WHEN 'run' THEN 1
-   WHEN 'item' THEN 2
-   WHEN 'decision' THEN 3
-   WHEN 'delivery' THEN 4
-   WHEN 'criterion' THEN 5
-   ELSE 6
+   WHEN 'externalClosure' THEN 1
+   WHEN 'run' THEN 2
+   WHEN 'item' THEN 3
+   WHEN 'decision' THEN 4
+   WHEN 'delivery' THEN 5
+   WHEN 'criterion' THEN 6
+   ELSE 7
   END,
   at_ms DESC, kind, record_id
  ) AS ordinal

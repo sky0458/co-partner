@@ -34,6 +34,7 @@ pub(super) fn tools() -> Vec<Tool> {
         tool::<ProjectMemberSet,MembershipResult>("co_partner_project_member_set","设置项目成员角色；撤权废止相关租约并等待对账。",false,true),
         tool::<RequirementCreate,RequirementResult>("co_partner_requirement_create","Persist a draft requirement and its immutable first version.",false,false),
         tool::<RequirementUpdate,RequirementResult>("co_partner_requirement_update","Append a new immutable requirement version using expected_revision. Active runs freeze the head.",false,true),
+        tool::<RequirementCloseExternal,RequirementResult>("co_partner_requirement_close_external","仅实际人类OWNER确认当前DRAFT/完全未执行READY版本的外部完成或被替代；CAS、证据指针、保留历史，不伪造平台DONE或任何执行。",false,true),
         tool::<RequirementActivate,ActivationResult>("co_partner_requirement_activate","原子冻结当前需求、策略和完整执行计划；基准SHA尚须实际Git核验。",false,false),
         tool::<WorkItemClaim,ClaimResult>("co_partner_work_item_claim","领取当前实际DEVELOP、REVIEW、VALIDATE（Test）阶段；新流程通用Agent默认可逐阶段领取，独立性按策略，校验可信Git及当前授权。",false,false),
         tool::<ExecutionHeartbeat,Execution>("co_partner_execution_heartbeat","严格身份、fence、序号及当前安全策略核验后续租；过期或撤权不可复活。",false,false),

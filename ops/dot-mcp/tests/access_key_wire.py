@@ -1,15 +1,21 @@
 """Local HTTPS wire test: compile-time transient CA and synthetic credential provider only; no user Keychain, trust changes, or production network."""
-import pty, select, time, uuid, errno, base64, contextlib, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading
+import pty, select, time, uuid, errno, base64, contextlib, copy, http.server, json, os, secrets, ssl, subprocess, sys, tempfile, threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from build import generate,profile,SNAP
+from build import generate,profile,SNAP,OWNER_EXTENSION
 def run(*args):
     p=subprocess.run([str(a) for a in args],capture_output=True,timeout=90)
     if p.returncode: raise RuntimeError('command failed '+str(args[0])+': '+p.stderr.decode(errors="replace")[:260])
     return p.stdout
 def main():
     with tempfile.TemporaryDirectory(prefix='copartner-fixture-') as td,contextlib.ExitStack() as stack:
-        root=Path(td).resolve();tools=json.loads(SNAP.read_text()); raw='cpk_'+secrets.token_urlsafe(32);calls=[];tickets={};validkeys={};swift=Path(__file__).resolve().parents[1]
+        root=Path(td).resolve()
+        extended_tools=json.loads(SNAP.read_text())
+        core_tools=[copy.deepcopy(t) for t in extended_tools if t['name']!=OWNER_EXTENSION]
+        legacy_tools=copy.deepcopy(core_tools)
+        next(t for t in legacy_tools if t['name']=='co_partner_project_policy_update')['inputSchema']['properties'].pop('migrate_run')
+        tools=legacy_tools
+        raw='cpk_'+secrets.token_urlsafe(32);calls=[];tickets={};validkeys={};swift=Path(__file__).resolve().parents[1]
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args):pass
             def send(self,status,data):
@@ -113,6 +119,45 @@ def main():
         tty('enroll',[],False);assert not calls
         assert cli(['verify'])=={'initialize':'PASS','tools':41,'read_only':16,'project_list':'PASS','visible_projects':1,'registered_client_id':ident,'automatic_execution':False}
         assert calls==['initialize','notifications/initialized','tools/list','tools/call','co_partner_project_list']
+        # Exact rolling cutover across all three actual top-level reviewed catalog shapes.
+        ordinary={t['name'] for t in legacy_tools}
+        for tools,server_count in [(legacy_tools,41),(core_tools,41),(extended_tools,42)]:
+            info=cli(['verify'])
+            assert info['tools']==41 and info['read_only']==16 and info['registered_client_id']==ident
+            assert info.get('server_tools',41)==server_count
+            assert info.get('owner_only_tools',[])==([OWNER_EXTENSION] if server_count==42 else [])
+            allowed=cli(['tools'])
+            assert len(allowed)==41 and {t['name'] for t in allowed}==ordinary
+        # Recognized Owner-only extension is not an approved local operation.
+        extension=next(t for t in extended_tools if t['name']==OWNER_EXTENSION)
+        ext_args={k:'fixture' for k in extension['inputSchema']['required']};ext_args['idempotency_key']='fixture-idempotent-owner-01'
+        ext=json.dumps({'name':OWNER_EXTENSION,'arguments':ext_args}).encode()
+        before=len(calls);cli(['plan'],ext,False);cli(['read'],ext,False)
+        cli(['apply','--intent','0'*64,str(int(time.time())+30),'--approval-ref','fixture-no-owner','--result',str(root/'owner-result')],ext,False)
+        assert len(calls)==before and not (root/'owner-result').exists()
+
+        # A catalog with an unknown name, altered risk or unexpected argument is not
+        # accepted just because it counts 41 or 42 entries. Discovery precedes every call.
+        for corruption in ['unknown','risk','property','missing','owner-risk']:
+            tools=copy.deepcopy(extended_tools)
+            if corruption=='unknown':tools[-1]['name']='untrusted_extra'
+            elif corruption=='risk':next(t for t in tools if t['name']=='co_partner_requirement_create')['annotations']['readOnlyHint']=True
+            elif corruption=='property':next(t for t in tools if t['name']=='co_partner_requirement_create')['inputSchema']['properties']['extra']={'type':'string'}
+            elif corruption=='owner-risk':next(t for t in tools if t['name']==OWNER_EXTENSION)['annotations']['destructiveHint']=False
+            else:tools.pop(next(i for i,t in enumerate(tools) if t['name']=='co_partner_requirement_create'))
+            before=len(calls);cli(['verify'],ok=False);assert 'tools/call' not in calls[before:]
+
+        # A current-shape intent with migrate_run cannot accidentally submit to the old
+        # server. The exact legacy server is accepted for existing operations, but this
+        # new optional field must be advertised before mutation.
+        old_policy_tool=next(t for t in core_tools if t['name']=='co_partner_project_policy_update')
+        policy_args={k:'fixture' for k in old_policy_tool['inputSchema']['required']}
+        policy_args['idempotency_key']='fixture-idempotent-migration-001';policy_args['migrate_run']={'run_id':'fixture','expected_run_revision':'1'}
+        new_intent=json.dumps({'name':'co_partner_project_policy_update','arguments':policy_args}).encode()
+        tools=legacy_tools;planned=cli(['plan'],new_intent);before=len(calls)
+        cli(['apply','--intent',planned['intent_sha256'],str(planned['expires_unix']),'--approval-ref','fixture-old-schema','--result',str(root/'old-schema-result')],new_intent,False)
+        assert 'tools/call' not in calls[before:]
+        tools=extended_tools
         for mode in ['mismatch','denied']:
             _,wrong=ticket(mode);en('re-enroll','REPLACE '+ident,wrong,False)
             assert cli(['verify'])['registered_client_id']==ident
@@ -131,9 +176,11 @@ def main():
             name=tool['name']; arg={k:'fixture' for k in tool['inputSchema'].get('required',[])}
             if not tool['annotations']['readOnlyHint']:arg['idempotency_key']='fixture-idempotency-001'
             payload=json.dumps({'name':name,'arguments':arg}).encode()
-            if tool['annotations']['readOnlyHint']:cli(['plan'],payload,False)
+            if name==OWNER_EXTENSION:
+                cli(['plan'],payload,False);cli(['read'],payload,False)
+            elif tool['annotations']['readOnlyHint']:cli(['plan'],payload,False)
             else:
                 cli(['read'],payload,False);pp=cli(['plan'],payload); assert pp['registered_client_id']==newid and not pp['submitted']
-        print('PASS: local TLS registration + Bearer MCP; 41 tool matrix, real enroll/re-enroll CLI, no secret output, wrong nested binding/failed discover leave old slot unchanged, old approval fails after new registration. Isolated storage model; no user Keychain touched.')
+        print('PASS: local TLS registration + Bearer MCP; 41 callable tool matrix across exact legacy41/core41/extended42, Owner-only denial, schema tamper and old-shape write rejection, real enroll/re-enroll CLI, no secret output, wrong nested binding/failed discover leave old slot unchanged, old approval fails after new registration. Isolated storage model; no user Keychain touched.')
 if __name__=='__main__':main()
 

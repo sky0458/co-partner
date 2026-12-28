@@ -13,6 +13,7 @@ MIGRATIONS = ROOT / "migrations/sqlite"
 DICT = DOC / "data-dictionary.zh-CN.md"
 FINGERPRINT = MIGRATIONS / "schema.sha256"
 TABLE = {
+    "requirement_external_closures": "需求外部结案事实：由真实授权 OWNER 记录特定不可变内容版本已在外部完成或被替代，保留证据来源及原运行取消关联，绝不伪造平台 DONE。",
     "web_jwt_signing":"独立浏览器 JWT 私有签发密钥；仅本机保护库访问，轮换使旧会话失效。",
     "web_jwt_sessions":"浏览器独立七日会话与持久撤销黑名单；仅保存标识摘要、绝不保存原 JWT。",
     "web_jwt_events":"浏览器会话新增、撤销、密钥轮换的独立追加审计。",
@@ -260,6 +261,8 @@ TIME = {
     "purge_after_ms":"幂等回执允许清理", "occurred_at_ms":"审计事实发生",
 }
 ENUM = {
+    "EXTERNAL_COMPLETED": "外部真实完成，由 OWNER 记录外部来源；不表示平台交付",
+    "SUPERSEDED": "该内容版本已被替代，不影响新版本",
     "COMPLETED":"外部已完成，非本系统DONE",
     "CANDIDATE_DELIVERED":"候选已交付，非正式上线",
     "DEVICE_UNVERIFIED":"设备尚未实际验收",
@@ -405,6 +408,21 @@ def current_meaning(name, field):
     return CURRENT_FIELD.get((name, field), meaning(name, field))
 
 def meaning(name, field):
+    if name == "requirement_external_closures":
+        details = {
+            "id": "独立结案事实 UUID，由服务端生成。",
+            "project_id": "所属项目 UUID，参与复合外键和查询授权范围。",
+            "requirement_id": "需求稳定 UUID，参与复合外键。",
+            "requirement_version": "精确冻结需求内容版本；同一版本最多一条不可更新、不可删除的结案记录。",
+            "disposition": "外部处置类型，不对应平台运行 DONE。",
+            "reason": "由真实 OWNER 记录的理由；1–4096 UTF8 字节。",
+            "evidence_refs_json": "由领域层核验结构的外部证据引用数组，1–20 项且总编码不超过64KiB；引用不等于平台核验结果。",
+            "occurred_at_ms": "外部事实实际发生UTC毫秒时间，未知可空；不晚于记录时间。",
+            "recorded_at_ms": "可信服务端记录UTC毫秒时间，非客户端自报。",
+            "recorded_by": "实际完成结案授权的人类 OWNER 主体 UUID。",
+            "cancelled_run_id": "如存在经本次结案安全取消的运行，仅关联同项目、同需求真实 Run；未取消则为空。",
+        }
+        return details[field]
     if name == "identity_admin_events":
         details = {"key_id":"密钥变更后的公开UUID（撤销或删除时指被操作的密钥）；不含秘密或摘要。", "previous_key_id":"轮换前密钥的公开UUID；非轮换事件为空。", "client_id":"事件所涉及客户端的公开标识符；密钥事件记录已登记客户端，不以密钥ID冒充。", "principal_id":"实际通过认证的管理员或邀请/回执绑定的执行主体UUID；非身份事件可为空。"}
         if field in details: return details[field]
@@ -498,6 +516,11 @@ def render(source):
                     lines += [f"- `{index}`：{CURRENT_INDEX.get(index, INDEX[index])}。", f"  `{ddl.replace(chr(10), ' ')}`"]
                 else:
                     lines += [f"- `{index}`：SQLite 根据主键/UNIQUE 约束自动创建。"]
+            triggers = conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? ORDER BY name",(name,)).fetchall()
+            if triggers:
+                lines += ["", "**不可变事实触发器（实际 DDL）：**"]
+                for trigger, ddl in triggers:
+                    lines += [f"- `{trigger}`", "", "```sql", ddl + ";", "```"]
             lines.append("")
         conn.close()
     return "\n".join(lines).rstrip() + "\n"

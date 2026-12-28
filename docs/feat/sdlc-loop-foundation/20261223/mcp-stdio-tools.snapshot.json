@@ -10715,7 +10715,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         },
@@ -11317,6 +11319,664 @@
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "仅实际人类OWNER确认当前DRAFT/完全未执行READY版本的外部完成或被替代；CAS、证据指针、保留历史，不伪造平台DONE或任何执行。",
+    "inputSchema": {
+      "$defs": {
+        "ExternalClosureDisposition": {
+          "description": "Explicit human Owner disposition; never a synthetic platform delivery.",
+          "enum": [
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
+        "RequirementReference": {
+          "additionalProperties": false,
+          "description": "A reference, not an instruction to fetch an arbitrary resource.",
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label",
+            "uri"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "disposition": {
+          "$ref": "#/$defs/ExternalClosureDisposition"
+        },
+        "evidence_refs": {
+          "description": "Source pointers explicitly provided by Owner; never fetched or treated as provider proofs.",
+          "items": {
+            "$ref": "#/$defs/RequirementReference"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "expected_revision": {
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "expected_run_revision": {
+          "description": "READY requires this exact current Run revision; DRAFT must omit it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_version": {
+          "pattern": "^[1-9][0-9]{0,18}$",
+          "type": "string"
+        },
+        "idempotency_key": {
+          "maxLength": 128,
+          "minLength": 16,
+          "pattern": "^[!-~]+$",
+          "type": "string"
+        },
+        "occurred_at": {
+          "description": "Known actual external occurrence, when available; never fabricate a date.",
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "reason": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requirement_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_id",
+        "requirement_id",
+        "expected_revision",
+        "expected_version",
+        "idempotency_key",
+        "disposition",
+        "reason",
+        "evidence_refs"
+      ],
+      "type": "object"
+    },
+    "name": "co_partner_requirement_close_external",
+    "outputSchema": {
+      "$defs": {
+        "AcceptanceCriterion": {
+          "additionalProperties": false,
+          "description": "Stable criterion ID within an immutable requirement version.",
+          "properties": {
+            "id": {
+              "description": "验收项稳定 ID，最多 256 UTF-8 字节。",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "text": {
+              "description": "验收项文本，最多 4096 UTF-8 字节。",
+              "maxLength": 4096,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
+        "ApiFailure": {
+          "additionalProperties": false,
+          "description": "Safe business error response, not a transport protocol error.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            },
+            "ok": {
+              "const": false,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "error"
+          ],
+          "type": "object"
+        },
+        "ApiSuccess": {
+          "additionalProperties": false,
+          "description": "Full successful business response; mutations persist it verbatim for replay.",
+          "properties": {
+            "api_version": {
+              "type": "string"
+            },
+            "ok": {
+              "const": true,
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/RequirementResult"
+            },
+            "server_time": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "api_version",
+            "request_id",
+            "server_time",
+            "ok",
+            "result"
+          ],
+          "type": "object"
+        },
+        "BaseVerification": {
+          "enum": [
+            "UNVERIFIED",
+            "VERIFIED"
+          ],
+          "type": "string"
+        },
+        "ControlError": {
+          "additionalProperties": false,
+          "description": "A safe, technology-neutral business error; no raw SQL, path, token or stack trace.",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "details": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "retryable",
+            "details"
+          ],
+          "type": "object"
+        },
+        "ErrorCode": {
+          "description": "Stable API error identifiers. Technical diagnostics remain server-side.",
+          "enum": [
+            "INVALID_ARGUMENT",
+            "LIMIT_EXCEEDED",
+            "AUTHENTICATION_REQUIRED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "REVISION_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
+            "INVALID_TRANSITION",
+            "ACTIVE_EXECUTION",
+            "PROJECT_DISABLED",
+            "RUN_PAUSED",
+            "DEPENDENCY_UNMET",
+            "PLAN_INVALID",
+            "PLAN_CYCLE",
+            "PLAN_FROZEN",
+            "LEASE_EXPIRED",
+            "STALE_FENCE",
+            "EXECUTION_REVOKED",
+            "HEARTBEAT_SEQUENCE_CONFLICT",
+            "CANDIDATE_MISMATCH",
+            "EVIDENCE_REQUIRED",
+            "EVIDENCE_UNVERIFIED",
+            "REVIEW_CONFLICT",
+            "REVIEW_INDEPENDENCE_REQUIRED",
+            "FINDING_UNRESOLVED",
+            "DECISION_REQUIRED",
+            "RECONCILIATION_REQUIRED",
+            "DELIVERY_GATE_FAILED",
+            "RETRY_LIMIT_REACHED",
+            "CURSOR_INVALID",
+            "CURSOR_EXPIRED",
+            "DB_BUSY",
+            "SERVICE_UNAVAILABLE",
+            "INTERNAL_ERROR"
+          ],
+          "type": "string"
+        },
+        "ExternalClosure": {
+          "additionalProperties": false,
+          "properties": {
+            "cancelled_run_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposition": {
+              "$ref": "#/$defs/ExternalClosureDisposition"
+            },
+            "evidence_refs": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "occurred_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "type": "string"
+            },
+            "recorded_by": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "disposition",
+            "reason",
+            "evidence_refs",
+            "occurred_at",
+            "recorded_at",
+            "recorded_by",
+            "cancelled_run_id"
+          ],
+          "type": "object"
+        },
+        "ExternalClosureDisposition": {
+          "description": "Explicit human Owner disposition; never a synthetic platform delivery.",
+          "enum": [
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
+        "RepositoryBase": {
+          "additionalProperties": false,
+          "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
+          "properties": {
+            "base_ref": {
+              "type": "string"
+            },
+            "repository_url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository_url",
+            "base_ref"
+          ],
+          "type": "object"
+        },
+        "Requirement": {
+          "additionalProperties": false,
+          "properties": {
+            "created_at": {
+              "type": "string"
+            },
+            "derived_status": {
+              "$ref": "#/$defs/RequirementStatus"
+            },
+            "external_ref": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "head_version": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "latest_run_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "priority": {
+              "format": "uint8",
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "external_ref",
+            "head_version",
+            "priority",
+            "revision",
+            "derived_status",
+            "latest_run_id",
+            "created_at",
+            "updated_at"
+          ],
+          "type": "object"
+        },
+        "RequirementReference": {
+          "additionalProperties": false,
+          "description": "A reference, not an instruction to fetch an arbitrary resource.",
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label",
+            "uri",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        "RequirementResult": {
+          "additionalProperties": false,
+          "properties": {
+            "external_closure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalClosure"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Owner-attested external conclusion of the selected immutable version, not platform DONE."
+            },
+            "requirement": {
+              "$ref": "#/$defs/Requirement"
+            },
+            "run": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Run"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "version": {
+              "$ref": "#/$defs/RequirementVersion"
+            }
+          },
+          "required": [
+            "requirement",
+            "version",
+            "run"
+          ],
+          "type": "object"
+        },
+        "RequirementStatus": {
+          "description": "Derived requirement state; not a mutable status column.",
+          "enum": [
+            "DRAFT",
+            "READY",
+            "ACTIVE",
+            "PAUSED",
+            "CANCELLING",
+            "CANCELLED",
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
+        "RequirementVersion": {
+          "additionalProperties": false,
+          "properties": {
+            "acceptance_criteria": {
+              "items": {
+                "$ref": "#/$defs/AcceptanceCriterion"
+              },
+              "type": "array"
+            },
+            "body_markdown": {
+              "type": "string"
+            },
+            "content_sha256": {
+              "type": "string"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "references": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project_id",
+            "requirement_id",
+            "version",
+            "title",
+            "body_markdown",
+            "acceptance_criteria",
+            "references",
+            "content_sha256",
+            "created_by",
+            "created_at"
+          ],
+          "type": "object"
+        },
+        "Run": {
+          "additionalProperties": false,
+          "properties": {
+            "base_sha": {
+              "type": "string"
+            },
+            "base_verification": {
+              "$ref": "#/$defs/BaseVerification",
+              "description": "基准 OID 仅通过格式校验、尚未由可信 Git manager 核验时为 UNVERIFIED。"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "delivery_item_id": {
+              "type": "string"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "policy_digest": {
+              "type": "string"
+            },
+            "policy_version": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "repository_base": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RepositoryBase"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "需求所用受信仓库和基准分支；历史数据为空时保留原项目基线。"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "run_no": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/RunState"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "run_no",
+            "policy_version",
+            "policy_digest",
+            "base_sha",
+            "base_verification",
+            "state",
+            "revision",
+            "delivery_item_id",
+            "created_at",
+            "ended_at"
+          ],
+          "type": "object"
+        },
+        "RunState": {
+          "enum": [
+            "ACTIVE",
+            "PAUSED",
+            "CANCELLING",
+            "CANCELLED",
+            "DONE"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ApiSuccess"
+        },
+        {
+          "$ref": "#/$defs/ApiFailure"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
@@ -11629,6 +12289,75 @@
           ],
           "type": "string"
         },
+        "ExternalClosure": {
+          "additionalProperties": false,
+          "properties": {
+            "cancelled_run_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposition": {
+              "$ref": "#/$defs/ExternalClosureDisposition"
+            },
+            "evidence_refs": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "occurred_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "type": "string"
+            },
+            "recorded_by": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "disposition",
+            "reason",
+            "evidence_refs",
+            "occurred_at",
+            "recorded_at",
+            "recorded_by",
+            "cancelled_run_id"
+          ],
+          "type": "object"
+        },
+        "ExternalClosureDisposition": {
+          "description": "Explicit human Owner disposition; never a synthetic platform delivery.",
+          "enum": [
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
         "RepositoryBase": {
           "additionalProperties": false,
           "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
@@ -11730,6 +12459,17 @@
         "RequirementResult": {
           "additionalProperties": false,
           "properties": {
+            "external_closure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalClosure"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Owner-attested external conclusion of the selected immutable version, not platform DONE."
+            },
             "requirement": {
               "$ref": "#/$defs/Requirement"
             },
@@ -11763,7 +12503,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         },
@@ -12136,6 +12878,75 @@
           ],
           "type": "string"
         },
+        "ExternalClosure": {
+          "additionalProperties": false,
+          "properties": {
+            "cancelled_run_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposition": {
+              "$ref": "#/$defs/ExternalClosureDisposition"
+            },
+            "evidence_refs": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "occurred_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "type": "string"
+            },
+            "recorded_by": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "disposition",
+            "reason",
+            "evidence_refs",
+            "occurred_at",
+            "recorded_at",
+            "recorded_by",
+            "cancelled_run_id"
+          ],
+          "type": "object"
+        },
+        "ExternalClosureDisposition": {
+          "description": "Explicit human Owner disposition; never a synthetic platform delivery.",
+          "enum": [
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
         "RepositoryBase": {
           "additionalProperties": false,
           "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
@@ -12237,6 +13048,17 @@
         "RequirementResult": {
           "additionalProperties": false,
           "properties": {
+            "external_closure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalClosure"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Owner-attested external conclusion of the selected immutable version, not platform DONE."
+            },
             "requirement": {
               "$ref": "#/$defs/Requirement"
             },
@@ -12270,7 +13092,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         },
@@ -12940,7 +13764,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         }
@@ -13224,7 +14050,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         }
@@ -14158,6 +14986,75 @@
           ],
           "type": "string"
         },
+        "ExternalClosure": {
+          "additionalProperties": false,
+          "properties": {
+            "cancelled_run_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposition": {
+              "$ref": "#/$defs/ExternalClosureDisposition"
+            },
+            "evidence_refs": {
+              "items": {
+                "$ref": "#/$defs/RequirementReference"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "occurred_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "recorded_at": {
+              "type": "string"
+            },
+            "recorded_by": {
+              "type": "string"
+            },
+            "requirement_id": {
+              "type": "string"
+            },
+            "requirement_version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "project_id",
+            "requirement_id",
+            "requirement_version",
+            "disposition",
+            "reason",
+            "evidence_refs",
+            "occurred_at",
+            "recorded_at",
+            "recorded_by",
+            "cancelled_run_id"
+          ],
+          "type": "object"
+        },
+        "ExternalClosureDisposition": {
+          "description": "Explicit human Owner disposition; never a synthetic platform delivery.",
+          "enum": [
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
+          ],
+          "type": "string"
+        },
         "RepositoryBase": {
           "additionalProperties": false,
           "description": "仅接受部署注册表已授权给此项目的仓库与完整 refs/heads 引用。",
@@ -14259,6 +15156,17 @@
         "RequirementResult": {
           "additionalProperties": false,
           "properties": {
+            "external_closure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalClosure"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Owner-attested external conclusion of the selected immutable version, not platform DONE."
+            },
             "requirement": {
               "$ref": "#/$defs/Requirement"
             },
@@ -14292,7 +15200,9 @@
             "PAUSED",
             "CANCELLING",
             "CANCELLED",
-            "DONE"
+            "DONE",
+            "EXTERNAL_COMPLETED",
+            "SUPERSEDED"
           ],
           "type": "string"
         },

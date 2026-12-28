@@ -165,7 +165,7 @@ def main():
         # may be obtained from a legacy NULL digest without the current password.
         local_tty(new, db, env, "account-recover-login", ["oldadmin"], ok=False)
         with sqlite3.connect(db) as c:
-            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone() == (18,)
+            assert c.execute("SELECT max(version) FROM _sqlx_migrations WHERE success=1").fetchone() == (19,)
             assert c.execute("SELECT recovery_digest,credential_checkpoint FROM identity_accounts WHERE principal_id=?", (pid,)).fetchone() == (None, None)
             assert c.execute("SELECT password_phc,is_admin,enabled FROM identity_accounts WHERE principal_id=?", (pid,)).fetchone() == account
             assert_legacy_credentials_gone(c)

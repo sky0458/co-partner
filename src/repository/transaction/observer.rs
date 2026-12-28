@@ -124,6 +124,8 @@ impl SqliteTransaction {
                       'requirements',(SELECT count(*) FROM requirements r WHERE r.project_id=d.id AND r.archived_at_ms IS NULL),\
                       'active',(SELECT count(*) FROM requirement_runs u WHERE u.project_id=d.id AND u.state IN ('ACTIVE','PAUSED','CANCELLING')),\
                       'done',(SELECT count(*) FROM requirement_runs u JOIN requirements r ON r.id=u.requirement_id AND r.project_id=u.project_id AND r.head_version=u.requirement_version WHERE u.project_id=d.id AND r.archived_at_ms IS NULL AND u.state='DONE'),\
+                      'externalCompleted',(SELECT count(*) FROM requirement_external_closures c JOIN requirements r ON (r.project_id,r.id,r.head_version)=(c.project_id,c.requirement_id,c.requirement_version) WHERE c.project_id=d.id AND c.disposition='EXTERNAL_COMPLETED' AND r.archived_at_ms IS NULL),\
+                      'superseded',(SELECT count(*) FROM requirement_external_closures c JOIN requirements r ON (r.project_id,r.id,r.head_version)=(c.project_id,c.requirement_id,c.requirement_version) WHERE c.project_id=d.id AND c.disposition='SUPERSEDED' AND r.archived_at_ms IS NULL),\
                       'members',(SELECT count(DISTINCT m.principal_id) FROM project_members m WHERE m.project_id=d.id AND m.revoked_at_ms IS NULL),\
                       'inflight',(SELECT count(*) FROM executions e WHERE e.project_id=d.id AND e.state IN ('LEASED','RUNNING') AND min(e.lease_expires_at_ms,e.hard_deadline_ms)>?6)\
                      ) FROM d ORDER BY label,id"

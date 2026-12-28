@@ -83,6 +83,25 @@ def main():
         rejected(conn,"UPDATE work_items SET phase='INVALID' WHERE id='item-a'")
         rejected(conn,"UPDATE work_items SET candidate_epoch=1,candidate_sha=? WHERE id='item-a'",(SHA,))
         rejected(conn,"UPDATE requirement_runs SET policy_version=999 WHERE id='run-a'")
+        # External dispositions are version-bound immutable facts, not fake
+        # executions. These are technical DDL rejection tests, not authorization.
+        closure = """INSERT INTO requirement_external_closures
+            (id,project_id,requirement_id,requirement_version,disposition,reason,evidence_refs_json,
+             occurred_at_ms,recorded_at_ms,recorded_by,cancelled_run_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
+        fact = ("closure-a","a","req-a",1,"EXTERNAL_COMPLETED","external result",
+                '[{"label":"receipt","uri":"https://example.test/receipt"}]',0,1,"human",None)
+        for position,bad in [
+            (1,"b"),(2,"req-b"),(3,999),(4,"DONE"),(5,""),(5,"x"*4097),
+            (6,"{}"),(6,"[]"),(6,"["+",".join(["{}"]*21)+"]"),
+            (6,'[{"label":"'+"x"*65536+'"}]'),(7,-1),(7,2),(8,-1),(9,"absent"),(10,"run-b"),
+        ]:
+            changed=list(fact);changed[position]=bad
+            rejected(conn,closure,changed)
+        conn.execute(closure,fact)
+        rejected(conn,closure,("duplicate",*fact[1:]))
+        rejected(conn,"UPDATE requirement_external_closures SET reason='overwrite' WHERE id='closure-a'")
+        rejected(conn,"DELETE FROM requirement_external_closures WHERE id='closure-a'")
+        assert conn.execute("SELECT disposition FROM requirement_external_closures WHERE id='closure-a'").fetchone()==("EXTERNAL_COMPLETED",)
         conn.execute("INSERT INTO idempotency_receipts VALUES ('human','a','a','create','test-key',?,'{}',0,NULL)",(DIGEST,))
         rejected(conn,"INSERT INTO idempotency_receipts VALUES ('human','a','a','create','test-key',?,'{}',0,NULL)",(DIGEST,))
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -107,6 +126,7 @@ def main():
         reopened=connect(path)
         assert reopened.execute("SELECT count(*) FROM executions WHERE project_id='a'").fetchone()[0]==2
         assert reopened.execute("SELECT count(*) FROM idempotency_receipts").fetchone()[0]==1
+        assert reopened.execute("SELECT count(*) FROM requirement_external_closures").fetchone()[0]==1
         reopened.close()
         print(f"SQLite {sqlite3.sqlite_version}: {table_count} tables; DDL/FK/CHECK/unique/reopen checks passed; 32 candidate inserts (8 workers; not real claim) -> {successful} live attempt.")
 

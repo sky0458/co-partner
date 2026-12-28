@@ -699,3 +699,236 @@ async fn task_projection_respects_frozen_native_and_legacy_mixed_dag_phases() {
         assert_eq!(full, visible, "optimized list/board vs general projection");
     }
 }
+
+#[tokio::test]
+async fn external_closure_observer_fast_facets_history_and_scope() {
+    use co_partner::contracts::observer::Observation;
+    let (_dir, _store, domain) = fixture().await;
+    let project = domain
+        .project()
+        .project_register(&auth(ADMIN, true), project_command(9930))
+        .await
+        .unwrap()
+        .result
+        .project;
+    let mut private = project_command(9931);
+    private.owner_principal_id = STRANGER.into();
+    let other = domain
+        .project()
+        .project_register(&auth(ADMIN, true), private)
+        .await
+        .unwrap()
+        .result
+        .project;
+    let mut closed = Vec::new();
+    for (index, disposition) in [
+        (0, "EXTERNAL_COMPLETED"),
+        (1, "SUPERSEDED"),
+        (2, "EXTERNAL_COMPLETED"),
+        (3, "SUPERSEDED"),
+    ] {
+        let req = domain
+            .requirement()
+            .requirement_create(
+                &auth(OWNER, false),
+                requirement_command(&project.id, 9940 + index),
+            )
+            .await
+            .unwrap()
+            .result
+            .requirement;
+        let result=domain.requirement().requirement_close_external(&auth(OWNER,false),
+            serde_json::from_value(json!({"project_id":project.id,"requirement_id":req.id,
+                "expected_version":"1","expected_revision":"1","idempotency_key":key(9950+index),
+                "disposition":disposition,"reason":"External Owner source",
+                "evidence_refs":[{"label":"External result","uri":"https://example.invalid/result","sha256":null}]})).unwrap()
+        ).await.unwrap().result;
+        assert!(result.run.is_none());
+        closed.push(result);
+    }
+    // Archive one closed head and edit another closed version. Only the first
+    // two remain on the current, unarchived board and project counters.
+    domain
+        .requirement()
+        .web_requirement_archive(
+            &auth(OWNER, false),
+            co_partner::contracts::web_admin::ArchiveRequirement {
+                project_id: project.id.clone(),
+                requirement_id: closed[2].requirement.id.clone(),
+                expected_revision: closed[2].requirement.revision.clone(),
+                idempotency_key: key(9960),
+                archived: true,
+                reason: "Archive fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let newer=domain.requirement().requirement_update(&auth(OWNER,false),
+        serde_json::from_value(json!({"project_id":project.id,"requirement_id":closed[3].requirement.id,
+                "expected_revision":closed[3].requirement.revision,"idempotency_key":key(9961),
+                "title":"New version","body_markdown":"New content","acceptance_criteria":[{"id":"criterion-1","text":"New criterion"}],
+                "reason":"New version"})).unwrap()
+    ).await.unwrap().result;
+    assert_eq!(newer.requirement.derived_status, RequirementStatus::Draft);
+    let private_req = domain
+        .requirement()
+        .requirement_create(&auth(STRANGER, false), requirement_command(&other.id, 9962))
+        .await
+        .unwrap()
+        .result
+        .requirement;
+    domain.requirement().requirement_close_external(&auth(STRANGER,false),
+        serde_json::from_value(json!({"project_id":other.id,"requirement_id":private_req.id,"expected_version":"1",
+            "expected_revision":"1","idempotency_key":key(9963),"disposition":"EXTERNAL_COMPLETED",
+            "reason":"Private result","evidence_refs":[{"label":"Private","uri":"https://example.invalid/private","sha256":null}]})).unwrap()
+    ).await.unwrap();
+    // At least one current closure is off-page under a single-row page,
+    // regardless of wall clock ties (no sleeps or synthetic data mutations).
+    for index in 0..4 {
+        domain
+            .requirement()
+            .requirement_create(
+                &auth(OWNER, false),
+                requirement_command(&project.id, 9970 + index),
+            )
+            .await
+            .unwrap();
+    }
+    for page in [0, 1, 2, 3, 6, 10] {
+        let q: Observation =
+            serde_json::from_value(json!({"topic":"tasks","limit":1,"page":page})).unwrap();
+        let mut general = q.clone();
+        general.keyword = Some(String::new());
+        let fast = domain
+            .observer()
+            .observe(&auth(OWNER, false), &q)
+            .await
+            .unwrap();
+        let full = domain
+            .observer()
+            .observe(&auth(OWNER, false), &general)
+            .await
+            .unwrap();
+        assert_eq!(fast, full, "page={page}");
+        assert_eq!(fast.meta["total"], 7);
+        assert_eq!(
+            fast.meta["counts"],
+            json!({"DRAFT":5,"EXTERNAL_COMPLETED":1,"SUPERSEDED":1})
+        );
+        assert_eq!(fast.meta["stageCounts"], json!({"TODO":5,"DONE":2}));
+    }
+    let board: Observation =
+        serde_json::from_value(json!({"topic":"tasks","board":true,"limit":20})).unwrap();
+    let all = domain
+        .observer()
+        .observe(&auth(OWNER, false), &board)
+        .await
+        .unwrap();
+    assert_eq!(all.meta["stageCounts"]["DONE"], 2);
+    for r in closed.iter().take(2) {
+        let row = all
+            .rows
+            .iter()
+            .find(|x| x["id"] == r.requirement.id)
+            .unwrap();
+        assert_eq!(row["stage"], "DONE");
+        assert_eq!(
+            row["status"],
+            serde_json::to_value(r.requirement.derived_status).unwrap()
+        );
+        assert!(row["run"].is_null());
+        assert_eq!(row["attention"], 0);
+    }
+    let status_q: Observation =
+        serde_json::from_value(json!({"topic":"tasks","status":"SUPERSEDED","limit":20})).unwrap();
+    let filtered = domain
+        .observer()
+        .observe(&auth(OWNER, false), &status_q)
+        .await
+        .unwrap();
+    assert_eq!(filtered.rows.len(), 1);
+    assert_eq!(filtered.rows[0]["id"], closed[1].requirement.id);
+    assert_eq!(filtered.meta["stageCounts"], json!({"DONE":1}));
+    let projects: Observation =
+        serde_json::from_value(json!({"topic":"projects","limit":20})).unwrap();
+    let counts = domain
+        .observer()
+        .observe(&auth(OWNER, false), &projects)
+        .await
+        .unwrap();
+    assert_eq!(counts.rows.len(), 1);
+    assert_eq!(counts.rows[0]["externalCompleted"], 1);
+    assert_eq!(counts.rows[0]["superseded"], 1);
+    assert_eq!(counts.rows[0]["done"], 0);
+    let summary = domain
+        .project()
+        .project_get(&auth(OWNER, false), &project.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary
+            .status_summary
+            .requirements_by_status
+            .get("EXTERNAL_COMPLETED"),
+        Some(&2)
+    ); // includes archived as before
+    assert_eq!(
+        summary
+            .status_summary
+            .requirements_by_status
+            .get("SUPERSEDED"),
+        Some(&1)
+    );
+    assert!(!summary
+        .status_summary
+        .requirements_by_status
+        .contains_key("DONE"));
+    let detail: Observation = serde_json::from_value(json!({"topic":"detail","project":project.id,
+        "requirement":closed[3].requirement.id,"limit":100}))
+    .unwrap();
+    let history = domain
+        .observer()
+        .observe(&auth(OWNER, false), &detail)
+        .await
+        .unwrap();
+    assert_eq!(history.meta["currentHeadStatus"], "DRAFT");
+    assert_eq!(history.meta["externalClosureEligible"], true);
+    assert!(history.meta["currentRunRevision"].is_null());
+    let old = history
+        .rows
+        .iter()
+        .find(|r| r["kind"] == "externalClosure")
+        .unwrap();
+    assert_eq!(old["data"]["version"], 1);
+    assert_eq!(old["data"]["disposition"], "SUPERSEDED");
+    assert_eq!(old["data"]["recordedBy"], OWNER);
+    assert_eq!(old["data"]["reason"], "External Owner source");
+    assert_eq!(old["data"]["evidenceRefs"][0]["label"], "External result");
+    assert!(old["data"]["cancelledRunId"].is_null());
+    let unauthorized = domain
+        .observer()
+        .observe(&auth(STRANGER, false), &detail)
+        .await
+        .unwrap_err();
+    assert_eq!(unauthorized.code, ErrorCode::NotFound);
+    let their_board = domain
+        .observer()
+        .observe(&auth(STRANGER, false), &board)
+        .await
+        .unwrap();
+    assert_eq!(their_board.rows.len(), 1);
+    assert_eq!(their_board.rows[0]["id"], private_req.id);
+    // An actual READY, not merely UI guess, provides authoritative exact CAS.
+    let ready=domain.requirement().requirement_activate(&auth(OWNER,false),
+        serde_json::from_value(json!({"project_id":project.id,"requirement_id":newer.requirement.id,
+            "version":"2","expected_revision":newer.requirement.revision,"idempotency_key":key(9980),"base_sha":"a".repeat(40)})).unwrap()
+    ).await.unwrap().result;
+    let ready_detail = domain
+        .observer()
+        .observe(&auth(OWNER, false), &detail)
+        .await
+        .unwrap();
+    assert_eq!(ready_detail.meta["currentHeadStatus"], "READY");
+    assert_eq!(ready_detail.meta["externalClosureEligible"], true);
+    assert_eq!(ready_detail.meta["currentRunRevision"], ready.run.revision);
+}

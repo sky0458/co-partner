@@ -28,6 +28,9 @@ export type Meta = {
   defaultBaseRef?: string;
   trustedHead?: TrustedHead | null;
   actorRoles?: string[];
+  currentHeadStatus?: string;
+  externalClosureEligible?: boolean;
+  currentRunRevision?: string | null;
   allowedDeliveryModes?: string[];
 };
 export type View = {

@@ -223,11 +223,15 @@ def main(binary):
                 drawer.get_by_role("button",name="转为可执行",exact=True).first.click()
                 act_dlg=page.get_by_role("dialog",name="激活需求为可执行")
                 act_dlg.get_by_text(sha[:7],exact=False).wait_for(timeout=15000)
-                mutation("business",lambda:act_dlg.get_by_role("button",name="确认激活",exact=True).click())
-                drawer.get_by_text("ACTIVE",exact=False).wait_for(timeout=15000)
+                activated=mutation("business",lambda:act_dlg.get_by_role("button",name="确认激活",exact=True).click())
+                # Run is truly ACTIVE while the unexecuted current requirement is READY.
+                # The drawer now displays the authoritative head status, not the raw Run state.
+                assert activated["run"]["state"]=="ACTIVE" and activated["requirement"]["derived_status"]=="READY"
+                drawer.get_by_text("待执行",exact=True).first.wait_for(timeout=15000)
+                drawer.get_by_role("button",name="外部结案",exact=True).wait_for(timeout=15000)
                 drawer.get_by_role("button",name="关闭需求详情").click()
 
-                # Client onboarding 3-step wizard -> /connect -> MCP SDK 41 tools.
+                # Client onboarding 3-step wizard -> /connect -> MCP SDK 42 tools.
                 page.get_by_role("button",name="连接与权限",exact=True).click()
                 page.get_by_role("button",name="接入新客户端",exact=True).click()
                 wiz=page.get_by_role("dialog",name="接入新 MCP 客户端")
@@ -259,7 +263,7 @@ def main(binary):
                     async with httpx.AsyncClient(verify=tls,trust_env=False,headers={"Authorization":"Bearer "+ck}) as http:
                         async with streamable_http_client(resource,http_client=http) as (read,write,_):
                             async with ClientSession(read,write) as session:
-                                await session.initialize(); available=await session.list_tools();assert len(available.tools)==41
+                                await session.initialize(); available=await session.list_tools();assert len(available.tools)==42
                                 read=await session.call_tool("co_partner_project_list",{});assert not read.isError
                                 write=await session.call_tool("co_partner_project_register",{});assert write.isError
                 with ThreadPoolExecutor(max_workers=1) as pool:pool.submit(asyncio.run,sdk()).result()
@@ -357,7 +361,7 @@ def main(binary):
                 assert con.execute("pragma integrity_check").fetchone()==("ok",) and not con.execute("pragma foreign_key_check").fetchall()
                 assert con.execute("SELECT COUNT(*) FROM projects").fetchone()[0]==1
             assert page_errors==[],page_errors
-            print("PASS Chromium single-admin setup / project / deep-link / agent / requirement / auto-HEAD activate / 3-step onboarding / MCP 41 tools / grace+immediate rotation / revoke / delete / restart / digest-only DB",flush=True)
+            print("PASS Chromium single-admin setup / project / deep-link / agent / requirement / auto-HEAD activate / 3-step onboarding / MCP 42 tools / grace+immediate rotation / revoke / delete / restart / digest-only DB",flush=True)
         finally:stop(server,proxy)
 if __name__=="__main__":
     import sys

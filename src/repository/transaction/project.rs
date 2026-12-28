@@ -99,7 +99,7 @@ impl ProjectRepository for SqliteTransaction {
     }
     async fn summary(&mut self, project: &str) -> ControlResult<SummaryFacts> {
         let requirements = sqlx::query_as::<_,(String,bool,i64)>(
-            "SELECT COALESCE(r.state,'NONE'), EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id),COUNT(*) FROM requirements q LEFT JOIN requirement_runs r ON r.id=(SELECT latest.id FROM requirement_runs latest WHERE latest.project_id=q.project_id AND latest.requirement_id=q.id AND latest.requirement_version=q.head_version ORDER BY latest.run_no DESC LIMIT 1) WHERE q.project_id=? GROUP BY 1,2")
+            "SELECT COALESCE(c.disposition,r.state,'NONE'), EXISTS(SELECT 1 FROM work_items w JOIN executions e ON e.project_id=w.project_id AND e.work_item_id=w.id WHERE w.project_id=r.project_id AND w.run_id=r.id),COUNT(*) FROM requirements q LEFT JOIN requirement_runs r ON r.id=(SELECT latest.id FROM requirement_runs latest WHERE latest.project_id=q.project_id AND latest.requirement_id=q.id AND latest.requirement_version=q.head_version ORDER BY latest.run_no DESC LIMIT 1) LEFT JOIN requirement_external_closures c ON (c.project_id,c.requirement_id,c.requirement_version)=(q.project_id,q.id,q.head_version) WHERE q.project_id=? GROUP BY 1,2")
             .bind(project).fetch_all(&mut *self.tx).await.map_err(storage)?;
         let work_items = sqlx::query_as(
             "SELECT phase,state,COUNT(*) FROM work_items WHERE project_id=? GROUP BY phase,state",

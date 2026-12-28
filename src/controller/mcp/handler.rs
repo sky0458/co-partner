@@ -203,6 +203,18 @@ impl ServerHandler for McpHandler {
                 ),
                 Err(e) => failure(&actor, e),
             },
+            "co_partner_requirement_close_external" => {
+                match decode::<RequirementCloseExternal>(args) {
+                    Ok(input) => committed(
+                        &actor,
+                        self.service
+                            .requirement
+                            .requirement_close_external(&actor, input)
+                            .await,
+                    ),
+                    Err(e) => failure(&actor, e),
+                }
+            }
             "co_partner_requirement_activate" => match decode::<RequirementActivate>(args) {
                 Ok(input) => committed(
                     &actor,

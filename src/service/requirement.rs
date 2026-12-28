@@ -18,6 +18,13 @@ impl RequirementService {
     ) -> ControlResult<ApiSuccess<RequirementResult>> {
         self.domain.requirement_update(actor, input).await
     }
+    pub async fn requirement_close_external(
+        &self,
+        actor: &AuthContext,
+        input: RequirementCloseExternal,
+    ) -> ControlResult<ApiSuccess<RequirementResult>> {
+        self.domain.requirement_close_external(actor, input).await
+    }
     pub async fn requirement_activate(
         &self,
         actor: &AuthContext,
