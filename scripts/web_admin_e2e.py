@@ -294,12 +294,19 @@ def main(binary):
                     assert auth(fresh.json()["access_key"])==401
 
                     # Browser key create -> grace-period rotate -> immediate rotate -> revoke -> delete.
-                    page.get_by_text("Muse Fixture").wait_for(timeout=15000)
-                    page.get_by_role("button",name="签发密钥",exact=True).first.click()
-                    km=page.get_by_role("dialog",name=re.compile("签发新密钥"))
+                    # The newest client is the concurrent-registration fixture we just disabled.
+                    # Wait for its authoritative WS state and target the exact original client,
+                    # never a positional button while the stale card may still be present.
+                    retired=page.locator(f'[data-client-id="{deferred["client_id"]}"]')
+                    retired.get_by_text("已停用",exact=True).wait_for(timeout=15000)
+                    assert retired.get_by_role("button",name="签发密钥",exact=True).count()==0
+                    muse=page.locator(f'[data-client-id="{cid}"]')
+                    muse.get_by_text("Muse Fixture",exact=True).wait_for(timeout=15000)
+                    muse.get_by_role("button",name="签发密钥",exact=True).click()
+                    km=page.get_by_role("dialog",name="为「Muse Fixture」签发新密钥",exact=True)
                     km.get_by_label("新密钥标签").fill("Spare Fixture")
                     extra=mutation("identity",lambda:km.get_by_role("button",name="签发密钥",exact=True).click())
-                    assert auth(extra["access_key"])==200
+                    assert extra["client_id"]==cid and auth(extra["access_key"])==200
                     page.get_by_role("dialog",name=re.compile("已签发新 Access Key")).get_by_role("button",name="我已保存").click()
 
                     # Rotate with 1h grace period: both old and new keys remain valid during grace!

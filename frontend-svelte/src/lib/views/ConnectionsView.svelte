@@ -804,6 +804,7 @@
                   (k) => k.clientId === client.id,
                 )}
                 <div
+                  data-client-id={client.id}
                   style="border:1px solid var(--line); border-radius:9px; overflow:hidden;"
                 >
                   <div
