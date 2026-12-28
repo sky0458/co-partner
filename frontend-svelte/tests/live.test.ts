@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  defaultPolicyPreset,
+  ROLE_TEMPLATES,
+  workflowPhaseOrder,
+} from "../src/lib/labels.ts";
+import {
   PacketParts,
   keyOf,
   applyFrame,
@@ -136,4 +141,32 @@ test("wide packet assembly is atomic and bounded", () => {
   assert.equal(bad.push(parts[0]), undefined);
   bad.reset();
   assert.equal(bad.push(parts[1]), null);
+});
+
+test("AI-native defaults keep real gates without requiring separate actors", () => {
+  const normal = defaultPolicyPreset();
+  assert.equal(normal.review.independent, false);
+  assert.equal(normal.review.min_distinct_approvals, 1);
+  assert.equal(normal.workflow.independent_test, false);
+  assert.ok(normal.validation.required.length > 0);
+  assert.equal(normal.delivery.require_owner_authorization, true);
+  const strict = defaultPolicyPreset(true);
+  assert.equal(strict.review.independent, true);
+  assert.equal(strict.review.min_distinct_approvals, 2);
+  assert.equal(strict.workflow.independent_test, true);
+  assert.deepEqual(ROLE_TEMPLATES.find((role) => role.key === "dev")?.roles, [
+    "DEVELOPER",
+  ]);
+  assert.deepEqual(workflowPhaseOrder(normal.workflow), [
+    "DEVELOP",
+    "REVIEW",
+    "VALIDATE",
+    "DELIVER",
+  ]);
+  assert.deepEqual(workflowPhaseOrder(null), [
+    "DEVELOP",
+    "VALIDATE",
+    "REVIEW",
+    "DELIVER",
+  ]);
 });

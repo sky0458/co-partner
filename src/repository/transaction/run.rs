@@ -4,6 +4,16 @@ use super::*;
 #[async_trait]
 pub trait RunRepository: Send {
     async fn run_items(&mut self, project: &str, run: &str) -> ControlResult<Vec<WorkRow>>;
+    async fn pending_native_anchors(&mut self, project: &str) -> ControlResult<Vec<WorkRow>>;
+    /// Compare-and-set one run's frozen policy under the caller's write lock.
+    async fn migrate_run_policy(
+        &mut self,
+        run: &RunRow,
+        policy_version: i64,
+        now: i64,
+    ) -> ControlResult<bool>;
+    async fn run_has_live_execution(&mut self, project: &str, run: &str) -> ControlResult<bool>;
+    async fn candidate_has_post_develop_attempt(&mut self, item: &WorkRow) -> ControlResult<bool>;
     async fn set_run_control(
         &mut self,
         run: &RunRow,
@@ -78,6 +88,32 @@ pub trait RunRepository: Send {
 
 #[async_trait]
 impl RunRepository for SqliteTransaction {
+    async fn migrate_run_policy(
+        &mut self,
+        run: &RunRow,
+        policy_version: i64,
+        now: i64,
+    ) -> ControlResult<bool> {
+        Ok(sqlx::query("UPDATE requirement_runs SET policy_version=?,revision=revision+1,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND policy_version=? AND state='ACTIVE'")
+            .bind(policy_version).bind(now).bind(&run.project_id).bind(&run.id).bind(run.revision).bind(run.policy_version)
+            .execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+    }
+    async fn run_has_live_execution(&mut self, project: &str, run: &str) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM executions e JOIN work_items w ON w.project_id=e.project_id AND w.id=e.work_item_id WHERE e.project_id=? AND w.run_id=? AND e.state IN ('LEASED','RUNNING'))")
+            .bind(project).bind(run).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn candidate_has_post_develop_attempt(&mut self, item: &WorkRow) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM executions WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND phase IN ('VALIDATE','REVIEW'))")
+            .bind(&item.project_id).bind(&item.id).bind(item.candidate_epoch).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+
+    async fn pending_native_anchors(&mut self, project: &str) -> ControlResult<Vec<WorkRow>> {
+        sqlx::query("SELECT w.* FROM requirement_runs r JOIN work_items w ON w.project_id=r.project_id AND w.id=r.delivery_item_id
+          JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version
+          WHERE r.project_id=? AND r.state IN ('ACTIVE','PAUSED') AND w.role='ANCHOR' AND w.phase='DELIVER'
+          AND w.state='APPROVED' AND json_type(p.policy_json,'$.workflow')='object' ORDER BY w.id")
+          .bind(project).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(work_record).collect()
+    }
     async fn run_items(&mut self, project: &str, run: &str) -> ControlResult<Vec<WorkRow>> {
         sqlx::query("SELECT * FROM work_items WHERE project_id=? AND run_id=? ORDER BY id")
             .bind(project)

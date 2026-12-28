@@ -21,7 +21,7 @@ def main():
         def client(ident,admin=False):return Client(binary,db,ident,admin=admin,git_config=(url,str(repo)),evidence_root=records)
         def tool(c,n,params):
             r=c.tool("co_partner_"+n,params);assert r["ok"],r;return r["result"]
-        pol=policy();pol["review"]["min_distinct_approvals"]=1;pol["resource_policy"]["exclusive_keys"]=["global:shared-fixture-target"];pol["validation"]["required"][0]["allowed_sources"]=["trusted-validator"]
+        pol=policy();pol["workflow"]={"independent_test":True};pol["review"]["min_distinct_approvals"]=1;pol["resource_policy"]["exclusive_keys"]=["global:shared-fixture-target"];pol["validation"]["required"][0]["allowed_sources"]=["trusted-validator"]
         projects=[]
         with client(ADMIN,True) as admin:
             for i in range(2):projects.append(tool(admin,"project_register",{"idempotency_key":k(),"slug":f"dag-{i}","name":f"dag-{i}","repository_url":url,"target_ref":"refs/heads/main","owner_principal_id":OWNER,"policy":pol})["project"]["id"])
@@ -56,20 +56,21 @@ def main():
         def develop(a,project,file,base_sha):
             git("checkout","--detach",base_sha);(repo/file).write_text(file);git("add",file);sha=commit(file);git("update-ref",a["workspace_spec"]["work_ref"],sha);result=report(a,project,sha);return sha,result["work_item"]["candidate_epoch"]
         def validate_review(item,sha,epoch,criteria,anchor=False):
+            claim(EXECUTOR,project,item,"REVIEW",False)
+            r,_=claim(REVIEWER2,project,item,"REVIEW")
+            with client(REVIEWER2) as c:
+                payload={"project_id":project,"idempotency_key":k(),"execution_id":r["execution"]["id"],"fence":"999","target_sha":sha,"verdict":"APPROVE","summary":"reviewed","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":ci,"conclusion":"PASS","evidence_ids":[]} for ci in criteria]}
+                stale=c.tool("co_partner_review_submit",payload);assert stale["error"]["code"]=="STALE_FENCE",stale
+                payload["fence"]=r["execution"]["fence"];payload["idempotency_key"]=k()
+                result=tool(c,"review_submit",payload)
+                assert result["work_item"]["phase"]=="VALIDATE" and result["work_item"]["state"]=="QUEUED",result
             a,_=claim(VALIDATOR,project,item,"VALIDATE")
             with client(VALIDATOR) as c:
                 e=tool(c,"evidence_add",{"project_id":project,"idempotency_key":k(),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"kind":"TEST","source":"trusted-validator","check_key":"test","candidate_sha":sha,"conclusion":"PASS"})
                 record={"repository_url":url,"project_id":project,"work_item_id":item,"candidate_sha":sha,"candidate_epoch":int(epoch),"kind":"TEST","source":"trusted-validator","check_key":"test","conclusion":"PASS","sha256":None,"provider_revision":1}
                 path=records/(item+".json");path.write_text(json.dumps(record));path.chmod(0o600)
                 with client(VERIFIER) as v:e=tool(v,"evidence_verify",{"project_id":project,"idempotency_key":k(),"evidence_id":e["id"],"verification":"VERIFIED","source_check_ref":item,"reason":"maintenance"})
-                tool(c,"execution_report",{"project_id":project,"idempotency_key":k(),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":sha})
-            claim(EXECUTOR,project,item,"REVIEW",False)
-            r,_=claim(REVIEWER2,project,item,"REVIEW")
-            with client(REVIEWER2) as c:
-                payload={"project_id":project,"idempotency_key":k(),"execution_id":r["execution"]["id"],"fence":"999","target_sha":sha,"verdict":"APPROVE","summary":"reviewed","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":ci,"conclusion":"PASS","evidence_ids":[e["id"]]} for ci in criteria]}
-                stale=c.tool("co_partner_review_submit",payload);assert stale["error"]["code"]=="STALE_FENCE",stale
-                payload["fence"]=r["execution"]["fence"];payload["idempotency_key"]=k()
-                result=tool(c,"review_submit",payload)
+                result=tool(c,"execution_report",{"project_id":project,"idempotency_key":k(),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":sha})
                 assert result["work_item"]["state"]==("APPROVED" if anchor else "DONE"),result
             return e["id"]
         # No configured global authority, even a valid OWNER policy must not grant the lock.
@@ -143,6 +144,13 @@ def main():
             assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE released_at_ms IS NULL").fetchone()[0]==0
         # An active GLOBAL reservation survives changed authorization and cannot
         # be resurrected by regrant. Only independently attested stop releases it.
+        # The competing candidate must genuinely finish REVIEW before its
+        # existing validation-reservation revocation regression begins.
+        with client(REVIEWER2) as c:
+            candidate=tool(c,"work_item_get",{"project_id":projects[1],"work_item_id":competing})["work_item"]
+            r=tool(c,"work_item_claim",{"project_id":projects[1],"idempotency_key":k(),"work_item_id":competing,"phase":"REVIEW"})["assignment"]
+            checked=tool(c,"review_submit",{"project_id":projects[1],"idempotency_key":k(),"execution_id":r["execution"]["id"],"fence":r["execution"]["fence"],"target_sha":candidate["candidate_sha"],"verdict":"APPROVE","summary":"Reviewed competing exact candidate","findings":[],"resolved_finding_ids":[],"criterion_results":[{"criterion_id":"x","conclusion":"PASS","evidence_ids":[]}]})
+            assert checked["work_item"]["phase"]=="VALIDATE"
         old2=client(VALIDATOR)
         held_req={"project_id":projects[1],"idempotency_key":k(),"work_item_id":competing,"phase":"VALIDATE"}
         held=old2.tool("co_partner_work_item_claim",held_req)
@@ -172,5 +180,5 @@ def main():
             assert result["reconciliation_state"]=="RESOLVED",result
         with sqlite3.connect(db) as c:assert c.execute("SELECT COUNT(*) FROM resource_reservations WHERE execution_id=? AND released_at_ms IS NULL",(x["id"],)).fetchone()[0]==0
         print("Generation allow→deny: live current heartbeat revoked with PENDING held lock; stale process denied; regrant no old lease resurrection or premature release; trusted STOPPED reconciliation released exact reservation.")
-        print("Actual 3-node DAG: independent branch A/B each develop-validate-review DONE, exact dependency SHA merge and allowed anchor delta, stale review fence denied, final real local target DONE; two-project global lock excludes simultaneous owners/transfers; live old-generation replay+heartbeat rejected and current generation retained valid lease.")
+        print("Actual 3-node DAG: independent branch A/B each develop-review-validate DONE, exact dependency SHA merge and allowed anchor delta, stale review fence denied, final real local target DONE; two-project global lock excludes simultaneous owners/transfers; live old-generation replay+heartbeat rejected and current generation retained valid lease.")
 if __name__=="__main__":main()

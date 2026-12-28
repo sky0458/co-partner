@@ -1,5 +1,7 @@
 # Co-Partner — MCP 功能与接口契约 v1
 
+> **历史基础设计（2026-12-23）**：原强制独立、先验证后审查契约仅适用于旧冻结流程。新建/更新项目策略及当前客户端以 [AI-native 现行流程与角色契约](../../ai-native-unified-agent/20261228/workflow.zh-CN.md) 为准；其余未被替代的安全、存储及证据约束保留。
+
 > 设计基线（尚未实现）。与 data-model-design.md、workflow-design.md 及 schema-design.sql 共同构成 0.1.x 的目标契约；根 AGENTS.md 始终优先。旧实施指令的接口初案以本设计收敛。用户明确首期使用 SQLite + SQLx，后续接入 PostgreSQL；不改变 MCP/领域契约。
 
 ## 1. 产品定位与客户端责任

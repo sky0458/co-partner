@@ -1,6 +1,6 @@
 # Co-Partner
 
-AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / validation / independent review loops, independent of a particular AI harness.
+AI Native SDLC control plane: durable executable requirements, task dispatch and evidence-based development / review / test loops, optionally separating review and test identities, independent of a particular AI harness.
 
 > Local v1 candidate: native SQLite + 41 MCP tools, real stdio, authenticated loopback Streamable HTTP, independent native-agent development/review handoff, durable execution and verified local Git delivery tested. Read-only GitHub CI/merge/release adapters are implemented and contract-tested, not verified against a live external account. External mutations are not automated by this service. Production GitHub, the trusted HTTPS ingress, external physical fencing and the authorization chain require separate acceptance; this branch is not deployed.
 
@@ -9,7 +9,16 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 管理员打开「连接与凭据 → 新建接入邀请」，选择已存在的代理、设置权限上限，复制一次性邀请链接。接收人在链接中登记客户端名称，安全保存一次性显示的密钥。Muse、Dot 等客户端只需填入 **Streamable HTTP 地址** 和 **Bearer Access Key**。不需要回调、客户端密钥交换或登录代理；人类账号照常通过网页登录。
 
 - [客户端、管理员与运维接入说明](docs/access-keys.zh-CN.md)
-- 本候选尚未正式切换；原有机器客户端需要新邀请，原凭证不会迁移。独立 Web 会话和业务数据必须保留。
+- 历史 OAuth→Access Key 切换需要客户端重新邀请；已接入 Access Key 的现役客户端不因本次 AI-native 流程调整而重新登记。独立 Web 会话、凭据及业务数据保留。
+
+## Version 0.1.7 — 2026-12-28 · AI-native 统一 Agent 流程候选（文档里程碑）
+
+沿用 README 的候选里程碑编号；当前 Cargo 软件包版本仍为 0.1.3，未在本次变更中正式发布新软件包版本。
+
+- 用户在平台外进行需求分析，确认后冻结可执行需求；默认 `DEVELOP → REVIEW → VALIDATE（Test）→ DELIVER`，同一获得项目授权的真实 Agent 可分别领取开发、Review、Test，无需三个角色或换模型。
+- 默认 1 位批准者，不强制独立 Review/Test；可以显式启用独立 Review、独立 Test 或多位不同批准者。可信 Git、证据权威核验、租约、项目成员和 OWNER 交付授权保持，不以自述或角色名称代替真实证据。
+- 已冻结的旧工作流保留顺序和门禁；仅在满足实际候选、执行状态、双版本 CAS 等条件并经 OWNER 明确同意时迁移；不批量改写历史、不丢弃实际证据、不自动启动领取或交付。
+- [当前流程、MCP 客户端与迁移契约](docs/feat/ai-native-unified-agent/20261228/workflow.zh-CN.md)；旧文档中的强制独立与先验证后审查仅描述原流程，不是新建项目默认。云端候选真实端到端门禁已通过：Rust 75 项、Python 16 项、MCP/原流程及五个 AI-native 场景、实际 Release HTTP/WS 与 Chromium；10k 行热筛选 P95 48.2ms、提交到可见 P95 49.6ms，服务 HWM 175304 KiB（未改变原预算）。远端 CI、现役数据快照与正式部署仍需验证。
 
 ## Version 0.1.6 — 2026-12-28 · Rust 业务分层候选
 
@@ -129,6 +138,10 @@ One Rust package builds the `co-partner` executable. [Bootstrap](src/bootstrap.r
 See [AGENTS.md](AGENTS.md) for mandatory dependency rules and the [architecture decision](docs/refactor/rust-business-architecture/20261227/rust-modules.md) for the compiler checks and an end-to-end review example.
 
 ## Detailed design
+
+- [AI-native current workflow and client contract](docs/feat/ai-native-unified-agent/20261228/workflow.zh-CN.md) (takes precedence for workflow and role semantics)
+
+The following foundation designs describe the original implementation and remain reference material; for phase order, identity separation and policy migration use the current contract above.
 
 - [Complete MCP API v1](docs/feat/sdlc-loop-foundation/20261223/mcp-api-design.md)
 - [SQLite data model v1](docs/feat/sdlc-loop-foundation/20261223/data-model-design.md)

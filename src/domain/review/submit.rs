@@ -57,10 +57,17 @@ impl ReviewDomain {
                 .ok_or_else(internal)?,
         )?
         .policy;
-        if pre
-            .contributor_ids(&project.id, &run.id, &item.id)
-            .await?
-            .contains(&actor.principal_id)
+        let current_pre = policy_dto(
+            &pre.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        if review_independent(&frozen, &current_pre)
+            && pre
+                .contributor_ids(&project.id, &run.id, &item.id)
+                .await?
+                .contains(&actor.principal_id)
         {
             return Err(error(
                 ErrorCode::ReviewIndependenceRequired,
@@ -105,15 +112,37 @@ impl ReviewDomain {
         if input.verdict == ReviewVerdict::RequestChanges && input.findings.is_empty() {
             return Err(invalid("findings"));
         }
-        let authority = refresh_authority(
-            self.store.as_ref(),
-            self.evidence_manager.as_deref(),
-            actor,
-            &project,
-            &item,
-            &frozen,
-        )
-        .await?;
+        let cites_evidence = !input.evidence_ids.is_empty()
+            || input
+                .criterion_results
+                .iter()
+                .any(|c| !c.evidence_ids.is_empty());
+        let authority = if frozen.workflow.is_none() || cites_evidence {
+            Some(
+                refresh_authority(
+                    self.store.as_ref(),
+                    self.evidence_manager.as_deref(),
+                    actor,
+                    &project,
+                    &item,
+                    &frozen,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        if frozen.workflow.is_some() && cites_evidence && current_pre != frozen {
+            refresh_authority(
+                self.store.as_ref(),
+                self.evidence_manager.as_deref(),
+                actor,
+                &project,
+                &item,
+                &current_pre,
+            )
+            .await?;
+        }
         let git = self.git.as_ref().ok_or_else(|| {
             error(
                 ErrorCode::EvidenceUnverified,
@@ -198,21 +227,6 @@ impl ReviewDomain {
             ));
         }
         let contributors = tx.contributor_ids(&project.id, &run.id, &item.id).await?;
-        if contributors.contains(&actor.principal_id)
-            || tx
-                .reviewer_already_approved(
-                    &project.id,
-                    &item.id,
-                    item.candidate_epoch,
-                    &actor.principal_id,
-                )
-                .await?
-        {
-            return Err(error(
-                ErrorCode::ReviewIndependenceRequired,
-                "Independent distinct reviewer is required.",
-            ));
-        }
         let actual_project = tx.project(&project.id).await?.ok_or_else(not_found)?;
         let current = policy_dto(
             &tx.policy(&project.id, actual_project.policy_version)
@@ -220,6 +234,23 @@ impl ReviewDomain {
                 .ok_or_else(internal)?,
         )?
         .policy;
+        if (review_independent(&frozen, &current) && contributors.contains(&actor.principal_id))
+            || ((frozen.workflow.is_none() || input.verdict == ReviewVerdict::Approve)
+                && tx
+                    .reviewer_already_approved(
+                        &project.id,
+                        &item.id,
+                        item.candidate_epoch,
+                        &actor.principal_id,
+                        frozen.workflow.is_some(),
+                    )
+                    .await?)
+        {
+            return Err(error(
+                ErrorCode::ReviewIndependenceRequired,
+                "A distinct eligible review approval is required.",
+            ));
+        }
         let check_input = WorkItemClaim {
             project_id: project.id.clone(),
             idempotency_key: input.idempotency_key.clone(),
@@ -253,14 +284,23 @@ impl ReviewDomain {
         let heads = tx
             .provider_heads(&project.id, &item.id, item.candidate_epoch, &source.sha)
             .await?;
-        if input.verdict == ReviewVerdict::Approve {
-            evidence_gate(&evidence, &frozen, &authority, &heads)?;
+        if input.verdict == ReviewVerdict::Approve && frozen.workflow.is_none() {
+            if let Some(authority) = &authority {
+                evidence_gate(&evidence, &frozen, authority, &heads)?;
+            }
         }
         let content = tx
             .version(&project.id, &run.requirement_id, run.requirement_version)
             .await?
             .ok_or_else(internal)?;
-        let cited = review_citations(&input, &item, &content, &evidence, &heads)?;
+        let cited = review_citations(
+            &input,
+            &item,
+            &content,
+            &evidence,
+            &heads,
+            frozen.workflow.is_some(),
+        )?;
         let mut findings = tx.open_findings(&project.id, &item.id).await?;
         let resolved = resolved_findings(&input, &item, &findings)?;
         let review = ReviewRow {
@@ -354,6 +394,7 @@ impl ReviewDomain {
                         .review
                         .blocking_severities
                         .iter()
+                        .chain(&current.review.blocking_severities)
                         .any(|s| enum_text(*s).ok().as_ref() == Some(&r.severity))
             }) {
                 return Err(error(
@@ -361,28 +402,20 @@ impl ReviewDomain {
                     "Blocking findings remain open.",
                 ));
             }
-            let reviewers = tx
-                .approved_reviewers(&project.id, &item.id, item.candidate_epoch, &source.sha)
-                .await?;
-            let mut count = 0;
-            for reviewer in reviewers {
-                if !contributors.contains(&reviewer)
-                    && reviewer_eligible(
-                        self.resource_manager.as_deref(),
-                        &mut tx,
-                        &project.id,
-                        &item,
-                        &frozen,
-                        &current,
-                        &reviewer,
-                    )
-                    .await?
-                {
-                    count += 1;
-                }
-            }
-            if count >= frozen.review.min_distinct_approvals {
-                if item.role == "ANCHOR" {
+            if approval_quorum(
+                self.resource_manager.as_deref(),
+                &mut tx,
+                &item,
+                &frozen,
+                &current,
+                &source.sha,
+            )
+            .await?
+            {
+                if frozen.workflow.is_some() {
+                    item.phase = "VALIDATE".into();
+                    item.state = "QUEUED".into();
+                } else if item.role == "ANCHOR" {
                     item.phase = "DELIVER".into();
                     item.state = "APPROVED".into();
                 } else {

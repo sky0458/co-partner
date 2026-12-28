@@ -34,6 +34,7 @@ pub trait ReviewRepository: Send {
         item: &str,
         revision: i64,
         now: i64,
+        phase: &str,
     ) -> ControlResult<bool>;
     async fn insert_review(&mut self, row: &ReviewRow) -> ControlResult<()>;
     async fn open_findings(&mut self, project: &str, item: &str) -> ControlResult<Vec<FindingRow>>;
@@ -66,6 +67,7 @@ pub trait ReviewRepository: Send {
         item: &str,
         epoch: i64,
         sha: &str,
+        ai_native: bool,
     ) -> ControlResult<Vec<String>>;
     async fn settle_review_work(
         &mut self,
@@ -92,8 +94,44 @@ pub trait ReviewRepository: Send {
         item: &str,
         epoch: i64,
         reviewer: &str,
+        ai_native: bool,
+    ) -> ControlResult<bool>;
+    /// Historical approvals on this exact candidate, independent of later evidence refresh.
+    async fn reviewer_has_approved_candidate(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        reviewer: &str,
     ) -> ControlResult<bool>;
 }
+
+// AI-native approval is tied to the exact immutable candidate and review record.
+// Unlike legacy validation-first review, subsequent test observations do not require
+// the earlier reviewer to cite results that did not yet exist. Explicit citations
+// were checked against the authoritative head at submission and must remain
+// verifiable on that immutable candidate. Later test PASS results do not invalidate
+// an earlier code review; the separately enforced final test gate handles current results.
+const NATIVE_APPROVALS: &str = "SELECT DISTINCT r.reviewer_id FROM reviews r
+ JOIN candidates c ON c.project_id=r.project_id AND c.work_item_id=r.work_item_id
+ AND c.epoch=r.candidate_epoch AND c.sha=r.target_sha
+ WHERE r.project_id=?1 AND r.work_item_id=?2 AND r.candidate_epoch=?3
+ AND (?4 IS NULL OR r.target_sha=?4) AND (?5 IS NULL OR r.reviewer_id=?5)
+ AND r.verdict='APPROVE'
+ AND NOT EXISTS (
+ SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id
+ WHERE re.project_id=r.project_id AND re.review_id=r.id AND (
+ e.work_item_id<>r.work_item_id OR e.candidate_epoch<>r.candidate_epoch OR e.candidate_sha<>r.target_sha
+ OR e.verification<>'VERIFIED' OR e.conclusion<>'PASS'
+ OR NOT EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id
+ AND vm.project_id=e.project_id AND vm.revoked_at_ms IS NULL
+ WHERE vp.id=e.verified_by AND vp.enabled=1 AND (vm.role='VERIFIER' OR (
+ vm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') AND e.kind IN ('TEST','CI','ARTIFACT','BUILD')
+ AND e.source<>'MANUAL_ATTEST' AND e.provider_subject IS NOT NULL AND e.provider_revision>0
+ AND EXISTS(SELECT 1 FROM executor_profiles ep WHERE ep.principal_id=vp.id AND ep.enabled=1 AND ep.engine<>'human-review')
+ )))
+ OR e.provider_subject IS NULL OR e.provider_revision IS NULL OR e.provider_revision<=0
+ )) ORDER BY r.reviewer_id";
 
 #[async_trait]
 impl ReviewRepository for SqliteTransaction {
@@ -149,8 +187,9 @@ impl ReviewRepository for SqliteTransaction {
         item: &str,
         revision: i64,
         now: i64,
+        phase: &str,
     ) -> ControlResult<bool> {
-        Ok(sqlx::query("UPDATE work_items SET phase='REVIEW',state='QUEUED',block_reason='EVIDENCE_REFRESH_REQUIRED',revision=revision+1,available_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND phase='DELIVER' AND state='APPROVED'").bind(now).bind(now).bind(project).bind(item).bind(revision).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+        Ok(sqlx::query("UPDATE work_items SET phase=?,state='QUEUED',block_reason='EVIDENCE_REFRESH_REQUIRED',revision=revision+1,available_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND phase='DELIVER' AND state='APPROVED'").bind(phase).bind(now).bind(now).bind(project).bind(item).bind(revision).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn insert_review(&mut self, r: &ReviewRow) -> ControlResult<()> {
         sqlx::query("INSERT INTO reviews(id,project_id,work_item_id,execution_id,candidate_epoch,target_sha,reviewer_id,verdict,summary,criterion_results_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)").bind(&r.id).bind(&r.project_id).bind(&r.work_item_id).bind(&r.execution_id).bind(r.candidate_epoch).bind(&r.target_sha).bind(&r.reviewer_id).bind(&r.verdict).bind(&r.summary).bind(&r.criterion_results_json).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
@@ -208,7 +247,19 @@ impl ReviewRepository for SqliteTransaction {
         item: &str,
         epoch: i64,
         sha: &str,
+        ai_native: bool,
     ) -> ControlResult<Vec<String>> {
+        if ai_native {
+            return sqlx::query_scalar(NATIVE_APPROVALS)
+                .bind(project)
+                .bind(item)
+                .bind(epoch)
+                .bind(sha)
+                .bind(Option::<&str>::None)
+                .fetch_all(&mut *self.tx)
+                .await
+                .map_err(storage);
+        }
         sqlx::query_scalar("SELECT DISTINCT r.reviewer_id FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.target_sha=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) ORDER BY r.reviewer_id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)
     }
     async fn settle_review_work(
@@ -242,7 +293,29 @@ impl ReviewRepository for SqliteTransaction {
         item: &str,
         epoch: i64,
         reviewer: &str,
+        ai_native: bool,
     ) -> ControlResult<bool> {
+        if ai_native {
+            return Ok(sqlx::query_scalar::<_, String>(NATIVE_APPROVALS)
+                .bind(project)
+                .bind(item)
+                .bind(epoch)
+                .bind(Option::<&str>::None)
+                .bind(reviewer)
+                .fetch_optional(&mut *self.tx)
+                .await
+                .map_err(storage)?
+                .is_some());
+        }
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE'  AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND (e.verification<>'VERIFIED' OR e.conclusion<>'PASS' OR NOT EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) OR NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=e.project_id AND h.work_item_id=e.work_item_id AND h.candidate_epoch=e.candidate_epoch AND h.candidate_sha=e.candidate_sha AND h.kind=e.kind AND h.source=e.source AND h.check_key=e.check_key AND h.provider_subject=e.provider_subject AND h.provider_revision=e.provider_revision AND h.conclusion='PASS' AND h.sha256 IS e.sha256))) AND EXISTS (SELECT 1 FROM review_evidence re WHERE re.project_id=r.project_id AND re.review_id=r.id) AND NOT EXISTS (SELECT 1 FROM evidence_provider_heads h WHERE h.project_id=r.project_id AND h.work_item_id=r.work_item_id AND h.candidate_epoch=r.candidate_epoch AND h.candidate_sha=r.target_sha AND h.conclusion='PASS' AND NOT EXISTS (SELECT 1 FROM review_evidence re JOIN evidence e ON e.project_id=re.project_id AND e.id=re.evidence_id WHERE re.project_id=r.project_id AND re.review_id=r.id AND e.verification='VERIFIED' AND e.conclusion='PASS' AND EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1) AND e.kind=h.kind AND e.source=h.source AND e.check_key=h.check_key AND e.provider_subject=h.provider_subject AND e.provider_revision=h.provider_revision AND e.sha256 IS h.sha256)) )").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
+    }
+    async fn reviewer_has_approved_candidate(
+        &mut self,
+        project: &str,
+        item: &str,
+        epoch: i64,
+        reviewer: &str,
+    ) -> ControlResult<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reviews r JOIN candidates c ON c.project_id=r.project_id AND c.work_item_id=r.work_item_id AND c.epoch=r.candidate_epoch AND c.sha=r.target_sha WHERE r.project_id=? AND r.work_item_id=? AND r.candidate_epoch=? AND r.reviewer_id=? AND r.verdict='APPROVE')").bind(project).bind(item).bind(epoch).bind(reviewer).fetch_one(&mut *self.tx).await.map_err(storage)
     }
 }

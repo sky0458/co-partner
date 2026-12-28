@@ -13,6 +13,7 @@ async fn project_policy_and_enabled_cas_are_durable() {
         .project;
     policy.max_parallel_executions = 2;
     let update = ProjectPolicyUpdate {
+        migrate_run: None,
         project_id: project.id.clone(),
         idempotency_key: key(21),
         expected_revision: "1".into(),

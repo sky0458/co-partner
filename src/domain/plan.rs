@@ -50,7 +50,10 @@ pub(super) fn validate_plan(
                 .any(|s| {
                     s.len() > 100
                         || has_duplicates(s)
-                        || s.iter().any(|c| !policy.allowed_capabilities.contains(c))
+                        || s.iter().any(|c| {
+                            !policy.allowed_capabilities.contains(c)
+                                && !(policy.workflow.is_some() && phase_marker(c))
+                        })
                 })
             {
                 return Err(plan_invalid());
@@ -67,10 +70,10 @@ pub(super) fn validate_plan(
                         .iter()
                         .any(|allowed| path_within(p, allowed))
             })
-            || item
-                .required_capabilities
-                .iter()
-                .any(|c| !policy.allowed_capabilities.contains(c))
+            || item.required_capabilities.iter().any(|c| {
+                !policy.allowed_capabilities.contains(c)
+                    && !(policy.workflow.is_some() && phase_marker(c))
+            })
             || item
                 .resource_keys
                 .iter()

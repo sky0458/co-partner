@@ -58,12 +58,6 @@ impl ExecutionDomain {
             ));
         }
         let roles = tx.roles(&input.project_id, &actor.principal_id).await?;
-        let role = match execution.phase.as_str() {
-            "DEVELOP" => "DEVELOPER",
-            "VALIDATE" => "VALIDATOR",
-            "REVIEW" => "REVIEWER",
-            _ => return Err(internal()),
-        };
         let run = tx
             .run_by_id(&input.project_id, &item.run_id)
             .await?
@@ -98,7 +92,8 @@ impl ExecutionDomain {
             &check_input,
         )?;
         let reservations = tx.active_resources(&project.id, &execution.id).await?;
-        let security_ok = roles.iter().any(|r| r == role)
+        let security_ok = phase_authorized(&roles, &execution.phase, &frozen, &current)
+            && independence_ok(&mut tx, &item, &actor.principal_id, &frozen, &current).await?
             && matches!(run.state.as_str(), "ACTIVE" | "PAUSED")
             && required
                 .as_ref()

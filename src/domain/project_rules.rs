@@ -7,8 +7,9 @@ pub(super) async fn register_project_rows(
     now: i64,
 ) -> ControlResult<ProjectResult> {
     validate_project(input)?;
-    validate_policy(&input.policy)?;
-    let policy_json = canonical(&input.policy)?;
+    let policy = new_workflow_policy(&input.policy);
+    validate_policy(&policy)?;
+    let policy_json = canonical(&policy)?;
     let row = ProjectRow {
         id,
         slug: input.slug.clone(),
@@ -38,6 +39,13 @@ pub(super) async fn register_project_rows(
     tx.insert_owner(&row.id, &input.owner_principal_id, now)
         .await?;
     Ok(result)
+}
+/// Apply the current default only to new immutable policy writes. Old stored snapshots
+/// keep an absent workflow marker and preserve their original order and independence.
+pub(super) fn new_workflow_policy(input: &Policy) -> Policy {
+    let mut next = input.clone();
+    next.workflow.get_or_insert_with(WorkflowPolicy::default);
+    next
 }
 pub(super) fn validate_project(input: &ProjectRegister) -> ControlResult<()> {
     bounded_nonempty(&input.name, 1024, "name")?;

@@ -392,6 +392,9 @@
     <div class="grow">当前账号无权观察该范围的需求列表。</div>
   </div>
 {:else if viewMode === "board"}
+  <div class="small muted mb0">
+    看板按当前阶段分组；既有运行仍按冻结流程执行。
+  </div>
   <div class="board" data-testid="requirements-board">
     {#each PIPELINE_STAGES as st (st.key)}
       {@const colRows = groupedByStage[st.key] ?? []}

@@ -43,12 +43,16 @@ pub trait ExecutionRepository: Send {
         now: i64,
     ) -> ControlResult<bool>;
     async fn insert_candidate(&mut self, row: &CandidateRow) -> ControlResult<()>;
+    /// Last successful final TEST of the exact candidate.
+    async fn final_test_execution(&mut self, item: &WorkRow)
+        -> ControlResult<Option<ExecutionRow>>;
     async fn end_execution(&mut self, row: &ExecutionRow) -> ControlResult<bool>;
     async fn update_reported_work(
         &mut self,
         row: &WorkRow,
         expected: i64,
         now: i64,
+        ended: Option<i64>,
     ) -> ControlResult<bool>;
     async fn release_execution_resources(
         &mut self,
@@ -152,6 +156,14 @@ impl ExecutionRepository for SqliteTransaction {
         sqlx::query("INSERT INTO candidates(project_id,work_item_id,epoch,sha,development_execution_id,created_by,created_at_ms) VALUES (?,?,?,?,?,?,?)").bind(&r.project_id).bind(&r.work_item_id).bind(r.epoch).bind(&r.sha).bind(&r.development_execution_id).bind(&r.created_by).bind(r.created_at_ms).execute(&mut *self.tx).await.map_err(storage)?;
         Ok(())
     }
+    async fn final_test_execution(
+        &mut self,
+        item: &WorkRow,
+    ) -> ControlResult<Option<ExecutionRow>> {
+        sqlx::query("SELECT * FROM executions WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? AND phase='VALIDATE' AND state='SUCCEEDED' AND outcome_code='VALIDATION_GATE_PASSED' ORDER BY fence DESC LIMIT 1")
+          .bind(&item.project_id).bind(&item.id).bind(item.candidate_epoch).bind(&item.candidate_sha)
+          .fetch_optional(&mut *self.tx).await.map_err(storage)?.map(execution_record).transpose()
+    }
     async fn end_execution(&mut self, r: &ExecutionRow) -> ControlResult<bool> {
         Ok(sqlx::query("UPDATE executions SET state=?,candidate_epoch=?,candidate_sha=?,external_ref=?,outcome_code=?,summary=?,ended_at_ms=?,reconciliation_state=? WHERE project_id=? AND id=? AND fence=? AND state IN ('LEASED','RUNNING')").bind(&r.state).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(&r.external_ref).bind(&r.outcome_code).bind(&r.summary).bind(r.ended_at_ms).bind(&r.reconciliation_state).bind(&r.project_id).bind(&r.id).bind(r.fence).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
@@ -160,8 +172,9 @@ impl ExecutionRepository for SqliteTransaction {
         r: &WorkRow,
         expected: i64,
         now: i64,
+        ended: Option<i64>,
     ) -> ControlResult<bool> {
-        Ok(sqlx::query("UPDATE work_items SET phase=?,state=?,block_reason=?,candidate_epoch=?,candidate_sha=?,fence_seq=?,revision=?,available_at_ms=?,updated_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='RUNNING'").bind(&r.phase).bind(&r.state).bind(&r.block_reason).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(r.fence_seq).bind(r.revision).bind(r.available_at_ms).bind(now).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
+        Ok(sqlx::query("UPDATE work_items SET phase=?,state=?,block_reason=?,candidate_epoch=?,candidate_sha=?,fence_seq=?,revision=?,available_at_ms=?,updated_at_ms=?,ended_at_ms=? WHERE project_id=? AND id=? AND revision=? AND state='RUNNING'").bind(&r.phase).bind(&r.state).bind(&r.block_reason).bind(r.candidate_epoch).bind(&r.candidate_sha).bind(r.fence_seq).bind(r.revision).bind(r.available_at_ms).bind(now).bind(ended).bind(&r.project_id).bind(&r.id).bind(expected).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
     async fn release_execution_resources(
         &mut self,

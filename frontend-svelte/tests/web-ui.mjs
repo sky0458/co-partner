@@ -36,6 +36,16 @@ const historyProject = {
   bound: false,
   kind: "EXTERNAL_HISTORY",
 };
+const migratedProject = "11111111-1111-4111-8111-111111111111";
+const migratedRequirement = "22222222-2222-4222-8222-222222222222";
+const migratedRun = "33333333-3333-4333-8333-333333333333";
+let migrationBody;
+const modernRequirement = "44444444-4444-4444-8444-444444444444";
+const humanLegacyRequirement = "55555555-5555-4555-8555-555555555555";
+const humanReviewSha = "c".repeat(40);
+const humanReviewItem = "77777777-7777-4777-8777-777777777771";
+const humanReviewExecution = "77777777-7777-4777-8777-777777777772";
+const reviewSubmissions = [];
 let savedClient,
   historyBatch,
   committed = false;
@@ -105,6 +115,36 @@ const server = createServer(async (req, res) => {
           });
         }
         return json({ ok: true });
+      }
+      if (url === "/ui/manage/business" && body.action === "projectPolicy") {
+        migrationBody = body.input;
+        return json({ ok: true });
+      }
+      if (url === "/ui/review/claim") {
+        assert.equal(body.project_id, migratedProject);
+        assert.equal(body.work_item_id, humanReviewItem);
+        assert.equal(typeof body.idempotency_key, "string");
+        return json({
+          execution: {
+            id: humanReviewExecution,
+            candidate_sha: humanReviewSha,
+            fence: "5",
+            heartbeat_seq: "0",
+            lease_expires_at: new Date(Date.now() + 600000).toISOString(),
+          },
+          criteria: [{ id: "criterion-1", text: "真实人工逐项核验" }],
+          evidence: [],
+          findings: [],
+          next_cursor: null,
+        });
+      }
+      if (url === "/ui/review/submit") {
+        reviewSubmissions.push(body);
+        assert.equal(body.project_id, migratedProject);
+        assert.equal(body.execution_id, humanReviewExecution);
+        assert.equal(body.fence, "5");
+        assert.equal(body.target_sha, humanReviewSha);
+        return json({ review: { id: "fixture-real-review" } });
       }
       if (url === "/ui/manage/history-preview") {
         historyBatch = body;
@@ -218,6 +258,131 @@ ws.on("connection", (socket) =>
     if (q.topic === "tasks") {
       rows = [];
       meta = { total: 0, attention: 0, counts: {}, stageCounts: {} };
+    }
+    if (q.topic === "detail" && q.requirement === migratedRequirement) {
+      rows = [
+        {
+          id: "legacy-req",
+          kind: "requirement",
+          data: {
+            id: migratedRequirement,
+            title: "Fixture legacy run",
+            version: 1,
+            revision: "1",
+            projectId: migratedProject,
+            projectName: "Fixture project",
+            projectSlug: "fixture",
+            priority: 50,
+          },
+        },
+        {
+          id: "legacy-run",
+          kind: "run",
+          data: {
+            id: migratedRun,
+            revision: "8",
+            state: "ACTIVE",
+            baseSha: "a".repeat(40),
+            version: 1,
+            runNo: 1,
+            workflow: null,
+            reviewPolicy: { independent: true, min_distinct_approvals: 2 },
+          },
+        },
+        {
+          id: "legacy-item",
+          kind: "item",
+          data: {
+            id: "legacy-item",
+            runId: migratedRun,
+            title: "Fixture development",
+            phase: "VALIDATE",
+            state: "QUEUED",
+            revision: "4",
+            candidateSha: "b".repeat(40),
+          },
+        },
+      ];
+      meta = { actorRoles: ["OWNER"], total: rows.length };
+    }
+    if (
+      q.topic === "detail" &&
+      [modernRequirement, humanLegacyRequirement].includes(q.requirement)
+    ) {
+      rows = [
+        {
+          id: "review-req",
+          kind: "requirement",
+          data: {
+            id: q.requirement,
+            title: "Fixture human review",
+            version: 1,
+            revision: "1",
+            projectId: migratedProject,
+            projectName: "Fixture project",
+            projectSlug: "fixture",
+            priority: 50,
+          },
+        },
+        {
+          id: "review-run",
+          kind: "run",
+          data: {
+            id: migratedRun,
+            revision: "8",
+            state: "ACTIVE",
+            baseSha: "a".repeat(40),
+            version: 1,
+            runNo: 1,
+            workflow:
+              q.requirement === modernRequirement
+                ? { independent_test: false }
+                : null,
+            reviewPolicy: { independent: true, min_distinct_approvals: 1 },
+          },
+        },
+        {
+          id: humanReviewItem,
+          kind: "item",
+          data: {
+            id: humanReviewItem,
+            runId: migratedRun,
+            title: "Fixture review",
+            phase: "REVIEW",
+            state: "QUEUED",
+            revision: "4",
+            candidateSha: humanReviewSha,
+          },
+        },
+      ];
+      meta = { actorRoles: ["OWNER", "REVIEWER"], total: rows.length };
+    }
+    if (q.topic === "manageProject" && q.project === migratedProject) {
+      rows = [
+        {
+          id: migratedProject,
+          revision: "9",
+          policyVersion: 2,
+          policy: {
+            review: {
+              independent: false,
+              min_distinct_approvals: 1,
+              blocking_severities: ["HIGH"],
+            },
+            workflow: { independent_test: false },
+            delivery: { require_owner_authorization: true },
+            validation: {
+              required: [
+                {
+                  check_key: "test",
+                  kind: "TEST",
+                  allowed_sources: ["local-runner"],
+                },
+              ],
+            },
+          },
+        },
+      ];
     }
     if (q.topic === "historyProjects") rows = [historyProject];
     if (q.topic === "historyTasks")
@@ -359,6 +524,96 @@ try {
   await p.getByText("Independent evidence only").waitFor();
   await p.keyboard.press("Escape");
 
+  await p.goto(
+    base + "/requirements/" + migratedProject + "/" + migratedRequirement,
+  );
+  await p
+    .getByRole("button", { name: "检查迁移至新流程", exact: true })
+    .click();
+  const migrate = p.getByRole("dialog", { name: "迁移当前旧运行" });
+  await migrate.getByLabel("要求独立 Review（不同于开发者）").waitFor();
+  assert.equal(
+    await migrate.getByLabel("要求独立 Review（不同于开发者）").isChecked(),
+    true,
+  );
+  assert.equal(
+    await migrate.getByLabel("最少不同 Review 批准者").inputValue(),
+    "2",
+  );
+  const confirmMigration = migrate.getByRole("button", {
+    name: "确认迁移",
+    exact: true,
+  });
+  assert.equal(await confirmMigration.isEnabled(), false);
+  await migrate
+    .getByLabel("迁移原因（必填；若降低独立门禁，请写明理由）")
+    .fill("明确保留旧门禁");
+  await migrate
+    .getByText("我确认更新项目执行策略并迁移此运行，保留真实证据与独立性选择。")
+    .click();
+  await confirmMigration.click();
+  await migrate.waitFor({ state: "hidden" });
+  assert.deepEqual(migrationBody.migrate_run, {
+    run_id: migratedRun,
+    expected_run_revision: "8",
+  });
+  assert.equal(migrationBody.expected_revision, "9");
+  assert.equal(migrationBody.policy.review.independent, true);
+  assert.equal(migrationBody.policy.review.min_distinct_approvals, 2);
+  assert.equal(migrationBody.policy.workflow.independent_test, false);
+  assert.equal(migrationBody.policy.delivery.require_owner_authorization, true);
+  assert.equal(migrationBody.policy.validation.required[0].check_key, "test");
+
+  await p.getByRole("button", { name: "关闭需求详情", exact: true }).click();
+  await p
+    .getByRole("button", { name: "关闭需求详情", exact: true })
+    .waitFor({ state: "hidden" });
+
+  // Actual user UI: real human lease, explicit per-criterion verdict and reason.
+  // Legacy cannot submit without verified evidence, but new Review is before Test.
+  for (const requirement of [humanLegacyRequirement, modernRequirement]) {
+    await p.goto(base + "/requirements/" + migratedProject + "/" + requirement);
+    await p.getByRole("button", { name: "人工审查", exact: true }).click();
+    const panel = p.getByRole("region", { name: "人工审核" });
+    await panel
+      .getByRole("button", { name: "领取此候选并查看证据", exact: true })
+      .click();
+    const criterion = panel.getByRole("group", {
+      name: "验收标准 criterion-1",
+    });
+    await criterion.getByRole("button", { name: "通过", exact: true }).click();
+    await panel
+      .getByRole("button", { name: "批准通过 APPROVE", exact: true })
+      .click();
+    await panel
+      .getByLabel("审查理由与结论说明")
+      .fill("真实逐项代码审查，尚未最终测试");
+    await panel
+      .getByRole("button", { name: "提交审核结论", exact: true })
+      .click();
+    if (requirement === humanLegacyRequirement) {
+      await panel
+        .getByText(
+          "批准时，每条验收标准都必须为通过并至少勾选 1 条已核验证据。",
+          { exact: true },
+        )
+        .waitFor();
+      assert.equal(reviewSubmissions.length, 0);
+    } else {
+      await panel.getByText(/已记录审核决定：fixture-real-review/).waitFor();
+      assert.equal(reviewSubmissions.length, 1);
+      assert.equal(reviewSubmissions[0].verdict, "APPROVE");
+      assert.deepEqual(reviewSubmissions[0].criterion_results, [
+        { criterion_id: "criterion-1", conclusion: "PASS", evidence_ids: [] },
+      ]);
+      assert.deepEqual(reviewSubmissions[0].evidence_ids, []);
+    }
+    await p.getByRole("button", { name: "关闭需求详情", exact: true }).click();
+    await p
+      .getByRole("button", { name: "关闭需求详情", exact: true })
+      .waitFor({ state: "hidden" });
+  }
+
   const second = await ctx.newPage();
   await second.goto(base);
   await second
@@ -378,7 +633,7 @@ try {
   assert(!requests.some((r) => r.url.includes("/oauth")));
   assert.deepEqual(failures, []);
   console.log(
-    "PASS synthetic Chromium: native login + HttpOnly, refresh, 3-step client onboarding wizard, explicit history preview/commit/browse, current JWT revocation and cross-tab logout.",
+    "PASS synthetic Chromium: native login + HttpOnly, refresh, 3-step client onboarding wizard, explicit history preview/commit/browse, explicit owner workflow migration preserving frozen review gates, legacy vs AI-native human review evidence gate, current JWT revocation and cross-tab logout.",
   );
 } finally {
   await browser?.close();

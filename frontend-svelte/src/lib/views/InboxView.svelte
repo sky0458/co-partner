@@ -177,7 +177,7 @@
               · {row.blockReason || "执行阻塞，请查看详情"}
             {:else if row.kind === "review"}
               候选 <code class="mono">{shortSha(row.candidateSha)}</code>
-              等待独立审查
+              等待 Review
             {:else if row.kind === "paused"}
               {row.scope === "run"
                 ? "整个运行轮次已暂停"

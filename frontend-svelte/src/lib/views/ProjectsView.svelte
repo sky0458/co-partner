@@ -34,7 +34,7 @@
   let slug = $state("");
   let repoUrl = $state("");
   let targetRef = $state("refs/heads/main");
-  let preset = $state<"strict" | "relaxed">("strict");
+  let preset = $state<"strict" | "relaxed">("relaxed");
   let busy = $state(false);
 
   $effect(() => {
@@ -61,7 +61,7 @@
       slug = "";
       repoUrl = trustedRepos[0] ?? "";
       targetRef = "refs/heads/main";
-      preset = "strict";
+      preset = "relaxed";
       busy = false;
     }
   });
@@ -317,18 +317,19 @@
             class:on={preset === "strict"}
             onclick={() => (preset = "strict")}
           >
-            标准严格（需测试证据 + 2 人独立审查）
+            显式独立（2 人独立 Review + 独立 Test）
           </button>
           <button
             type="button"
             class:on={preset === "relaxed"}
             onclick={() => (preset = "relaxed")}
           >
-            快速轻量（基础测试证据 + 1 人独立审查）
+            默认通用 Agent（Review 与 Test 可由同一代理完成）
           </button>
         </div>
         <div class="hint">
-          创建后可随时在「执行策略」页细粒度调整，且你本人自动成为项目所有者。
+          默认顺序：开发 → Review → Test →
+          交付。仍需真实审查、测试证据与交付授权。创建后可在「执行策略」配置独立性，且你本人自动成为项目所有者。
         </div>
       </div>
     </form>

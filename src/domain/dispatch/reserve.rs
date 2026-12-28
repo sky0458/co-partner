@@ -61,12 +61,6 @@ impl DispatchDomain {
             )
             .await;
         };
-        if !roles
-            .iter()
-            .any(|r| Some(r.as_str()) == phase_role(&observed_item.phase))
-        {
-            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
-        }
         let selected_id = observed_item.id.clone();
         if current_project.repository_url != project.repository_url
             || current_project.target_ref != project.target_ref
@@ -102,17 +96,6 @@ impl DispatchDomain {
         {
             return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
         }
-        if item.phase == "REVIEW"
-            && (tx
-                .contributor_ids(project_id, &run.id, &item.id)
-                .await?
-                .contains(&actor.principal_id))
-        {
-            return Err(error(
-                ErrorCode::ReviewIndependenceRequired,
-                "Reviewer cannot be a contributor or already approving reviewer.",
-            ));
-        }
         let current_source = if item.candidate_epoch > 0 {
             tx.candidate_source(project_id, &item.id, item.candidate_epoch)
                 .await?
@@ -135,36 +118,21 @@ impl DispatchDomain {
             .ok_or_else(internal)?;
         let frozen_policy = policy_dto(&frozen)?;
         let current_policy = policy_dto(&current)?.policy;
+        if !phase_authorized(&roles, &item.phase, &frozen_policy.policy, &current_policy)
+            || !independence_ok(
+                &mut tx,
+                &item,
+                &actor.principal_id,
+                &frozen_policy.policy,
+                &current_policy,
+            )
+            .await?
+        {
+            return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+        }
         if let Some(candidate) = observed_candidate_proof.as_ref() {
             validate_candidate_paths(&item, &current_policy, candidate)?;
         }
-        if item.phase == "REVIEW" {
-            let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
-            let rows = tx
-                .candidate_evidence(project_id, &item.id, item.candidate_epoch, sha)
-                .await?;
-            let Some(authority) = review_authority.as_ref() else {
-                return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
-            };
-            let heads = tx
-                .provider_heads(project_id, &item.id, item.candidate_epoch, sha)
-                .await?;
-            if evidence_gate(&rows, &frozen_policy.policy, authority, &heads).is_err() {
-                return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
-            }
-            if tx
-                .reviewer_already_approved(
-                    project_id,
-                    &item.id,
-                    item.candidate_epoch,
-                    &actor.principal_id,
-                )
-                .await?
-            {
-                return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
-            }
-        }
-
         let Some(resources) = claim_security(
             self.resource_manager.as_deref(),
             &item,
@@ -176,6 +144,75 @@ impl DispatchDomain {
         else {
             return finish_no_work(tx, &context, project_id, "SECURITY_POLICY").await;
         };
+        if item.phase == "VALIDATE" && frozen_policy.policy.workflow.is_some() {
+            let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
+            if !approval_quorum(
+                self.resource_manager.as_deref(),
+                &mut tx,
+                &item,
+                &frozen_policy.policy,
+                &current_policy,
+                sha,
+            )
+            .await?
+                || blocking_findings(&mut tx, &item, &frozen_policy.policy, &current_policy).await?
+            {
+                let revision = item.revision;
+                item.phase = "REVIEW".into();
+                item.state = "QUEUED".into();
+                item.block_reason = Some("REVIEW_REFRESH_REQUIRED".into());
+                item.revision = item.revision.checked_add(1).ok_or_else(internal)?;
+                item.fence_seq = item.fence_seq.checked_add(1).ok_or_else(internal)?;
+                if !tx
+                    .set_work_control(&item, revision, context.now, None)
+                    .await?
+                {
+                    return Err(conflict(revision));
+                }
+                tx.insert_event(&context.event(
+                    project_id,
+                    "WORK_ITEM",
+                    &item.id,
+                    "REVIEW_REOPENED_FOR_POLICY",
+                    json!({"candidate_epoch":item.candidate_epoch}),
+                ))
+                .await?;
+                return finish_no_work(tx, &context, project_id, "REVIEW_REFRESH_REQUIRED").await;
+            }
+        }
+        if item.phase == "REVIEW" {
+            if frozen_policy.policy.workflow.is_none() {
+                let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
+                let rows = tx
+                    .candidate_evidence(project_id, &item.id, item.candidate_epoch, sha)
+                    .await?;
+                let Some(authority) = review_authority.as_ref() else {
+                    return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
+                };
+                let heads = tx
+                    .provider_heads(project_id, &item.id, item.candidate_epoch, sha)
+                    .await?;
+                if evidence_gate(&rows, &frozen_policy.policy, authority, &heads).is_err() {
+                    return finish_no_work(tx, &context, project_id, "EVIDENCE_REQUIRED").await;
+                }
+            }
+            if (frozen_policy.policy.workflow.is_none()
+                || !blocking_findings(&mut tx, &item, &frozen_policy.policy, &current_policy)
+                    .await?)
+                && tx
+                    .reviewer_already_approved(
+                        project_id,
+                        &item.id,
+                        item.candidate_epoch,
+                        &actor.principal_id,
+                        frozen_policy.policy.workflow.is_some(),
+                    )
+                    .await?
+            {
+                return finish_no_work(tx, &context, project_id, "NO_ELIGIBLE_WORK").await;
+            }
+        }
+
         let max_parallel = frozen_policy
             .policy
             .max_parallel_executions

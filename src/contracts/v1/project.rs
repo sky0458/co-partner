@@ -12,9 +12,21 @@ pub struct Policy {
     pub lease: LeasePolicy,
     pub retry: RetryPolicy,
     pub validation: ValidationPolicy,
+    #[serde(default)]
     pub review: ReviewPolicy,
     pub delivery: DeliveryPolicy,
     pub resource_policy: ResourcePolicy,
+    /// Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.
+    /// Existing immutable policy snapshots without this field retain their original order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowPolicy>,
+}
+/// Same-agent execution is the default; opt in when a distinct tester is required.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowPolicy {
+    #[serde(default)]
+    pub independent_test: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +73,15 @@ pub struct ReviewPolicy {
     pub min_distinct_approvals: u32,
     pub blocking_severities: Vec<Severity>,
     pub independent: bool,
+}
+impl Default for ReviewPolicy {
+    fn default() -> Self {
+        Self {
+            min_distinct_approvals: 1,
+            blocking_severities: vec![Severity::Blocker, Severity::High],
+            independent: false,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -129,9 +150,20 @@ pub struct ProjectPolicyUpdate {
     #[schemars(regex(pattern = r"^[1-9][0-9]{0,18}$"))]
     pub expected_revision: String,
     pub policy: Policy,
+    /// Optional explicit conversion of one quiescent, legacy run under the same owner CAS.
+    /// Ordinary policy updates never change frozen run snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrate_run: Option<WorkflowRunMigration>,
     /// 修改原因，非空且最多 4096 UTF-8 字节。
     #[schemars(length(min = 1, max = 4096))]
     pub reason: String,
+}
+/// A separately named, owner-confirmed migration. Preserve the run and all existing evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowRunMigration {
+    pub run_id: String,
+    pub expected_run_revision: String,
 }
 /// 所有者启用或禁用项目；不是强制终止既有执行的接口。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

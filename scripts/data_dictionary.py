@@ -355,6 +355,55 @@ for _suffix in ("accounts","configuration","admin_events","login_rate","account_
     TABLE["identity_"+_suffix]=TABLE["oauth_"+_suffix].replace("原生OAuth：","本地身份：")
 TABLE.update({"mcp_invitations":"机器登记邀请：授权者绑定接入主体及权限上限，单次领取。","mcp_clients":"已登记客户端：所属邀请及独立停用状态。","mcp_access_keys":"客户端访问密钥：仅存高熵随机密钥摘要，不可导出。"})
 INDEX.update({"uq_identity_pending_invite_login":"每个真人登录名最多一个待领取邀请","ix_mcp_invitation_time":"分页查询最近邀请","ix_mcp_keys_client":"按客户端列出访问密钥"})
+# The original DDL annotations and migration checksums are historical records.
+# Keep annotate()/meaning() stable; render current domain semantics in prose instead.
+CURRENT_TABLE = {
+    "project_members": "项目成员角色：授权与撤销历史，新流程通用 Agent 与可选专职角色；禁止撤销最后 OWNER。",
+    "project_policies": "不可变项目策略版本及内容摘要；workflow 决定阶段顺序，Run 绑定其冻结版本。",
+    "requirement_runs": "运行轮次：冻结需求版本、策略及基准提交；仅符合条件并经 OWNER 明确双 CAS 迁移时更新策略指针，保留真实历史。一个需求至多一轮非终态。",
+    "work_items": "计划节点：冻结 DAG 执行粒度；阶段与状态独立维护，按运行冻结流程推进。",
+    "evidence": "工程证据：绑定候选 epoch/SHA、可信来源及真实核验；Agent 可按授权请求可信 provider 核验，但不可自证或以客户端时间判断新旧。",
+    "reviews": "真实审查记录：绑定候选 SHA、实际审查人、结论及验收逐项证据；身份是否独立由冻结及现行策略决定。",
+    "findings": "审查缺陷：稳定指纹、级别及实际复审关闭凭证；独立性按策略校验。",
+    "audit_events": "追加审计事实和脱敏元数据，不作事件溯源状态表；显式工作流迁移记录真实旧新策略和阶段转换。",
+}
+CURRENT_FIELD = {
+    ("projects", "policy_version"): "项目当前策略正整数版本；普通更新不改变历史运行冻结策略。",
+    ("requirement_runs", "policy_version"): "绑定不可变策略正整数版本，决定运行阶段和冻结门禁；仅 OWNER 双 CAS 显式迁移符合条件的旧运行可更新，并追加旧新版本/摘要审计。",
+    ("project_policies", "policy_json"): "规范化 JSON 执行策略：workflow 缺省/NULL 为旧冻结顺序；新写入补 workflow，默认同一通用 Agent 可承担 Develop、Review、Test，review 与独立 Test 可显式配置，验证/交付安全门禁保留。",
+    ("project_members", "role"): "项目角色；新流程 DEVELOPER 是通用 Agent，VALIDATOR/REVIEWER 是可选专职；旧流程依原阶段角色和身份约束。",
+    ("work_items", "phase"): "工作阶段，独立于状态。新流程 DEVELOP→REVIEW→VALIDATE（Test）→DELIVER；旧冻结流程 DEVELOP→VALIDATE→REVIEW→DELIVER。",
+    ("executions", "phase"): "实际领取的独立阶段尝试（不是不同主体保证）；新旧顺序由运行冻结策略决定，交付不由 Agent 领取。",
+    ("work_items", "phase_required_capabilities_json"): "冻结阶段能力矩阵；NULL 沿用原清单。新流程阶段标签不再形成机械身份阻塞，实际技术要求和授权仍检查。旧运行保留原规则。",
+    ("evidence", "conclusion"): "工程证据结论，不等同真实可信 provider 核验或通过门禁。",
+    ("evidence", "verification"): "REPORTED 是报告事实；VERIFIED 必须由服务端受信核验佐证精确候选及来源，不接受 Agent 自证；仅当前合规证据计入门禁。",
+    ("evidence", "source_check_ref"): "可信来源核验凭证引用，不以客户端自报代替服务端验证。",
+    ("evidence", "verified_by"): "真实授权核验请求主体 UUID；可为独立 VERIFIER 或新流程获准请求受信 provider 核验的 Agent，仍必须有真实来源证据。",
+    ("reviews", "reviewer_id"): "真实认证审查主体 UUID；按冻结与现行策略显式独立时排除当前/继承开发贡献者，否则允许同一通用 Agent，不能虚构独立身份。",
+    ("findings", "severity"): "缺陷严重程度；按冻结及现行策略阻断级别决定是否阻断交付。",
+    ("findings", "status"): "缺陷未关闭或真实复审已关闭；复审独立性按明确策略执行。",
+    ("findings", "resolution_review_id"): "确认修复的真实复审 UUID；须在较新候选验证，不伪造身份。",
+    ("findings", "resolution_sha"): "实际复审验证的修复候选完整 Git SHA；不继承旧候选批准。",
+    ("audit_events", "event_type"): "真实业务事实类型；WORKFLOW_RUN_MIGRATED 与 WORKFLOW_PHASE_MIGRATED 记录经授权的旧运行迁移，不代表执行或验收完成。",
+    ("audit_events", "payload_json"): "脱敏 JSON；流程迁移记录旧新策略版本/摘要、Review 策略、workflow 与实际转换工作项，阶段迁移记录原候选 SHA/epoch 和前后阶段；不含密钥或完整敏感正文。",
+}
+CURRENT_ENUM = {
+    "DEVELOPER": "通用 Agent（新流程开发/Review/Test；旧流程为开发执行者）",
+    "VALIDATOR": "专职 Test 执行者（协议 VALIDATE）",
+    "REVIEWER": "专职代码审查者，独立性依明确策略",
+    "VERIFIER": "独立证据来源核验者（不要求每个新流程 Agent 兼任）",
+    "REVIEW": "代码审查阶段（依策略独立）",
+    "VALIDATE": "Test 验收阶段（协议原名 VALIDATE）",
+    "APPROVED": "已符合 Review、Test 等适用门禁，待真实交付授权",
+    "REPORTED": "已报告，可信来源未核验",
+}
+CURRENT_INDEX = {
+    "ix_review_gate": "按候选和实际审查主体筛查结论，独立性由策略层校验",
+}
+
+def current_meaning(name, field):
+    return CURRENT_FIELD.get((name, field), meaning(name, field))
+
 def meaning(name, field):
     if name == "identity_admin_events":
         details = {"key_id":"密钥变更后的公开UUID（撤销或删除时指被操作的密钥）；不含秘密或摘要。", "previous_key_id":"轮换前密钥的公开UUID；非轮换事件为空。", "client_id":"事件所涉及客户端的公开标识符；密钥事件记录已登记客户端，不以密钥ID冒充。", "principal_id":"实际通过认证的管理员或邀请/回执绑定的执行主体UUID；非身份事件可为空。"}
@@ -427,25 +476,26 @@ def render(source):
         conn = sqlite3.connect(Path(tmp) / "dictionary.db")
         conn.executescript(source)
         lines = ["# Co-Partner SQLite 数据字典（中文）", "",
-                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；身份授权模块明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", ""]
+                 "本文件由 DDL 与中文语义字典生成。字段类型、可空性、默认值、主键序号、外键与 CHECK 以 DDL 实际执行结果为准。UTC 时间默认 epoch 毫秒；身份授权模块明确后缀 _sec 的字段为 epoch 秒；布尔为 0/1；默认值空白表示未声明默认值。业务不变量仍由 Domain 保证，不能直接操作数据库绕过 MCP。", "",
+                 "本字典表格和枚举体现 AI-native 现行语义；下方原始 SQL 注释保留历史版本，不改旧 DDL 或迁移校验和。详见 [现行流程与迁移契约](../../ai-native-unified-agent/20261228/workflow.zh-CN.md)。", ""]
         for name, desc in ((n,d) for n,d in TABLE.items() if not n.startswith("oauth_")):
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
-            lines += [f"## `{name}`", "", desc, "",
+            lines += [f"## `{name}`", "", CURRENT_TABLE.get(name, desc), "",
                       "| 字段 | SQLite 类型 | 可空 | 默认值 | 主键次序 | 中文业务释义 |",
                       "|---|---|---|---|---|---|"]
             for _, field, typ, required, default, pk in conn.execute(f"PRAGMA table_info({name})"):
-                info = meaning(name, field)
+                info = current_meaning(name, field)
                 if field=="singleton" and name=="identity_configuration": info="固定1，唯一内置 issuer 配置；原生令牌不透明，无签名密钥。"
                 if field=="singleton" and name=="identity_login_rate": info="固定1，持久全局登录限速窗口；不含签名密钥。"
                 matched = re.search(rf"\b{field}\s+IN\s*\((('[^']+'\s*,?\s*)+)\)", sql)
                 if matched:
                     values = re.findall(r"'([^']+)'", matched[1])
-                    info += " 取值：" + "；".join(f"`{v}`={ENUM[v]}" for v in values) + "。"
+                    info += " 取值：" + "；".join(f"`{v}`={CURRENT_ENUM.get(v, ENUM[v])}" for v in values) + "。"
                 lines.append(f"| `{field}` | {typ} | {'否' if required or pk else '是'} | {default or '—'} | {pk or '—'} | {info} |")
             lines += ["", "**约束（实际 DDL，主键、外键、唯一性、CHECK）：**", "", "```sql", sql + ";", "```", "", "**索引：**"]
             for index, ddl in conn.execute("SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name=? ORDER BY name", (name,)):
                 if ddl:
-                    lines += [f"- `{index}`：{INDEX[index]}。", f"  `{ddl.replace(chr(10), ' ')}`"]
+                    lines += [f"- `{index}`：{CURRENT_INDEX.get(index, INDEX[index])}。", f"  `{ddl.replace(chr(10), ' ')}`"]
                 else:
                     lines += [f"- `{index}`：SQLite 根据主键/UNIQUE 约束自动创建。"]
             lines.append("")

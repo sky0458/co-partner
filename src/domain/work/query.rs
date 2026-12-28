@@ -64,10 +64,11 @@ impl WorkDomain {
         let mut items = Vec::new();
         for r in page.items {
             let required = required_for_phase(&r)?;
-            if input
-                .capabilities
-                .as_ref()
-                .is_some_and(|c| required.iter().any(|v| !c.contains(v)))
+            if eligible_actor.is_none()
+                && input
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|c| required.iter().any(|v| !c.contains(v)))
             {
                 continue;
             }
@@ -76,9 +77,6 @@ impl WorkDomain {
                 if !project.enabled
                     || !matches!(r.state.as_str(), "QUEUED" | "RETRY_WAIT")
                     || r.available_at_ms > Utc::now().timestamp_millis()
-                    || !roles
-                        .iter()
-                        .any(|role| Some(role.as_str()) == phase_role(&r.phase))
                 {
                     continue;
                 }
@@ -95,6 +93,9 @@ impl WorkDomain {
                     continue;
                 }
                 let frozen = policy_dto(policy_row)?.policy;
+                if !phase_authorized(&roles, &r.phase, &frozen, &policy) {
+                    continue;
+                }
                 let filter = WorkItemClaim {
                     project_id: r.project_id.clone(),
                     idempotency_key: String::new(),
@@ -115,7 +116,13 @@ impl WorkDomain {
                 {
                     continue;
                 }
-                if page_facts.contributions.contains(&r.id) {
+                if (r.phase == "REVIEW" && review_independent(&frozen, &policy)
+                    || r.phase == "VALIDATE" && test_independent(&frozen, &policy))
+                    && page_facts.contributions.contains(&r.id)
+                    || r.phase == "VALIDATE"
+                        && test_independent(&frozen, &policy)
+                        && page_facts.review_approvals.contains(&r.id)
+                {
                     continue;
                 }
             }

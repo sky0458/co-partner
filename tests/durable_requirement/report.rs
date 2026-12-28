@@ -75,6 +75,35 @@ async fn report_develop_success_requires_real_scoped_candidate() {
         .unwrap()
         .result
         .project;
+    // This test deliberately locks the old validation-before-review behavior.
+    // Construct the pre-upgrade policy before any run has been created.
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+    )
+    .await
+    .unwrap();
+    let raw: String = sqlx::query_scalar(
+        "SELECT policy_json FROM project_policies WHERE project_id=? AND version=1",
+    )
+    .bind(&project.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut old: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("workflow").is_some());
+    let raw = serde_json::to_string(&old).unwrap();
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+    sqlx::query(
+        "UPDATE project_policies SET policy_json=?,digest=? WHERE project_id=? AND version=1",
+    )
+    .bind(raw)
+    .bind(digest)
+    .bind(&project.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
     domain
         .project()
         .project_member_set(

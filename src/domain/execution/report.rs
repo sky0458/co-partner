@@ -76,30 +76,49 @@ impl ExecutionDomain {
         };
         let validation_policy =
             if execution.phase == "VALIDATE" && input.outcome == ReportOutcome::Succeeded {
-                Some(
-                    policy_dto(
-                        &pre.policy(&project.id, run.policy_version)
-                            .await?
-                            .ok_or_else(internal)?,
-                    )?
-                    .policy,
-                )
+                let frozen = policy_dto(
+                    &pre.policy(&project.id, run.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                let current = policy_dto(
+                    &pre.policy(&project.id, project.policy_version)
+                        .await?
+                        .ok_or_else(internal)?,
+                )?
+                .policy;
+                Some((frozen, current))
             } else {
                 None
             };
         pre.commit().await?;
-        let authority = if let Some(policy) = validation_policy.as_ref() {
-            Some(
-                refresh_authority(
-                    self.store.as_ref(),
-                    self.evidence_manager.as_deref(),
-                    actor,
-                    &project,
-                    &item,
-                    policy,
-                )
-                .await?,
+        let authority = if let Some((frozen, current)) = validation_policy.as_ref() {
+            let frozen_authority = refresh_authority(
+                self.store.as_ref(),
+                self.evidence_manager.as_deref(),
+                actor,
+                &project,
+                &item,
+                frozen,
             )
+            .await?;
+            let current_authority = if frozen.workflow.is_some() && current != frozen {
+                Some(
+                    refresh_authority(
+                        self.store.as_ref(),
+                        self.evidence_manager.as_deref(),
+                        actor,
+                        &project,
+                        &item,
+                        current,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            Some((frozen_authority, current_authority))
         } else {
             None
         };
@@ -305,7 +324,12 @@ impl ExecutionDomain {
                 .await?;
                 item.candidate_epoch = epoch;
                 item.candidate_sha = Some(proof.candidate_sha.clone());
-                item.phase = "VALIDATE".into();
+                item.phase = (if frozen.workflow.is_some() {
+                    "REVIEW"
+                } else {
+                    "VALIDATE"
+                })
+                .into();
                 item.state = "QUEUED".into();
                 item.block_reason = None;
                 item.available_at_ms = context.now;
@@ -345,18 +369,69 @@ impl ExecutionDomain {
                 let heads = tx
                     .provider_heads(&project.id, &item.id, item.candidate_epoch, &source.sha)
                     .await?;
-                evidence_gate(
-                    &rows,
-                    &frozen,
-                    authority.as_ref().ok_or_else(internal)?,
-                    &heads,
-                )?;
-                item.phase = "REVIEW".into();
-                item.state = "QUEUED".into();
-                item.block_reason = None;
+                let (pre_frozen, pre_current) = validation_policy.as_ref().ok_or_else(internal)?;
+                if pre_frozen != &frozen || (frozen.workflow.is_some() && pre_current != &current) {
+                    return Err(error(
+                        ErrorCode::InvalidTransition,
+                        "Validation policy changed during trusted observation.",
+                    ));
+                }
+                let (frozen_authority, current_authority) =
+                    authority.as_ref().ok_or_else(internal)?;
+                evidence_gate(&rows, &frozen, frozen_authority, &heads)?;
+                if frozen.workflow.is_some() {
+                    evidence_gate(
+                        &rows,
+                        &current,
+                        current_authority.as_ref().unwrap_or(frozen_authority),
+                        &heads,
+                    )?;
+                    if test_independent(&frozen, &current) {
+                        let fresh = independent_test_rows(&mut tx, &execution, &rows).await?;
+                        evidence_gate(&fresh, &frozen, frozen_authority, &heads)?;
+                        evidence_gate(
+                            &fresh,
+                            &current,
+                            current_authority.as_ref().unwrap_or(frozen_authority),
+                            &heads,
+                        )?;
+                    }
+                    let review_current = !blocking_findings(&mut tx, &item, &frozen, &current)
+                        .await?
+                        && approval_quorum(
+                            self.resource_manager.as_deref(),
+                            &mut tx,
+                            &item,
+                            &frozen,
+                            &current,
+                            &source.sha,
+                        )
+                        .await?;
+                    if !review_current {
+                        item.phase = "REVIEW".into();
+                        item.state = "QUEUED".into();
+                    } else if item.role == "ANCHOR" {
+                        item.phase = "DELIVER".into();
+                        item.state = "APPROVED".into();
+                    } else {
+                        item.state = "DONE".into();
+                    }
+                } else {
+                    item.phase = "REVIEW".into();
+                    item.state = "QUEUED".into();
+                }
+                let review_refresh = frozen.workflow.is_some() && item.phase == "REVIEW";
+                item.block_reason = review_refresh.then(|| "REVIEW_REFRESH_REQUIRED".into());
                 item.available_at_ms = context.now;
                 execution.state = "SUCCEEDED".into();
-                execution.outcome_code = Some("VALIDATION_GATE_PASSED".into());
+                execution.outcome_code = Some(
+                    (if review_refresh {
+                        "VALIDATION_GATE_PASSED_REVIEW_REFRESH_REQUIRED"
+                    } else {
+                        "VALIDATION_GATE_PASSED"
+                    })
+                    .into(),
+                );
                 event_type = "VALIDATION_RECORDED";
             }
             // Only project-private leases are currently granted, with no pending
@@ -439,7 +514,12 @@ impl ExecutionDomain {
         }
         if !tx.end_execution(&execution).await?
             || !tx
-                .update_reported_work(&item, expected, context.now)
+                .update_reported_work(
+                    &item,
+                    expected,
+                    context.now,
+                    (item.state == "DONE").then_some(context.now),
+                )
                 .await?
         {
             return Err(error(

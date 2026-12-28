@@ -1,7 +1,8 @@
 //! Review decisions over the exact candidate reloaded under the write lock.
 use super::*;
 
-/// Approval must cover all assigned criteria and cite current verified evidence.
+/// Approval must cover all assigned criteria. Legacy validation-first review requires
+/// evidence; AI-native code review may precede final test without fabricating results.
 /// A request for changes can describe only the affected subset.
 pub(super) fn review_citations(
     input: &ReviewSubmit,
@@ -9,6 +10,7 @@ pub(super) fn review_citations(
     content: &VersionRow,
     evidence: &[EvidenceRow],
     heads: &[ProviderHeadRow],
+    ai_native: bool,
 ) -> ControlResult<BTreeSet<String>> {
     let proposed_criteria: BTreeSet<_> = input
         .criterion_results
@@ -38,7 +40,7 @@ pub(super) fn review_citations(
         }
         if input.verdict == ReviewVerdict::Approve
             && (criterion.conclusion != EvidenceConclusion::Pass
-                || criterion.evidence_ids.is_empty())
+                || (!ai_native && criterion.evidence_ids.is_empty()))
         {
             return Err(error(
                 ErrorCode::EvidenceRequired,
@@ -47,7 +49,7 @@ pub(super) fn review_citations(
         }
         cited.extend(criterion.evidence_ids.iter().cloned());
     }
-    if input.verdict == ReviewVerdict::Approve {
+    if input.verdict == ReviewVerdict::Approve && !ai_native {
         cited.extend(
             evidence
                 .iter()

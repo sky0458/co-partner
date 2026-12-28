@@ -4,7 +4,8 @@
     EVIDENCE_KIND_LABEL,
     EVIDENCE_VERIF_LABEL,
     EXEC_STATE_LABEL,
-    PHASES,
+    workflowPhaseOrder,
+    isAiNativeWorkflow,
     PHASE_LABEL,
     REQ_STATUS_LABEL,
     SEVERITY_LABEL,
@@ -18,6 +19,7 @@
   } from "$lib/labels";
   import { feedback } from "$lib/toasts.svelte";
   import Icon from "$lib/ui/Icon.svelte";
+  import Modal from "$lib/ui/Modal.svelte";
   import MarkdownView from "$lib/ui/MarkdownView.svelte";
   import HumanReviewPanel from "./HumanReviewPanel.svelte";
   import DeliveryPanel from "./DeliveryPanel.svelte";
@@ -56,6 +58,32 @@
   let cachedReq = $state<Row | null>(null);
   let busyOp = $state("");
   let intentHandled = $state(false);
+  let migrationOpen = $state(false);
+  let migrationProject = $state<View>(initial());
+  let migration = $state<{
+    projectId: string;
+    runId: string;
+    runRevision: string;
+    projectRevision: string;
+    frozenIndependent: boolean;
+    frozenApprovals: number;
+    policy: any;
+  } | null>(null);
+  let migrationReason = $state("");
+  let migrationBusy = $state(false);
+  let migrationConfirmed = $state(false);
+
+  $effect(() => {
+    const pid = projectId;
+    if (!pid || !migrationOpen) return;
+    migrationProject = initial();
+    return desk.observe(
+      { topic: "manageProject", project: pid, limit: 1 },
+      (v) => {
+        migrationProject = v;
+      },
+    );
+  });
 
   $effect(() => {
     const _key = `${projectId}:${requirementId}`;
@@ -69,6 +97,10 @@
     body = initial();
     cachedReq = null;
     intentHandled = false;
+    migrationOpen = false;
+    migration = null;
+    migrationReason = "";
+    migrationConfirmed = false;
   });
 
   $effect(() => {
@@ -174,6 +206,107 @@
   const isVerifier = $derived(hasRole("VERIFIER"));
   const isReviewer = $derived(hasRole("REVIEWER"));
 
+  const mayMigrate = $derived(
+    isOwner &&
+      detail.state === "live" &&
+      latestRun?.data?.state === "ACTIVE" &&
+      !latestRun.data.workflow,
+  );
+  $effect(() => {
+    if (
+      !migrationOpen ||
+      migration ||
+      !mayMigrate ||
+      migrationProject.state !== "live"
+    )
+      return;
+    const current = migrationProject.rows[0];
+    const frozen = latestRun?.data?.reviewPolicy;
+    if (
+      !current?.policy?.review ||
+      !current.revision ||
+      !latestRun?.data?.id ||
+      !latestRun.data.revision ||
+      typeof frozen?.independent !== "boolean" ||
+      !Number.isInteger(frozen?.min_distinct_approvals) ||
+      frozen.min_distinct_approvals < 1
+    )
+      return;
+    const policy = JSON.parse(JSON.stringify(current.policy));
+    policy.workflow ??= { independent_test: false };
+    policy.review.independent = Boolean(
+      policy.review.independent || frozen.independent,
+    );
+    policy.review.min_distinct_approvals = Math.max(
+      Number(policy.review.min_distinct_approvals),
+      frozen.min_distinct_approvals,
+    );
+    migration = {
+      projectId,
+      runId: latestRun.data.id,
+      runRevision: String(latestRun.data.revision),
+      projectRevision: String(current.revision),
+      frozenIndependent: frozen.independent,
+      frozenApprovals: frozen.min_distinct_approvals,
+      policy,
+    };
+  });
+  const migrationCurrent = $derived(
+    Boolean(
+      migration &&
+      mayMigrate &&
+      migrationProject.state === "live" &&
+      migration.projectId === projectId &&
+      migration.runId === latestRun?.data?.id &&
+      migration.runRevision === String(latestRun?.data?.revision) &&
+      migration.projectRevision === String(migrationProject.rows[0]?.revision),
+    ),
+  );
+  function openMigration() {
+    migration = null;
+    migrationReason = "";
+    migrationConfirmed = false;
+    migrationOpen = true;
+  }
+  async function submitMigration(e: Event) {
+    e.preventDefault();
+    if (
+      !migration ||
+      !migrationCurrent ||
+      !migrationConfirmed ||
+      !migrationReason.trim() ||
+      migrationBusy
+    )
+      return;
+    const snapshot = JSON.parse(JSON.stringify(migration));
+    migrationBusy = true;
+    try {
+      await desk.manage("business", {
+        action: "projectPolicy",
+        input: {
+          project_id: snapshot.projectId,
+          idempotency_key: freshKey("workflow-migrate"),
+          expected_revision: snapshot.projectRevision,
+          policy: snapshot.policy,
+          reason: migrationReason.trim(),
+          migrate_run: {
+            run_id: snapshot.runId,
+            expected_run_revision: snapshot.runRevision,
+          },
+        },
+      });
+      migrationOpen = false;
+      feedback.toast("旧运行迁移已提交；等待服务端实时状态刷新。");
+    } catch (err) {
+      feedback.toast(
+        err instanceof Error ? err.message : "迁移未完成，请重新检查当前运行",
+        { tone: "error" },
+      );
+    } finally {
+      migrationBusy = false;
+    }
+  }
+
   const reviewableItem = $derived(
     items.find(
       (i) =>
@@ -194,6 +327,7 @@
 
   const pri = $derived(priorityInfo(req?.priority));
 
+  const phaseOrder = $derived(workflowPhaseOrder(latestRun?.data?.workflow));
   const currentPhaseIdx = $derived.by(() => {
     if (!latestRun) return -1;
     if (latestRun.data?.state === "DONE") return 4;
@@ -201,7 +335,7 @@
       (i) => !["DONE", "CANCELLED"].includes(i.data?.state),
     );
     if (!active) return 3;
-    return PHASES.indexOf(active.data?.phase);
+    return phaseOrder.indexOf(active.data?.phase);
   });
 
   const timelineRows = $derived.by(() => {
@@ -777,8 +911,20 @@
             {/if}
           </div>
         {:else}
+          {#if !latestRun.data.workflow}
+            <div class="row">
+              <span class="small muted"
+                >既有运行 · 冻结流程为开发 → Test → Review → 交付</span
+              >
+              {#if mayMigrate}
+                <button type="button" class="btn sm" onclick={openMigration}
+                  >检查迁移至新流程</button
+                >
+              {/if}
+            </div>
+          {/if}
           <div class="stepper" aria-label="执行流水线阶段">
-            {#each PHASES as phase, idx (phase)}
+            {#each phaseOrder as phase, idx (phase)}
               {@const isDone = idx < currentPhaseIdx}
               {@const isCur = idx === currentPhaseIdx}
               {@const isAlert =
@@ -1081,7 +1227,7 @@
         {/if}
       {:else if tab === "evidence"}
         <div class="sec-t">
-          验证与测试证据
+          Test 与核验证据
           <span class="bd">{evidences.length}</span>
         </div>
         <div class="panel">
@@ -1159,12 +1305,13 @@
         </div>
 
         {#if reviewableItem && isReviewer}
-          {#key `${reviewableItem.data.id}:${reviewableItem.data.candidateSha}`}
+          {#key `${reviewableItem.data.id}:${reviewableItem.data.candidateSha}:${latestRun?.data?.policyVersion}:${isAiNativeWorkflow(latestRun?.data?.workflow)}`}
             <HumanReviewPanel
               {desk}
               project={projectId}
               item={reviewableItem.data.id}
               sha={reviewableItem.data.candidateSha}
+              workflow={latestRun?.data?.workflow}
             />
           {/key}
         {/if}
@@ -1309,3 +1456,100 @@
     {/if}
   </div>
 </aside>
+
+{#if migrationOpen}
+  <Modal
+    title="迁移当前旧运行"
+    onClose={() => !migrationBusy && (migrationOpen = false)}
+  >
+    <form
+      id="cp-migrate-workflow"
+      onsubmit={submitMigration}
+      style="display:grid;gap:12px;"
+    >
+      <div class="callout warn">
+        将追加项目策略版本，并仅在服务端确认当前旧运行无活跃租约、未对账事项及不兼容阶段记录时，切换为开发
+        → Review → Test →
+        交付。已有证据不代替后续审核或验收。新项目策略对后续运行和当前授权有影响。若旧冻结与现行项目策略存在其他差异，服务端拒绝迁移，保留原流程。
+      </div>
+      {#if migration}
+        <div class="small">
+          旧冻结 Review：{migration.frozenIndependent
+            ? "要求独立"
+            : "不要求独立"}，至少 {migration.frozenApprovals} 位不同批准者。以下默认保留旧冻结与现行策略中更强的约束；可明确调整。
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migration.policy.review.independent}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 要求独立 Review（不同于开发者）</label
+        >
+        <div class="field">
+          <label for="cp-migrate-min">最少不同 Review 批准者</label><input
+            id="cp-migrate-min"
+            type="number"
+            min="1"
+            class="inp"
+            bind:value={migration.policy.review.min_distinct_approvals}
+            disabled={!migrationCurrent || migrationBusy}
+          />
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migration.policy.workflow.independent_test}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 要求独立 Test（不同于开发者与批准者）</label
+        >
+        {#if !migrationCurrent}
+          <div class="callout warn">
+            项目或运行版本已改变，请关闭并重新检查。
+          </div>
+        {/if}
+        <div class="field">
+          <label for="cp-migrate-reason"
+            >迁移原因（必填；若降低独立门禁，请写明理由）</label
+          ><textarea
+            id="cp-migrate-reason"
+            class="inp"
+            rows="3"
+            required
+            bind:value={migrationReason}
+            disabled={!migrationCurrent || migrationBusy}
+          ></textarea>
+        </div>
+        <label class="chk"
+          ><input
+            type="checkbox"
+            bind:checked={migrationConfirmed}
+            disabled={!migrationCurrent || migrationBusy}
+          /> 我确认更新项目执行策略并迁移此运行，保留真实证据与独立性选择。</label
+        >
+      {:else}
+        <div class="small muted">
+          等待服务端返回冻结 Review
+          策略、当前项目策略与双修订号；数据缺失时不得在界面盲写。请通过 MCP
+          读取并由项目所有者明确迁移。
+        </div>
+      {/if}
+    </form>
+    {#snippet footer()}
+      <button
+        type="button"
+        class="btn"
+        disabled={migrationBusy}
+        onclick={() => (migrationOpen = false)}>取消</button
+      >
+      <button
+        type="submit"
+        form="cp-migrate-workflow"
+        class="btn pri"
+        disabled={!migrationCurrent ||
+          !migrationConfirmed ||
+          !migrationReason.trim() ||
+          migrationBusy}>确认迁移</button
+      >
+    {/snippet}
+  </Modal>
+{/if}

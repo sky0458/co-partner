@@ -54,7 +54,7 @@
   let newExecName = $state("");
   let newExecEngine = $state("claude-code");
   let newExecModel = $state("");
-  let newExecCaps = $state<string[]>(["develop", "validate", "rust"]);
+  let newExecCaps = $state<string[]>(["develop"]);
   let newExecProject = $state("");
   let newExecRoleTpl = $state("dev");
 
@@ -519,7 +519,7 @@
           newExecName = "";
           newExecEngine = "claude-code";
           newExecModel = "";
-          newExecCaps = ["develop", "validate", "rust"];
+          newExecCaps = ["develop"];
           newExecProject = projects[0]?.id ?? "";
           createExecOpen = true;
         }}
@@ -678,7 +678,8 @@
                 </div>
                 <div class="field">
                   <label
-                    >能力标签 <code class="code-tag">capabilities</code></label
+                    >技术能力标签 <code class="code-tag">capabilities</code
+                    ></label
                   >
                   <div>
                     {#each profileCaps as cap (cap)}

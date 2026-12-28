@@ -179,46 +179,17 @@ pub(super) async fn delivery_gate(
         .await?;
     evidence_gate(&evidence, &p.frozen, &p.authority, &heads)?;
     evidence_gate(&evidence, &p.current, &p.current_authority, &heads)?;
-    let findings = tx.open_findings(&project.id, &item.id).await?;
-    if findings.iter().any(|f| {
-        p.frozen
-            .review
-            .blocking_severities
-            .iter()
-            .chain(&p.current.review.blocking_severities)
-            .any(|s| enum_text(*s).ok().as_ref() == Some(&f.severity))
-    }) {
+    if blocking_findings(tx, &item, &p.frozen, &p.current).await? {
         return Err(delivery_gate_error("Blocking finding remains."));
     }
-    let contributors = tx.contributor_ids(&project.id, &run.id, &item.id).await?;
-    let mut count = 0;
-    for reviewer in tx
-        .approved_reviewers(&project.id, &item.id, item.candidate_epoch, &p.source.sha)
-        .await?
-    {
-        if !contributors.contains(&reviewer)
-            && reviewer_eligible(
-                resources,
-                tx,
-                &project.id,
-                &item,
-                &p.frozen,
-                &p.current,
-                &reviewer,
-            )
-            .await?
-        {
-            count += 1;
-        }
-    }
-    if count
-        < p.frozen
-            .review
-            .min_distinct_approvals
-            .max(p.current.review.min_distinct_approvals)
-    {
+    if !approval_quorum(resources, tx, &item, &p.frozen, &p.current, &p.source.sha).await? {
         return Err(delivery_gate_error(
             "Current independent approval quorum is insufficient.",
+        ));
+    }
+    if !final_test_satisfies(resources, tx, &item, &p.frozen, &p.current).await? {
+        return Err(delivery_gate_error(
+            "An eligible final Test execution of this candidate is required.",
         ));
     }
     Ok(())
