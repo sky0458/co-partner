@@ -139,6 +139,7 @@ impl DomainConfig {
             store: self.store.clone(),
             identity: self.identity.clone(),
             git: self.git.clone(),
+            resource_manager: self.resource_manager.clone(),
         }
     }
     /// Build the requirement capability.

@@ -2624,7 +2624,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "独立VERIFIER无租约核验可信TEST/CI；OWNER人工声明仅记录并不伪装为外部核验证据。",
+    "description": "VERIFIER或新流程合格Agent请求受信provider无租约核验；OWNER人工声明不得伪装为外部核验证据。",
     "inputSchema": {
       "$defs": {
         "EvidenceConclusion": {
@@ -3443,7 +3443,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "独立VERIFIER及受信证据manager核验精确候选和提供方版本。",
+    "description": "VERIFIER或新流程合格Agent请求受信provider核验精确候选和提供方版本；不得自证。",
     "inputSchema": {
       "$defs": {
         "EvidenceVerification": {
@@ -7304,10 +7304,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -7581,6 +7600,20 @@
           },
           "required": [
             "required"
+          ],
+          "type": "object"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "independent_test"
           ],
           "type": "object"
         }
@@ -8181,7 +8214,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "追加不可变的项目策略版本；仅所有者。",
+    "description": "追加不可变项目策略；仅OWNER，可显式双CAS迁移符合条件的旧冻结运行。",
     "inputSchema": {
       "$defs": {
         "DeliveryMode": {
@@ -8306,10 +8339,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -8322,7 +8374,6 @@
             "lease",
             "retry",
             "validation",
-            "review",
             "delivery",
             "resource_policy"
           ],
@@ -8445,6 +8496,34 @@
             "required"
           ],
           "type": "object"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "WorkflowRunMigration": {
+          "additionalProperties": false,
+          "description": "A separately named, owner-confirmed migration. Preserve the run and all existing evidence.",
+          "properties": {
+            "expected_run_revision": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "expected_run_revision"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -8461,6 +8540,17 @@
           "minLength": 16,
           "pattern": "^[!-~]+$",
           "type": "string"
+        },
+        "migrate_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowRunMigration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional explicit conversion of one quiescent, legacy run under the same owner CAS.\nOrdinary policy updates never change frozen run snapshots."
         },
         "policy": {
           "$ref": "#/$defs/Policy"
@@ -8740,10 +8830,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -8971,6 +9080,20 @@
             "required"
           ],
           "type": "object"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "independent_test"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -9117,10 +9240,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -9133,7 +9275,6 @@
             "lease",
             "retry",
             "validation",
-            "review",
             "delivery",
             "resource_policy"
           ],
@@ -9255,6 +9396,17 @@
           "required": [
             "required"
           ],
+          "type": "object"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
           "type": "object"
         }
       },
@@ -9561,10 +9713,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -9790,6 +9961,20 @@
           },
           "required": [
             "required"
+          ],
+          "type": "object"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "independent_test"
           ],
           "type": "object"
         }
@@ -14609,7 +14794,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "独立审查提交结构化发现、判定及验收证据；当前候选与可信最新检查须符合门禁。",
+    "description": "Review提交结构化发现、判定及验收证据；同一Agent默认允许，独立性按冻结及现行策略，候选与可信最新检查须符合门禁。",
     "inputSchema": {
       "$defs": {
         "CriterionResult": {
@@ -15738,7 +15923,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "真实领取DEVELOP、VALIDATE和独立REVIEW候选；可信Git及冻结与当前安全要求均须核验。",
+    "description": "领取当前实际DEVELOP、REVIEW、VALIDATE（Test）阶段；新流程通用Agent默认可逐阶段领取，独立性按策略，校验可信Git及当前授权。",
     "inputSchema": {
       "$defs": {
         "WorkPhase": {
@@ -16375,10 +16560,29 @@
               "$ref": "#/$defs/RetryPolicy"
             },
             "review": {
-              "$ref": "#/$defs/ReviewPolicy"
+              "$ref": "#/$defs/ReviewPolicy",
+              "default": {
+                "blocking_severities": [
+                  "BLOCKER",
+                  "HIGH"
+                ],
+                "independent": false,
+                "min_distinct_approvals": 1
+              }
             },
             "validation": {
               "$ref": "#/$defs/ValidationPolicy"
+            },
+            "workflow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkflowPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Present for the AI-native workflow: DEVELOP → REVIEW → VALIDATE (Test) → DELIVER.\nExisting immutable policy snapshots without this field retain their original order."
             }
           },
           "required": [
@@ -16965,6 +17169,20 @@
             "DONE"
           ],
           "type": "string"
+        },
+        "WorkflowPolicy": {
+          "additionalProperties": false,
+          "description": "Same-agent execution is the default; opt in when a distinct tester is required.",
+          "properties": {
+            "independent_test": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "independent_test"
+          ],
+          "type": "object"
         },
         "WorkspaceSpec": {
           "additionalProperties": false,

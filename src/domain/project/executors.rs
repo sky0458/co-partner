@@ -23,8 +23,21 @@ impl ProjectDomain {
             input.cursor.as_deref(),
         )
         .await?;
+        let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
+        let current = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
         let rows = tx
-            .executor_page(&input, role, &cursor.position, cursor.limit + 1)
+            .executor_page(
+                &input,
+                role,
+                current.workflow.is_some(),
+                &cursor.position,
+                cursor.limit + 1,
+            )
             .await?;
         let result = cursor.finish(
             rows,

@@ -23,6 +23,11 @@ pub trait EvidenceRepository: Send {
     async fn evidence_row(&mut self, project: &str, id: &str)
         -> ControlResult<Option<EvidenceRow>>;
     async fn update_evidence_verification(&mut self, row: &EvidenceRow) -> ControlResult<bool>;
+    /// Previously verified provider watermarks for this candidate before the actual Test lease.
+    async fn prior_test_provider_revisions(
+        &mut self,
+        execution: &ExecutionRow,
+    ) -> ControlResult<Vec<(String, String, String, String, i64)>>;
     async fn candidate_evidence(
         &mut self,
         project: &str,
@@ -79,6 +84,19 @@ impl EvidenceRepository for SqliteTransaction {
     async fn update_evidence_verification(&mut self, r: &EvidenceRow) -> ControlResult<bool> {
         Ok(sqlx::query("UPDATE evidence SET verification=?,source_check_ref=?,provider_subject=?,provider_revision=?,verified_by=?,verified_at_ms=? WHERE project_id=? AND id=? AND verification='REPORTED'").bind(&r.verification).bind(&r.source_check_ref).bind(&r.provider_subject).bind(r.provider_revision).bind(&r.verified_by).bind(r.verified_at_ms).bind(&r.project_id).bind(&r.id).execute(&mut *self.tx).await.map_err(storage)?.rows_affected()==1)
     }
+    async fn prior_test_provider_revisions(
+        &mut self,
+        execution: &ExecutionRow,
+    ) -> ControlResult<Vec<(String, String, String, String, i64)>> {
+        sqlx::query_as("SELECT kind,source,check_key,provider_subject,MAX(provider_revision)
+          FROM evidence WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=?
+          AND verification='VERIFIED' AND check_key IS NOT NULL AND provider_subject IS NOT NULL
+          AND provider_revision>0 AND verified_at_ms<=? AND (execution_id IS NULL OR execution_id<>?)
+          GROUP BY kind,source,check_key,provider_subject")
+          .bind(&execution.project_id).bind(&execution.work_item_id).bind(execution.candidate_epoch)
+          .bind(&execution.candidate_sha).bind(execution.leased_at_ms).bind(&execution.id)
+          .fetch_all(&mut *self.tx).await.map_err(storage)
+    }
     async fn candidate_evidence(
         &mut self,
         project: &str,
@@ -86,6 +104,6 @@ impl EvidenceRepository for SqliteTransaction {
         epoch: i64,
         sha: &str,
     ) -> ControlResult<Vec<EvidenceRow>> {
-        sqlx::query("SELECT e.* FROM evidence e WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? AND (e.verification<>'VERIFIED' OR EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.role='VERIFIER' AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1)) ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
+        sqlx::query("SELECT e.* FROM evidence e WHERE project_id=? AND work_item_id=? AND candidate_epoch=? AND candidate_sha=? AND (e.verification<>'VERIFIED' OR EXISTS(SELECT 1 FROM principals vp JOIN project_members vm ON vm.principal_id=vp.id AND vm.project_id=e.project_id AND vm.revoked_at_ms IS NULL WHERE vp.id=e.verified_by AND vp.enabled=1 AND (vm.role='VERIFIER' OR (vm.role IN ('DEVELOPER','VALIDATOR','REVIEWER') AND e.kind IN ('TEST','CI','ARTIFACT','BUILD') AND e.source<>'MANUAL_ATTEST' AND e.provider_subject IS NOT NULL AND e.provider_revision>0 AND EXISTS(SELECT 1 FROM executor_profiles ep WHERE ep.principal_id=vp.id AND ep.enabled=1 AND ep.engine<>'human-review') AND EXISTS(SELECT 1 FROM work_items w JOIN requirement_runs r ON r.id=w.run_id AND r.project_id=w.project_id JOIN project_policies fp ON fp.project_id=r.project_id AND fp.version=r.policy_version JOIN projects p ON p.id=r.project_id JOIN project_policies cp ON cp.project_id=p.id AND cp.version=p.policy_version WHERE w.id=e.work_item_id AND w.project_id=e.project_id AND json_type(fp.policy_json,'$.workflow')='object' AND json_type(cp.policy_json,'$.workflow')='object'))))) ORDER BY id").bind(project).bind(item).bind(epoch).bind(sha).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(evidence_record).collect()
     }
 }

@@ -12,11 +12,12 @@ pub(super) async fn reviewer_eligible(
         return Ok(false);
     };
     if !tx.principal(reviewer).await?.is_some_and(|p| p.enabled)
-        || !tx
-            .roles(project, reviewer)
-            .await?
-            .iter()
-            .any(|r| r == "REVIEWER")
+        || !phase_authorized(
+            &tx.roles(project, reviewer).await?,
+            "REVIEW",
+            frozen,
+            current,
+        )
     {
         return Ok(false);
     }
@@ -32,6 +33,203 @@ pub(super) async fn reviewer_eligible(
     let mut review = item.clone();
     review.phase = "REVIEW".into();
     Ok(claim_security(resources, &review, &profile, frozen, current, &input)?.is_some())
+}
+/// Count current, authorized approvals on the immutable candidate. Distinct reviewers
+/// and contributor exclusions are conditional policy, not fabricated identities.
+pub(super) async fn approval_quorum(
+    resources: Option<&TrustedResourceManager>,
+    tx: &mut SqliteTransaction,
+    item: &WorkRow,
+    frozen: &Policy,
+    current: &Policy,
+    sha: &str,
+) -> ControlResult<bool> {
+    let independent = review_independent(frozen, current);
+    let contributors = if independent {
+        tx.contributor_ids(&item.project_id, &item.run_id, &item.id)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let mut count = 0;
+    for reviewer in tx
+        .approved_reviewers(
+            &item.project_id,
+            &item.id,
+            item.candidate_epoch,
+            sha,
+            frozen.workflow.is_some(),
+        )
+        .await?
+    {
+        if (!independent || !contributors.contains(&reviewer))
+            && reviewer_eligible(
+                resources,
+                tx,
+                &item.project_id,
+                item,
+                frozen,
+                current,
+                &reviewer,
+            )
+            .await?
+        {
+            count += 1;
+        }
+    }
+    Ok(count
+        >= frozen
+            .review
+            .min_distinct_approvals
+            .max(current.review.min_distinct_approvals))
+}
+/// Final delivery must have an actual successful Test execution of this candidate,
+/// not only provider evidence. If independence is explicitly required, its actual
+/// actor must still meet the current eligibility and distinctness rules.
+pub(super) async fn final_test_satisfies(
+    resources: Option<&TrustedResourceManager>,
+    tx: &mut SqliteTransaction,
+    item: &WorkRow,
+    frozen: &Policy,
+    current: &Policy,
+) -> ControlResult<bool> {
+    if frozen.workflow.is_none() {
+        return Ok(true);
+    }
+    let Some(execution) = tx.final_test_execution(item).await? else {
+        return Ok(false);
+    };
+    if !test_independent(frozen, current) {
+        return Ok(true);
+    };
+    let tester = &execution.principal_id;
+    let Some(profile) = tx.executor_profile(tester).await?.filter(|p| p.enabled) else {
+        return Ok(false);
+    };
+    if execution.engine.as_ref() != Some(&profile.engine)
+        || !tx.principal(tester).await?.is_some_and(|p| p.enabled)
+        || !phase_authorized(
+            &tx.roles(&item.project_id, tester).await?,
+            "VALIDATE",
+            frozen,
+            current,
+        )
+    {
+        return Ok(false);
+    }
+    let mut test = item.clone();
+    test.phase = "VALIDATE".into();
+    if !independence_ok(tx, &test, tester, frozen, current).await? {
+        return Ok(false);
+    }
+    let input = WorkItemClaim {
+        project_id: item.project_id.clone(),
+        idempotency_key: String::new(),
+        work_item_id: Some(item.id.clone()),
+        phase: None,
+        capabilities: None,
+        lease_seconds: None,
+    };
+
+    if claim_security(resources, &test, &profile, frozen, current, &input)?.is_none() {
+        return Ok(false);
+    }
+    let sha = item.candidate_sha.as_deref().ok_or_else(internal)?;
+    let evidence = tx
+        .candidate_evidence(&item.project_id, &item.id, item.candidate_epoch, sha)
+        .await?;
+    let fresh = independent_test_rows(tx, &execution, &evidence).await?;
+    // Also verify that a previously non-independent test actually had the
+    // required execution-bound proof before its settlement, if independent
+    // policy was enabled only afterwards. Today's authoritative provider
+    // freshness is evaluated independently by the delivery gate.
+    for check in frozen
+        .validation
+        .required
+        .iter()
+        .chain(&current.validation.required)
+    {
+        let kind = enum_text(check.kind)?;
+        if !fresh.iter().any(|e| {
+            e.conclusion == "PASS"
+                && e.kind == kind
+                && e.check_key.as_ref() == Some(&check.check_key)
+                && check.allowed_sources.contains(&e.source)
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+pub(super) async fn blocking_findings(
+    tx: &mut SqliteTransaction,
+    item: &WorkRow,
+    frozen: &Policy,
+    current: &Policy,
+) -> ControlResult<bool> {
+    Ok(tx
+        .open_findings(&item.project_id, &item.id)
+        .await?
+        .iter()
+        .any(|f| {
+            frozen
+                .review
+                .blocking_severities
+                .iter()
+                .chain(&current.review.blocking_severities)
+                .any(|s| enum_text(*s).ok().as_ref() == Some(&f.severity))
+        }))
+}
+/// Independent TEST is not just another actor replaying an old PASS. Every
+/// required authoritative check must have a proof bound to this Test execution
+/// and verified during it, whose provider revision advances prior observed
+/// proofs of the same subject on this candidate. Dedicated trusted verifiers
+/// remain valid; neither the tester nor a role label supplies the proof.
+pub(super) async fn independent_test_rows(
+    tx: &mut SqliteTransaction,
+    execution: &ExecutionRow,
+    rows: &[EvidenceRow],
+) -> ControlResult<Vec<EvidenceRow>> {
+    let prior = tx.prior_test_provider_revisions(execution).await?;
+    let watermarks: BTreeMap<_, _> = prior
+        .iter()
+        .map(|(kind, source, key, subject, revision)| {
+            (
+                (
+                    kind.as_str(),
+                    source.as_str(),
+                    key.as_str(),
+                    subject.as_str(),
+                ),
+                *revision,
+            )
+        })
+        .collect();
+    Ok(rows
+        .iter()
+        .filter(|r| {
+            if r.execution_id.as_ref() != Some(&execution.id)
+                || r.verification != "VERIFIED"
+                || r.verified_at_ms.is_none_or(|at| {
+                    at < execution.leased_at_ms
+                        || execution.ended_at_ms.is_some_and(|ended| at > ended)
+                })
+            {
+                return false;
+            }
+            let (Some(key), Some(subject), Some(revision)) = (
+                r.check_key.as_deref(),
+                r.provider_subject.as_deref(),
+                r.provider_revision,
+            ) else {
+                return false;
+            };
+            watermarks
+                .get(&(r.kind.as_str(), r.source.as_str(), key, subject))
+                .is_none_or(|old| revision > *old)
+        })
+        .cloned()
+        .collect())
 }
 pub(super) fn head_matches(row: &EvidenceRow, heads: &[ProviderHeadRow]) -> bool {
     row.conclusion == "PASS"

@@ -14,7 +14,7 @@ def load(path): return json.loads(path.read_text())
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("binary");parser.add_argument("fixture");parser.add_argument("action",choices=["setup","dev-claim","dev-report","validate","review-claim","review-submit","finalize"])
-    parser.add_argument("--verdict",choices=["APPROVE","CHANGES_REQUESTED"])
+    parser.add_argument("--verdict",choices=["APPROVE","REQUEST_CHANGES"])
     parser.add_argument("--finding");parser.add_argument("--summary",default="completed")
     args=parser.parse_args()
     root=Path(args.fixture)
@@ -41,7 +41,7 @@ def main():
         env=os.environ.copy();env["CO_PARTNER_LOCAL_OPERATOR"]="1"
         for ident,name,kind in [(ADMIN,"fixture-admin","human"),(OWNER,"fixture-owner","human"),(VERIFIER,"fixture-verifier","human"),(EXECUTOR,"zilong-developer","executor"),(VALIDATOR,"fixture-native-validator","executor"),(REVIEWER2,"zhangfei-reviewer","executor")]:
             run([binary,"provision-"+kind,db,ident,"native-probe-only",name,name],env=env)
-        p=policy();p["review"]["min_distinct_approvals"]=1;p["validation"]["required"][0]["allowed_sources"]=["trusted-validator"]
+        p=policy();p["workflow"]={"independent_test":True};p["review"]["min_distinct_approvals"]=1;p["validation"]["required"][0]["allowed_sources"]=["trusted-validator"]
         with client(ADMIN,True) as admin:
             registered=call(admin,"project_register",{"idempotency_key":key(1),"slug":"native-probe","name":"Native Dot Interop Fixture","repository_url":URL,"target_ref":"refs/heads/main","owner_principal_id":OWNER,"policy":p})
             project=registered["result"]["project"]["id"]
@@ -80,7 +80,7 @@ def main():
         git(repo,"-c","protocol.file.allow=always","fetch","--no-tags",str(dev),sha+":"+workref)
         with client(EXECUTOR) as c:
             report={"project_id":project,"idempotency_key":key(14),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"outcome":"SUCCEEDED","summary":"completed","candidate_sha":sha}
-            result=call(c,"execution_report",report);assert result["result"]["work_item"]["phase"]=="VALIDATE"
+            result=call(c,"execution_report",report);assert result["result"]["work_item"]["phase"]=="REVIEW"
         with client(EXECUTOR) as c: assert call(c,"execution_report",report)==result
         state["sha"]=sha;state["epoch"]=int(result["result"]["work_item"]["candidate_epoch"]);save(meta,state);print(json.dumps(result));return
     if args.action=="validate":
@@ -116,7 +116,8 @@ def main():
         import hashlib
         findings=[] if approved else [{"severity":"HIGH","fingerprint":hashlib.sha256(args.finding.encode()).hexdigest(),"location":"src/lib.rs","description":args.finding}]
         with client(REVIEWER2) as c:
-            result=call(c,"review_submit",{"project_id":project,"idempotency_key":key(21),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"target_sha":state["sha"],"verdict":args.verdict,"summary":args.summary,"findings":findings,"resolved_finding_ids":[],"criterion_results":[{"criterion_id":ci,"conclusion":"PASS" if approved else "FAIL","evidence_ids":[state["evidence_id"]]} for ci in ["c1","c2"]]})
+            result=call(c,"review_submit",{"project_id":project,"idempotency_key":key(21),"execution_id":a["execution"]["id"],"fence":a["execution"]["fence"],"target_sha":state["sha"],"verdict":args.verdict,"summary":args.summary,"findings":findings,"resolved_finding_ids":[],"criterion_results":[{"criterion_id":ci,"conclusion":"PASS" if approved else "FAIL","evidence_ids":[]} for ci in ["c1","c2"]]})
+        assert result["result"]["work_item"]["phase"]==("VALIDATE" if approved else "DEVELOP"),result
         save(root/"review-receipt.json",result);print(json.dumps(result));return
     if args.action=="finalize":
         request={"project_id":project,"idempotency_key":key(22),"run_id":state["run"],"expected_revision":"1","candidate_sha":state["sha"],"expected_target_sha":state["base"],"mode":"VERIFIED_MERGE","reason":"maintenance"}

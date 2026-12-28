@@ -59,13 +59,42 @@ pub(super) async fn authorize_execution_owner(
     if execution.principal_id != actor.principal_id {
         return Err(not_found());
     }
-    let role = match execution.phase.as_str() {
-        "DEVELOP" => "DEVELOPER",
-        "VALIDATE" => "VALIDATOR",
-        "REVIEW" => "REVIEWER",
-        _ => return Err(internal()),
-    };
-    authorize(tx, actor, &execution.project_id, &[role]).await
+    authorize(tx, actor, &execution.project_id, &[]).await?;
+    let item = tx
+        .work_row(&execution.project_id, &execution.work_item_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let run = tx
+        .run_by_id(&execution.project_id, &item.run_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let project = tx
+        .project(&execution.project_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let frozen = policy_dto(
+        &tx.policy(&project.id, run.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    let current = policy_dto(
+        &tx.policy(&project.id, project.policy_version)
+            .await?
+            .ok_or_else(internal)?,
+    )?
+    .policy;
+    let roles = tx.roles(&project.id, &actor.principal_id).await?;
+    if !phase_authorized(&roles, &execution.phase, &frozen, &current)
+        || (item.phase == execution.phase
+            && !independence_ok(tx, &item, &actor.principal_id, &frozen, &current).await?)
+    {
+        return Err(error(
+            ErrorCode::Forbidden,
+            "The current project policy does not permit this execution.",
+        ));
+    }
+    Ok(())
 }
 pub(super) async fn native_owner_required(
     identity: Option<&crate::repository::LocalIdentityStore>,

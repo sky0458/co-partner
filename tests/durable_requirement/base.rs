@@ -96,7 +96,10 @@ async fn claim_keyset_skips_more_than_one_page_of_ineligible_work() {
         ],
     );
     let base = git(repo.path(), &["rev-parse", "HEAD"]);
-    let p = project_command(800);
+    let mut p = project_command(800);
+    p.policy
+        .allowed_capabilities
+        .push("hardware-specialist".into());
     git(repo.path(), &["remote", "add", "origin", &p.repository_url]);
     domain
         .identity()
@@ -169,9 +172,9 @@ async fn claim_keyset_skips_more_than_one_page_of_ineligible_work() {
                 depends_on: vec![],
                 phase_required_capabilities: None,
                 required_capabilities: vec![if n == 101 {
-                    "develop".into()
+                    "review".into() // ordinary phase marker is not a technical capability
                 } else {
-                    "review".into()
+                    "hardware-specialist".into()
                 }],
                 allowed_paths: vec!["**".into()],
                 resource_keys: vec![],

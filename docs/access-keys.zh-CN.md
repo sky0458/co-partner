@@ -4,11 +4,17 @@
 
 ## 管理员：邀请已有代理
 1. 使用管理员账号进入管理 → 接入邀请。在可搜索的下拉中选一个启用的执行代理；如果代理尚不存在，先在用户与代理中新建，按需授予项目角色。
-2. 默认只读。若需要写入，可选“沿用该代理现有项目权限”。这是上限，不会授予管理员或 OWNER。项目角色、阶段权限和独立 Review 仍逐次校验。
+2. 默认只读。若需要写入，可选“沿用该代理现有项目权限”。这是上限，不会授予管理员或 OWNER。项目角色、阶段权限及冻结/现行策略中明确要求的独立 Review/Test 仍逐次校验。
 3. 生成并通过受信渠道交付邀请链接，一条链接只登记一个客户端，15 分钟过期。不要贴到聊天、工单、日志或仓库。点开、预览链接均不消耗邀请，只有主动提交登记才消耗。
 
 ## Muse / Dot：从链接到工具
 打开完整邀请链接 → 输入客户端名（版本可选）→ 登记并生成访问密钥。在连接器选择 **Streamable HTTP**，复制页面显示的 **MCP 地址**；认证选择 **Bearer**，凭据输入框只粘贴密钥本身，不要加引号、Basic、Base64 或重复前缀。如客户端配置的是 HTTP 标头，则填写头名 Authorization，值为 `Bearer <access_key>`。凭据只进入客户端保险库，不要贴入普通对话。连通验证顺序：initialize → tools/list → co_partner_project_list，成功返回空项目列表表示已接入但没有可见项目，不等于认证失败。
+
+## Agent 领取与执行（AI-native）
+
+连接成功不代表获得项目权限。普通 AI Agent 在新流程中授予项目 `DEVELOPER`（界面“通用 Agent”）即可按实际授权领取 Develop、Review、Test；无需额外角色或虚构不同账号。`VALIDATOR`、`REVIEWER` 用于明确专职人员；`VERIFIER` 是独立证据权威核验职责，并非每个 AI 阶段都需要该角色。
+
+先通过 `co_partner_project_list`、`co_partner_requirement_get`、`co_partner_work_item_list` 确认可见性及真实当前阶段，再使用 `co_partner_work_item_claim`；遵守返回的真实候选和 lease/fence。不要固定假设下一个阶段、把模型名当身份、在同一 lease 中跨阶段完成，或调用 OWNER 的审批动作冒充用户。[完整当前流程与迁移契约](feat/ai-native-unified-agent/20261228/workflow.zh-CN.md)优先于旧流程样例。自动领取/定时执行保持关闭，除非另行批准。
 
 ## API（集成端可不使用网页）
 - 邀请网址为 `https://<host>/connect#invite=<invitation>`。片段不应送给 HTTP 服务器、遥测或第三方。所有请求必须走管理员配置的规范 HTTPS 来源；局域网可使用内部 DNS 解析同一域名，不使用裸 IP 或明文传密钥。

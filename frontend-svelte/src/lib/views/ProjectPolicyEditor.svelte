@@ -26,7 +26,7 @@
     initialPolicy: any;
   } = $props();
 
-  let draft = $state<any>(defaultPolicyPreset(true));
+  let draft = $state<any>(defaultPolicyPreset());
   let jsonText = $state("");
   let jsonError = $state("");
   let reason = $state("");
@@ -42,6 +42,7 @@
     const ver = `${projectId}:${policyVersion}:${revision}`;
     if (initialPolicy && hydratedVersion !== ver) {
       const cloned = structuredClone(initialPolicy);
+      cloned.workflow ??= { independent_test: false };
       draft = cloned;
       jsonText = JSON.stringify(cloned, null, 2);
       jsonError = "";
@@ -112,12 +113,15 @@
           project_id: projectId,
           idempotency_key: freshKey("proj-pol"),
           expected_revision: String(revision),
-          policy: draft,
+          policy: {
+            ...draft,
+            workflow: draft.workflow ?? { independent_test: false },
+          },
           reason: reason.trim(),
         },
       });
       reason = "";
-      feedback.toast("已保存新策略版本（仅影响后续新建运行）");
+      feedback.toast("已保存新策略版本（既有运行的冻结流程不自动改变）");
     } catch (err) {
       feedback.toast(err instanceof Error ? err.message : "保存策略失败", {
         tone: "error",
@@ -133,9 +137,17 @@
     <Icon name="shield" size={16} />
     <div class="grow small">
       当前生效版本 <code class="mono">v{policyVersion}</code
-      >。策略版本不可变；保存后会追加新版本，正在进行中的运行仍沿用启动时冻结的策略快照。
+      >。策略版本不可变；保存后会追加新版本，正在进行中的运行仍沿用启动时冻结的流程；当前授权与门禁仍受新策略约束。
     </div>
   </div>
+
+  {#if initialPolicy && !initialPolicy.workflow}
+    <div class="callout warn">
+      旧策略使用先 Test 后 Review
+      的流程。保存将为新运行启用新流程；已有运行不会自动迁移，原独立 Review
+      与批准人数将保留，除非你明确修改。
+    </div>
+  {/if}
 
   <!-- 1. Allowed engines, capabilities, paths -->
   <div class="panel">
@@ -419,7 +431,7 @@
   <!-- 3. Validation, Review, Delivery & Resource Isolation -->
   <div class="panel">
     <div class="ph">
-      <h3>验证、审查与交付门禁</h3>
+      <h3>Review、Test 与交付门禁</h3>
       <div class="r">
         <button type="button" class="btn sm" onclick={addRequiredCheck}>
           <Icon name="plus" size={12} /> 添加必选验证项
@@ -502,7 +514,7 @@
 
       <div class="grid2">
         <div class="field">
-          <label for="pol-rev-min">最少独立批准人数</label>
+          <label for="pol-rev-min">最少不同 Review 批准者</label>
           <input
             id="pol-rev-min"
             type="number"
@@ -513,7 +525,7 @@
           />
         </div>
         <div class="field">
-          <label for="pol-rev-ind">要求独立审查（开发者不能自审）</label>
+          <label for="pol-rev-ind">要求独立 Review（开发者不能自审）</label>
           <div class="row" style="height:32px;">
             <button
               id="pol-rev-ind"
@@ -529,12 +541,44 @@
               }}
             ></button>
             <span class="small muted">
-              {draft.review.independent ? "已强制开启" : "已关闭"}
+              {draft.review.independent
+                ? "开发者不能自审"
+                : "允许同一 Agent 审查"}
             </span>
           </div>
         </div>
       </div>
 
+      <div class="field">
+        <label for="pol-test-ind">要求独立 Test</label>
+        <div class="row" style="height:32px;">
+          <button
+            id="pol-test-ind"
+            type="button"
+            role="switch"
+            aria-label="要求独立 Test"
+            aria-checked={Boolean(draft.workflow?.independent_test)}
+            class={[
+              "switch",
+              { on: Boolean(draft.workflow?.independent_test) },
+            ]}
+            onclick={() => {
+              draft.workflow = {
+                independent_test: !draft.workflow?.independent_test,
+              };
+              syncJsonFromDraft();
+            }}
+          ></button>
+          <span class="small muted"
+            >{draft.workflow?.independent_test
+              ? "要求不同于开发者与批准者"
+              : "允许同一 Agent 测试"}</span
+          >
+        </div>
+        <div class="hint">
+          独立性可选；关闭不免除真实 Review、最终测试证据与交付授权。
+        </div>
+      </div>
       <div class="field">
         <label>阻断交付的审查发现级别</label>
         <div class="row" style="gap:10px;">

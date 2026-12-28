@@ -226,6 +226,7 @@ async fn actual_live_profile_and_policy_revocation_and_current_resource() {
         .project_policy_update(
             &auth(OWNER, false),
             ProjectPolicyUpdate {
+                migrate_run: None,
                 project_id: project.id.clone(),
                 idempotency_key: key(534),
                 expected_revision: "2".into(),

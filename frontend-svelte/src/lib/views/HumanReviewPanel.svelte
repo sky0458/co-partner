@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ReviewFailure, type LiveDesk } from "$lib/live";
-  import { SEVERITY_LABEL, shortSha } from "$lib/labels";
+  import { SEVERITY_LABEL, shortSha, isAiNativeWorkflow } from "$lib/labels";
   import { feedback } from "$lib/toasts.svelte";
   import Icon from "$lib/ui/Icon.svelte";
 
@@ -9,7 +9,15 @@
     project,
     item,
     sha,
-  }: { desk: LiveDesk; project: string; item: string; sha: string } = $props();
+    workflow,
+  }: {
+    desk: LiveDesk;
+    project: string;
+    item: string;
+    sha: string;
+    workflow: unknown;
+  } = $props();
+  const aiNative = $derived(isAiNativeWorkflow(workflow));
 
   let assignment = $state<any>(null);
   let busy = $state(false);
@@ -210,11 +218,13 @@
       if (
         choice === "APPROVE" &&
         Object.values(perCriterion).some(
-          (c) => c.outcome !== "PASS" || !c.ids.length,
+          (c) => c.outcome !== "PASS" || (!aiNative && !c.ids.length),
         )
       ) {
         throw new Error(
-          "批准时，每条验收标准都必须为通过并至少勾选 1 条已核验证据。",
+          aiNative
+            ? "批准 Review 时，每条验收标准都必须为审查通过。"
+            : "批准时，每条验收标准都必须为通过并至少勾选 1 条已核验证据。",
         );
       }
       const findings = [];
@@ -267,7 +277,11 @@
       sessionStorage.removeItem(keyName());
       notice = `已记录审核决定：${out.review?.id ?? "已提交"}。实际阶段以工作台进度为准。`;
       feedback.toast(
-        choice === "APPROVE" ? "已提交批准结论" : "已要求修改并退回开发",
+        choice === "APPROVE"
+          ? aiNative
+            ? "已提交 Review 结论，仍须最终 Test"
+            : "已提交批准结论"
+          : "已要求修改并退回开发",
       );
     } catch (err) {
       fail(err);
@@ -280,7 +294,7 @@
 <section class="panel" aria-label="人工审核" style="margin-top:14px;">
   <div class="ph">
     <Icon name="eye" size={15} />
-    <h3>独立人工审查</h3>
+    <h3>人工代码审查</h3>
     <code class="mono muted">{shortSha(sha)}</code>
     <div class="r">
       {#if assignment && !complete}
@@ -299,7 +313,9 @@
       <p class="small muted" style="margin:0 0 10px;">
         审查将为你签发独立租约，并锁定当前候选提交 <code class="mono"
           >{sha}</code
-        > 与已核验证据。
+        >。{aiNative
+          ? "现有可信证据可选引用，最终 Test 在 Review 通过后进行。"
+          : "旧流程批准前须逐项引用已核验证据。"}
       </p>
       <button
         type="button"
@@ -329,7 +345,9 @@
       <form onsubmit={submitReview}>
         <div style="margin-bottom: 14px;">
           <div class="small" style="font-weight:600; margin-bottom:6px;">
-            逐项核对验收标准与关联证据
+            {aiNative
+              ? "逐项审查验收标准（可选引用现有可信证据，最终 Test 尚未完成）"
+              : "逐项核对验收标准与关联证据"}
           </div>
           {#each assignment.criteria as c (c.id)}
             <div class="acc" style="flex-direction:column; gap:8px;">
@@ -375,7 +393,9 @@
               <div class="row" style="gap:8px; padding-left:4px;">
                 {#if (assignment.evidence ?? []).length === 0}
                   <span class="small faint"
-                    >暂无已独立核验的证据（请先在上方核验证据）</span
+                    >{aiNative
+                      ? "暂无已核验的证据；可依据实际代码逐项审查，最终 Test 仍必须真实验收。"
+                      : "暂无已独立核验的证据（请先在上方核验证据）"}</span
                   >
                 {:else}
                   {#each assignment.evidence as ev (ev.id)}
@@ -474,7 +494,7 @@
             class="inp"
             style="min-height: 70px; font-family: inherit;"
             bind:value={reason}
-            placeholder="简述本次独立审查的依据与结论…"
+            placeholder="简述本次实际代码审查的依据与结论…"
             required
           ></textarea>
         </div>

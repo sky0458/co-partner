@@ -65,17 +65,21 @@ impl DispatchDomain {
                 )?
                 .policy;
                 read.commit().await?;
-                Some(
-                    refresh_authority(
-                        self.store.as_ref(),
-                        self.evidence_manager.as_deref(),
-                        actor,
-                        &p,
-                        &item,
-                        &frozen,
+                if frozen.workflow.is_none() {
+                    Some(
+                        refresh_authority(
+                            self.store.as_ref(),
+                            self.evidence_manager.as_deref(),
+                            actor,
+                            &p,
+                            &item,
+                            &frozen,
+                        )
+                        .await?,
                     )
-                    .await?,
-                )
+                } else {
+                    None
+                }
             } else {
                 None
             };

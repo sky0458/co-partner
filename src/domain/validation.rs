@@ -128,7 +128,6 @@ pub(super) fn validate_policy(p: &Policy) -> ControlResult<()> {
         || p.retry.base_seconds == 0
         || p.retry.base_seconds > p.retry.max_seconds
         || p.retry.max_reconciliation_seconds == 0
-        || !p.review.independent
         || p.review.min_distinct_approvals == 0
         || p.review.min_distinct_approvals > p.max_attempts_per_phase
         || !p.review.blocking_severities.contains(&Severity::Blocker)

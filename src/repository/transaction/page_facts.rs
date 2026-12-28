@@ -14,6 +14,7 @@ pub struct WorkPageFacts {
     pub items: BTreeMap<String, WorkFacts>,
     pub runs: BTreeMap<String, (String, PolicyRow)>,
     pub contributions: BTreeSet<String>,
+    pub review_approvals: BTreeSet<String>,
 }
 
 impl SqliteTransaction {
@@ -77,17 +78,26 @@ impl SqliteTransaction {
                 (row.try_get("run_state").map_err(storage)?, policy_row(row)?),
             );
         }
-        if items.iter().any(|r| r.phase == "REVIEW") {
+        if items
+            .iter()
+            .any(|r| matches!(r.phase.as_str(), "REVIEW" | "VALIDATE"))
+        {
             facts.contributions=sqlx::query_scalar(
                 "WITH RECURSIVE ancestors(root,run_id,id) AS (
-                   SELECT id,run_id,id FROM work_items WHERE project_id=? AND phase='REVIEW'
+                   SELECT id,run_id,id FROM work_items WHERE project_id=? AND phase IN ('REVIEW','VALIDATE')
                      AND id IN (SELECT value FROM json_each(?))
                    UNION SELECT a.root,a.run_id,d.depends_on_id FROM ancestors a
                      JOIN work_item_dependencies d ON d.project_id=? AND d.run_id=a.run_id AND d.work_item_id=a.id)
                  SELECT DISTINCT a.root FROM ancestors a JOIN candidates c
                    ON c.project_id=? AND c.work_item_id=a.id WHERE c.created_by=?")
-                .bind(project).bind(ids).bind(project).bind(project).bind(actor)
+                .bind(project).bind(&ids).bind(project).bind(project).bind(actor)
                 .fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().collect();
+        }
+        if items.iter().any(|r| r.phase == "VALIDATE") {
+            facts.review_approvals = sqlx::query_scalar(
+                "SELECT DISTINCT w.id FROM work_items w JOIN reviews r ON r.project_id=w.project_id AND r.work_item_id=w.id AND r.candidate_epoch=w.candidate_epoch
+                 WHERE w.project_id=? AND w.phase='VALIDATE' AND w.id IN (SELECT value FROM json_each(?)) AND r.reviewer_id=? AND r.verdict='APPROVE'")
+                .bind(project).bind(&ids).bind(actor).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().collect();
         }
         Ok(facts)
     }

@@ -53,12 +53,6 @@ impl DispatchDomain {
                 let tail = candidates.last().map(claim_position);
                 let mut qualified = Vec::new();
                 for candidate in candidates {
-                    if !roles
-                        .iter()
-                        .any(|r| Some(r.as_str()) == phase_role(&candidate.phase))
-                    {
-                        continue;
-                    }
                     let run = page_tx
                         .run_by_id(project_id, &candidate.run_id)
                         .await?
@@ -79,6 +73,18 @@ impl DispatchDomain {
                             .ok_or_else(internal)?,
                     )?
                     .policy;
+                    if !phase_authorized(roles, &candidate.phase, &frozen, &current)
+                        || !independence_ok(
+                            &mut page_tx,
+                            &candidate,
+                            &actor.principal_id,
+                            &frozen,
+                            &current,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
                     let Some(resources) = claim_security(
                         self.resource_manager.as_deref(),
                         &candidate,
@@ -115,14 +121,6 @@ impl DispatchDomain {
                     } else {
                         continue;
                     };
-                    if candidate.phase == "REVIEW"
-                        && (page_tx
-                            .contributor_ids(project_id, &run.id, &candidate.id)
-                            .await?
-                            .contains(&actor.principal_id))
-                    {
-                        continue;
-                    }
                     let deps = page_tx
                         .dependency_outputs(project_id, &run.id, &candidate.id)
                         .await?;
@@ -182,7 +180,8 @@ impl DispatchDomain {
                         } else {
                             None
                         };
-                        let authority = if candidate.phase == "REVIEW" {
+                        let authority = if candidate.phase == "REVIEW" && frozen.workflow.is_none()
+                        {
                             Some(
                                 refresh_authority(
                                     self.store.as_ref(),
@@ -199,14 +198,18 @@ impl DispatchDomain {
                         };
                         if candidate.phase == "REVIEW" {
                             let mut check = self.store.begin_read().await?;
-                            if check
-                                .reviewer_already_approved(
-                                    project_id,
-                                    &candidate.id,
-                                    candidate.candidate_epoch,
-                                    &actor.principal_id,
-                                )
-                                .await?
+                            if (frozen.workflow.is_none()
+                                || !blocking_findings(&mut check, &candidate, &frozen, &current)
+                                    .await?)
+                                && check
+                                    .reviewer_already_approved(
+                                        project_id,
+                                        &candidate.id,
+                                        candidate.candidate_epoch,
+                                        &actor.principal_id,
+                                        frozen.workflow.is_some(),
+                                    )
+                                    .await?
                             {
                                 check.commit().await?;
                                 return Ok::<_, ControlError>(None);

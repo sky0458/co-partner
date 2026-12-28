@@ -191,15 +191,33 @@ impl ProjectDomain {
         let live = tx
             .live_executions(Some(&principal.id), Some(&project.id))
             .await?;
-        let affected = live
-            .into_iter()
-            .filter(|e| match e.phase.as_str() {
-                "DEVELOP" => !new.contains("DEVELOPER"),
-                "VALIDATE" => !new.contains("VALIDATOR"),
-                "REVIEW" => !new.contains("REVIEWER"),
-                _ => true,
-            })
-            .collect();
+        let mut affected = Vec::new();
+        let current = policy_dto(
+            &tx.policy(&project.id, project.policy_version)
+                .await?
+                .ok_or_else(internal)?,
+        )?
+        .policy;
+        let new_roles: Vec<_> = new.iter().cloned().collect();
+        for e in live {
+            let item = tx
+                .work_row(&project.id, &e.work_item_id)
+                .await?
+                .ok_or_else(internal)?;
+            let run = tx
+                .run_by_id(&project.id, &item.run_id)
+                .await?
+                .ok_or_else(internal)?;
+            let frozen = policy_dto(
+                &tx.policy(&project.id, run.policy_version)
+                    .await?
+                    .ok_or_else(internal)?,
+            )?
+            .policy;
+            if !phase_authorized(&new_roles, &e.phase, &frozen, &current) {
+                affected.push(e);
+            }
+        }
         revoke_executions(&mut tx, &context, affected).await?;
         tx.set_member_roles(&project.id, &principal.id, &removed, &added, context.now)
             .await?;
@@ -212,15 +230,27 @@ impl ProjectDomain {
             )
             .await?;
         }
-        if removed
-            .iter()
-            .any(|r| matches!(r.as_str(), "OWNER" | "REVIEWER" | "VERIFIER"))
-        {
+        if removed.iter().any(|r| {
+            matches!(
+                r.as_str(),
+                "OWNER" | "DEVELOPER" | "VALIDATOR" | "REVIEWER" | "VERIFIER"
+            )
+        }) {
             invalidate_manual_authorizations(
                 &mut tx,
                 &context,
                 Some(&project.id),
                 Some(&principal.id),
+            )
+            .await?;
+        }
+        if !removed.is_empty() {
+            super::workflow_refresh::refresh_undelivered(
+                self.resource_manager.as_deref(),
+                &mut tx,
+                &context,
+                &project.id,
+                &current,
             )
             .await?;
         }

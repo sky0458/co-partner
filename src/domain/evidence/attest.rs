@@ -10,7 +10,7 @@ impl EvidenceDomain {
         bounded_nonempty(&input.reason, 4096, "reason")?;
         bounded_nonempty(&input.source_check_ref, 512, "source_check_ref")?;
         let manual = input.source == "MANUAL_ATTEST";
-        let roles = if manual { ["OWNER"] } else { ["VERIFIER"] };
+
         let context = WriteContext::new(
             actor,
             Some(&input.project_id),
@@ -19,11 +19,13 @@ impl EvidenceDomain {
             &input,
         )?;
         let mut tx = self.store.begin_read().await?;
-        authorize(&mut tx, actor, &input.project_id, &roles).await?;
-        if let Some(r) = context.replay(&mut tx).await? {
-            tx.commit().await?;
-            return Ok(r);
-        }
+        authorize(
+            &mut tx,
+            actor,
+            &input.project_id,
+            if manual { &["OWNER"] } else { &[] },
+        )
+        .await?;
         let project = tx.project(&input.project_id).await?.ok_or_else(not_found)?;
         let run = tx
             .run_by_id(&input.project_id, &input.run_id)
@@ -42,6 +44,30 @@ impl EvidenceDomain {
                 ErrorCode::CandidateMismatch,
                 "Attestation must match the exact current candidate.",
             ));
+        }
+        let replay = context.replay::<Evidence>(&mut tx).await?;
+        let generic = if manual {
+            false
+        } else {
+            provider_request_authorization(
+                &mut tx,
+                actor,
+                &item,
+                ProviderRequest {
+                    candidate_epoch: item.candidate_epoch,
+                    candidate_sha: item.candidate_sha.as_deref(),
+                    kind: &enum_text(input.kind)?,
+                    source: &input.source,
+                    check_key: input.check_key.as_deref(),
+                    allows_provider: true,
+                    replay: replay.is_some(),
+                },
+            )
+            .await?
+        };
+        if let Some(r) = replay {
+            tx.commit().await?;
+            return Ok(r);
         }
         let mut reconciliation_binding = None;
         if let Some(id) = &input.execution_id {
@@ -82,7 +108,7 @@ impl EvidenceDomain {
                 }
                 reconciliation_binding = Some((e.id.clone(), e.fence, ended));
             }
-            if !manual && e.principal_id == actor.principal_id {
+            if !manual && !generic && e.principal_id == actor.principal_id {
                 return Err(error(
                     ErrorCode::Forbidden,
                     "Independent verification required.",
@@ -90,6 +116,7 @@ impl EvidenceDomain {
             }
         }
         if !manual
+            && !generic
             && tx
                 .contributor_ids(&project.id, &run.id, &item.id)
                 .await?
@@ -250,8 +277,43 @@ impl EvidenceDomain {
             Some(proof)
         };
         let mut tx = self.store.begin_write().await?;
-        authorize(&mut tx, actor, &input.project_id, &roles).await?;
-        if let Some(r) = context.replay(&mut tx).await? {
+        let replay = context.replay::<Evidence>(&mut tx).await?;
+        if manual {
+            authorize(&mut tx, actor, &input.project_id, &["OWNER"]).await?;
+        } else {
+            let actual_item = tx
+                .work_row(&project.id, &item.id)
+                .await?
+                .ok_or_else(not_found)?;
+            let actual_generic = provider_request_authorization(
+                &mut tx,
+                actor,
+                &actual_item,
+                ProviderRequest {
+                    candidate_epoch: item.candidate_epoch,
+                    candidate_sha: item.candidate_sha.as_deref(),
+                    kind: &enum_text(input.kind)?,
+                    source: &input.source,
+                    check_key: input.check_key.as_deref(),
+                    allows_provider: true,
+                    replay: replay.is_some(),
+                },
+            )
+            .await?;
+            if !actual_generic
+                && (generic
+                    || tx
+                        .contributor_ids(&project.id, &run.id, &item.id)
+                        .await?
+                        .contains(&actor.principal_id))
+            {
+                return Err(error(
+                    ErrorCode::Forbidden,
+                    "Provider request authority changed.",
+                ));
+            }
+        }
+        if let Some(r) = replay {
             tx.commit().await?;
             return Ok(r);
         }
@@ -346,17 +408,32 @@ impl EvidenceDomain {
             let heads = tx
                 .provider_heads(&project.id, &item.id, item.candidate_epoch, sha)
                 .await?;
-            let count = tx
-                .approved_reviewers(&project.id, &item.id, item.candidate_epoch, sha)
+            let missing_review = if frozen.workflow.is_some() {
+                !approval_quorum(
+                    self.resource_manager.as_deref(),
+                    &mut tx,
+                    &item,
+                    &frozen,
+                    &current,
+                    sha,
+                )
                 .await?
-                .len();
-            if heads.iter().any(|h| h.conclusion != "PASS")
-                || count
-                    < (frozen
+                    || blocking_findings(&mut tx, &item, &frozen, &current).await?
+            } else {
+                tx.approved_reviewers(&project.id, &item.id, item.candidate_epoch, sha, false)
+                    .await?
+                    .len()
+                    < frozen
                         .review
                         .min_distinct_approvals
-                        .max(current.review.min_distinct_approvals) as usize)
-            {
+                        .max(current.review.min_distinct_approvals) as usize
+            };
+            if heads.iter().any(|h| h.conclusion != "PASS") || missing_review {
+                let reopen_phase = if frozen.workflow.is_some() && !missing_review {
+                    "VALIDATE"
+                } else {
+                    "REVIEW"
+                };
                 let open = tx.open_delivery(&project.id, &run.id).await?;
                 let can_reopen = open
                     .as_ref()
@@ -377,7 +454,13 @@ impl EvidenceDomain {
                         }
                     }
                     if !tx
-                        .reopen_approved_review(&project.id, &item.id, item.revision, context.now)
+                        .reopen_approved_review(
+                            &project.id,
+                            &item.id,
+                            item.revision,
+                            context.now,
+                            reopen_phase,
+                        )
                         .await?
                     {
                         return Err(delivery_gate_error("Anchor changed before reopening."));
@@ -387,7 +470,7 @@ impl EvidenceDomain {
                         "WORK_ITEM",
                         &item.id,
                         "REVIEW_REOPENED_FOR_EVIDENCE",
-                        json!({"candidate_epoch":item.candidate_epoch}),
+                        json!({"candidate_epoch":item.candidate_epoch,"phase":reopen_phase}),
                     ))
                     .await?;
                 }

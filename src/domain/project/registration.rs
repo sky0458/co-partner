@@ -90,7 +90,7 @@ impl ProjectDomain {
         Ok(result)
     }
 
-    /// Append an immutable policy version, without modifying frozen run snapshots.
+    /// Append a policy version; only an explicit, checked migration can advance one frozen run.
     pub async fn project_policy_update(
         &self,
         actor: &AuthContext,
@@ -116,36 +116,45 @@ impl ProjectDomain {
         if row.revision != expected {
             return Err(conflict(row.revision));
         }
-        validate_policy(&input.policy)?;
+        let next = new_workflow_policy(&input.policy);
+        validate_policy(&next)?;
         let previous = tx
             .policy(&row.id, row.policy_version)
             .await?
             .ok_or_else(internal)?;
         let old = policy_dto(&previous)?.policy;
+        let migration = if let Some(request) = input.migrate_run.as_ref() {
+            Some(super::workflow_migration::prepare(&mut tx, &row, &next, request).await?)
+        } else {
+            None
+        };
         // A frozen quality policy is immutable, but removal of currently allowed security
         // scope cannot remain effective on a live attempt. Conservatively revoke when
         // an engine/capability/path rule is removed or the required resource set changes.
         if old
             .allowed_engines
             .iter()
-            .any(|v| !input.policy.allowed_engines.contains(v))
+            .any(|v| !next.allowed_engines.contains(v))
             || old
                 .allowed_capabilities
                 .iter()
-                .any(|v| !input.policy.allowed_capabilities.contains(v))
+                .any(|v| !next.allowed_capabilities.contains(v))
             || old
                 .allowed_paths
                 .iter()
-                .any(|v| !input.policy.allowed_paths.contains(v))
-            || old.resource_policy != input.policy.resource_policy
+                .any(|v| !next.allowed_paths.contains(v))
+            || old.resource_policy != next.resource_policy
+            || (!old.review.independent && next.review.independent)
+            || (!old.workflow.as_ref().is_some_and(|w| w.independent_test)
+                && next.workflow.as_ref().is_some_and(|w| w.independent_test))
         {
             let live = tx.live_executions(None, Some(&row.id)).await?;
             revoke_executions(&mut tx, &context, live).await?;
         }
-        if old != input.policy {
+        if old != next {
             invalidate_manual_authorizations(&mut tx, &context, Some(&row.id), None).await?;
         }
-        let policy_json = canonical(&input.policy)?;
+        let policy_json = canonical(&next)?;
         row.policy_version = row.policy_version.checked_add(1).ok_or_else(internal)?;
         row.revision = row.revision.checked_add(1).ok_or_else(internal)?;
         row.updated_at_ms = context.now;
@@ -161,6 +170,19 @@ impl ProjectDomain {
         if !tx.replace_project_state(&row, expected).await? {
             return Err(conflict(expected));
         }
+        if let Some(migration) = migration {
+            super::workflow_migration::apply(&mut tx, &context, &policy, migration).await?;
+        }
+        // The current independent policy also applies to undelivered anchors.
+        // Reopen only when a previously real result no longer satisfies it.
+        super::workflow_refresh::refresh_undelivered(
+            self.resource_manager.as_deref(),
+            &mut tx,
+            &context,
+            &row.id,
+            &next,
+        )
+        .await?;
         let result = ProjectResult {
             project: project_dto(&row)?,
             policy: policy_dto(&policy)?,

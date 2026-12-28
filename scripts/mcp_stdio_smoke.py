@@ -1,6 +1,8 @@
 """Real MCP JSON-RPC subprocess interoperability; only an isolated SQLite file."""
 from pathlib import Path
 import argparse
+import hashlib
+import sqlite3
 import json
 import os
 import queue
@@ -104,6 +106,20 @@ def policy():
         "delivery":{"allowed_modes":["MANUAL_ACCEPT","VERIFIED_MERGE"] if Client.enable_local_merge else ["MANUAL_ACCEPT"],"require_owner_authorization":True},
         "resource_policy":{"require_isolated_worktree":True,"exclusive_keys":[]}
     }
+
+def legacy_fixture_policy(db, project, version):
+    """Recreate a pre-workflow immutable policy row in an isolated test DB.
+    Never used as a production API or on an already-executed workflow.
+    Preserve the frozen old order for large legacy regression suites.
+    """
+    with sqlite3.connect(db) as conn:
+        raw,=conn.execute("SELECT policy_json FROM project_policies WHERE project_id=? AND version=?",(project,version)).fetchone()
+        old=json.loads(raw)
+        assert old.pop("workflow") is not None and old["review"]["independent"]
+        assert not conn.execute("SELECT 1 FROM requirement_runs WHERE project_id=? AND policy_version=?",(project,version)).fetchone()
+        raw=json.dumps(old,sort_keys=True,separators=(",",":"),ensure_ascii=False)
+        conn.execute("UPDATE project_policies SET policy_json=?,digest=? WHERE project_id=? AND version=?",(raw,hashlib.sha256(raw.encode()).hexdigest(),project,version))
+
 
 def main():
     global ADMIN,OWNER,STRANGER,VERIFIER,REVIEWER2
@@ -224,6 +240,8 @@ def main():
             readback=owner.tool("co_partner_project_get",{"project_id":project})
             assert readback["result"]["project"]["enabled"] is False
             assert readback["result"]["policy"]["version"]=="2"
+        # Legacy flow regression: policy 2 is an actual pre-workflow snapshot; no run exists yet.
+        legacy_fixture_policy(db,project,2)
         activation={"project_id":project,"idempotency_key":key(7),"expected_revision":"2",
                     "requirement_id":req,"version":"2","base_sha":"a"*40}
         with Client(binary,db,OWNER) as owner:

@@ -1,5 +1,7 @@
 # Co-Partner — 数据结构与存储设计 v1
 
+> **历史基础设计（2026-12-23）**：原强制独立、先验证后审查契约仅适用于旧冻结流程。新建/更新项目策略及当前客户端以 [AI-native 现行流程与角色契约](../../ai-native-unified-agent/20261228/workflow.zh-CN.md) 为准；其余未被替代的安全、存储及证据约束保留。
+
 ## 1. 首期 SQLite，保持 PostgreSQL 演进路径
 
 用户明确：先使用 SQLite，后续接入 PostgreSQL。SQLx 首版仅启用 SQLite；单主机部署、独立本地数据库文件（Docker 持久卷可用，但必须是同主机本地文件系统，不允许多个节点共享网络文件系统）。客户端全部经 MCP 访问，不直接打开数据库文件。启动时检查 SQLite 原生版本（设计最低 3.37 支持 STRICT；实际依赖锁定的版本须通过 JSON、partial index、foreign key、WAL 等功能自检），每连接 foreign_keys=ON 和 busy_timeout=5000ms，文件 journal_mode=WAL，synchronous=FULL 默认优先已确认事务耐久性；不可降级为 :memory: 或关闭外键来提高性能。运行目录与备份独立，权限最小化，文件/备份不入 Git。

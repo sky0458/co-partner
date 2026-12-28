@@ -12,6 +12,7 @@ pub trait MembershipRepository: Send {
         &mut self,
         f: &crate::contracts::v1::ExecutorList,
         role: Option<&str>,
+        generic_agent: bool,
         after: &PagePosition,
         limit: i64,
     ) -> ControlResult<Vec<ExecutorListRow>>;
@@ -63,10 +64,11 @@ impl MembershipRepository for SqliteTransaction {
         &mut self,
         f: &crate::contracts::v1::ExecutorList,
         role: Option<&str>,
+        generic_agent: bool,
         after: &PagePosition,
         limit: i64,
     ) -> ControlResult<Vec<ExecutorListRow>> {
-        sqlx::query("SELECT p.id AS principal_id,p.display_name,e.engine,e.model_label,e.capabilities_json,(p.enabled AND e.enabled) AS enabled,e.revision,p.created_at_ms FROM principals p JOIN executor_profiles e ON e.principal_id=p.id WHERE p.kind='EXECUTOR' AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.principal_id=p.id AND m.revoked_at_ms IS NULL AND m.role IN ('DEVELOPER','VALIDATOR','REVIEWER') AND (? IS NULL OR m.role=?)) AND (? IS NULL OR (p.enabled AND e.enabled)=?) AND (p.created_at_ms,p.id)>(?,?) ORDER BY p.created_at_ms,p.id LIMIT ?").bind(&f.project_id).bind(role).bind(role).bind(f.enabled).bind(f.enabled).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,ExecutorListRow,principal_id,display_name,engine,model_label,capabilities_json,enabled,revision,created_at_ms)).collect()
+        sqlx::query("SELECT p.id AS principal_id,p.display_name,e.engine,e.model_label,e.capabilities_json,(p.enabled AND e.enabled) AS enabled,e.revision,p.created_at_ms FROM principals p JOIN executor_profiles e ON e.principal_id=p.id WHERE p.kind='EXECUTOR' AND EXISTS(SELECT 1 FROM project_members m WHERE m.project_id=? AND m.principal_id=p.id AND m.revoked_at_ms IS NULL AND m.role IN ('DEVELOPER','VALIDATOR','REVIEWER') AND (? IS NULL OR m.role=? OR (? AND m.role='DEVELOPER'))) AND (? IS NULL OR (p.enabled AND e.enabled)=?) AND (p.created_at_ms,p.id)>(?,?) ORDER BY p.created_at_ms,p.id LIMIT ?").bind(&f.project_id).bind(role).bind(role).bind(generic_agent).bind(f.enabled).bind(f.enabled).bind(after.time).bind(&after.id).bind(limit).fetch_all(&mut *self.tx).await.map_err(storage)?.into_iter().map(|row|record!(row,ExecutorListRow,principal_id,display_name,engine,model_label,capabilities_json,enabled,revision,created_at_ms)).collect()
     }
     async fn principal(&mut self, id: &str) -> ControlResult<Option<Principal>> {
         sqlx::query("SELECT id,kind,display_name,enabled FROM principals WHERE id=?")

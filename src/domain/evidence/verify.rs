@@ -7,7 +7,7 @@ impl EvidenceDomain {
         input: EvidenceVerify,
     ) -> ControlResult<ApiSuccess<Evidence>> {
         let mut pre = self.store.begin_read().await?;
-        authorize(&mut pre, actor, &input.project_id, &["VERIFIER"]).await?;
+        authorize(&mut pre, actor, &input.project_id, &[]).await?;
         key(&input.idempotency_key)?;
         let context = WriteContext::new(
             actor,
@@ -20,29 +20,45 @@ impl EvidenceDomain {
             .evidence_row(&input.project_id, &input.evidence_id)
             .await?
             .ok_or_else(not_found)?;
-        if row.candidate_epoch > 0 {
-            let item = pre
-                .work_row(&input.project_id, &row.work_item_id)
-                .await?
-                .ok_or_else(not_found)?;
-            if pre
+        let item = pre
+            .work_row(&input.project_id, &row.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let replay = context.replay::<Evidence>(&mut pre).await?;
+        let generic = provider_request_authorization(
+            &mut pre,
+            actor,
+            &item,
+            ProviderRequest {
+                candidate_epoch: row.candidate_epoch,
+                candidate_sha: row.candidate_sha.as_deref(),
+                kind: &row.kind,
+                source: &row.source,
+                check_key: row.check_key.as_deref(),
+                allows_provider: input.verification == EvidenceVerification::Verified,
+                replay: replay.is_some(),
+            },
+        )
+        .await?;
+        if row.candidate_epoch > 0
+            && !generic
+            && pre
                 .contributor_ids(&input.project_id, &item.run_id, &item.id)
                 .await?
                 .contains(&actor.principal_id)
-            {
-                return Err(error(
-                    ErrorCode::Forbidden,
-                    "Candidate contributors cannot independently verify their own work.",
-                ));
-            }
+        {
+            return Err(error(
+                ErrorCode::Forbidden,
+                "Candidate contributors cannot independently verify their own work.",
+            ));
         }
-        if row.created_by == actor.principal_id {
+        if !generic && row.created_by == actor.principal_id {
             return Err(error(
                 ErrorCode::Forbidden,
                 "Independent evidence verification is required.",
             ));
         }
-        if let Some(result) = context.replay(&mut pre).await? {
+        if let Some(result) = replay {
             pre.commit().await?;
             return Ok(result);
         }
@@ -126,7 +142,7 @@ impl EvidenceDomain {
             EvidenceVerification::Reported => return Err(invalid("verification")),
         };
         let mut tx = self.store.begin_write().await?;
-        authorize(&mut tx, actor, &input.project_id, &["VERIFIER"]).await?;
+        authorize(&mut tx, actor, &input.project_id, &[]).await?;
         let context = WriteContext::new(
             actor,
             Some(&input.project_id),
@@ -138,13 +154,41 @@ impl EvidenceDomain {
             .evidence_row(&input.project_id, &input.evidence_id)
             .await?
             .ok_or_else(not_found)?;
-        if current.created_by == actor.principal_id {
+        let actual_item = tx
+            .work_row(&input.project_id, &current.work_item_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let replay = context.replay::<Evidence>(&mut tx).await?;
+        let actual_generic = provider_request_authorization(
+            &mut tx,
+            actor,
+            &actual_item,
+            ProviderRequest {
+                candidate_epoch: current.candidate_epoch,
+                candidate_sha: current.candidate_sha.as_deref(),
+                kind: &current.kind,
+                source: &current.source,
+                check_key: current.check_key.as_deref(),
+                allows_provider: input.verification == EvidenceVerification::Verified,
+                replay: replay.is_some(),
+            },
+        )
+        .await?;
+        if !actual_generic
+            && (generic
+                || current.created_by == actor.principal_id
+                || (current.candidate_epoch > 0
+                    && tx
+                        .contributor_ids(&input.project_id, &actual_item.run_id, &actual_item.id)
+                        .await?
+                        .contains(&actor.principal_id)))
+        {
             return Err(error(
                 ErrorCode::Forbidden,
                 "Independent evidence verification is required.",
             ));
         }
-        if let Some(result) = context.replay(&mut tx).await? {
+        if let Some(result) = replay {
             tx.commit().await?;
             return Ok(result);
         }

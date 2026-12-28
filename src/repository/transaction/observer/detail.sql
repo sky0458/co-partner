@@ -21,11 +21,12 @@ facts(kind,record_id,at_ms,data) AS (
  ) FROM subject
  UNION ALL SELECT 'criterion',cast(j.key AS TEXT),0,j.value FROM subject s,json_each(s.acceptance_json) j
  UNION ALL SELECT 'version',cast(version AS TEXT),created_at_ms,json_object('version',version,'title',title,'priority',priority) FROM requirement_versions WHERE project_id=?1 AND requirement_id=?2
- UNION ALL SELECT 'run',id,updated_at_ms,json_object(
-  'id',id,'revision',CAST(revision AS TEXT),'state',state,'baseSha',base_sha,
-  'baseRef',json_extract(repository_base_json,'$.base_ref'),'repository',json_extract(repository_base_json,'$.repository_url'),
-  'version',requirement_version,'runNo',run_no
- ) FROM runs
+ UNION ALL SELECT 'run',r.id,r.updated_at_ms,json_object(
+  'id',r.id,'revision',CAST(r.revision AS TEXT),'state',r.state,'baseSha',r.base_sha,
+  'baseRef',json_extract(r.repository_base_json,'$.base_ref'),'repository',json_extract(r.repository_base_json,'$.repository_url'),
+  'version',r.requirement_version,'runNo',r.run_no,'policyVersion',r.policy_version,
+  'workflow',json_extract(p.policy_json,'$.workflow'),'reviewPolicy',json_extract(p.policy_json,'$.review')
+ ) FROM runs r JOIN project_policies p ON p.project_id=r.project_id AND p.version=r.policy_version
  UNION ALL SELECT 'item',i.id,i.updated_at_ms,json_object(
   'id',i.id,'revision',CAST(i.revision AS TEXT),'runId',i.run_id,'title',i.title,'phase',i.phase,'state',i.state,
   'blockReason',i.block_reason,'candidateSha',i.candidate_sha,'candidateEpoch',CAST(i.candidate_epoch AS TEXT),

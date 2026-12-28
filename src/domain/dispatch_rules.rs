@@ -36,6 +36,59 @@ pub(super) fn phase_role(phase: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+pub(super) fn phase_authorized(
+    roles: &[String],
+    phase: &str,
+    frozen: &Policy,
+    current: &Policy,
+) -> bool {
+    phase_role(phase).is_some_and(|role| roles.iter().any(|r| r == role))
+        || (matches!(phase, "REVIEW" | "VALIDATE")
+            && frozen.workflow.is_some()
+            && current.workflow.is_some()
+            && roles.iter().any(|r| r == "DEVELOPER"))
+}
+pub(super) fn review_independent(frozen: &Policy, current: &Policy) -> bool {
+    frozen.review.independent || current.review.independent
+}
+pub(super) fn test_independent(frozen: &Policy, current: &Policy) -> bool {
+    frozen.workflow.is_some()
+        && (frozen.workflow.as_ref().is_some_and(|w| w.independent_test)
+            || current
+                .workflow
+                .as_ref()
+                .is_some_and(|w| w.independent_test))
+}
+pub(super) fn phase_marker(cap: &str) -> bool {
+    matches!(cap, "develop" | "validate" | "review" | "test")
+}
+pub(super) async fn independence_ok(
+    tx: &mut SqliteTransaction,
+    item: &WorkRow,
+    principal: &str,
+    frozen: &Policy,
+    current: &Policy,
+) -> ControlResult<bool> {
+    let test = item.phase == "VALIDATE" && test_independent(frozen, current);
+    if ((item.phase == "REVIEW" && review_independent(frozen, current)) || test)
+        && tx
+            .contributor_ids(&item.project_id, &item.run_id, &item.id)
+            .await?
+            .iter()
+            .any(|id| id == principal)
+    {
+        return Ok(false);
+    }
+    Ok(!(test
+        && tx
+            .reviewer_has_approved_candidate(
+                &item.project_id,
+                &item.id,
+                item.candidate_epoch,
+                principal,
+            )
+            .await?))
+}
 pub(super) fn claim_position(row: &WorkRow) -> ClaimPosition {
     ClaimPosition {
         priority: row.priority,
@@ -106,6 +159,9 @@ pub(super) fn claim_security(
     let paths: Vec<String> =
         serde_json::from_str(&item.allowed_paths_json).map_err(|_| internal())?;
     if required.iter().any(|c| {
+        if frozen.workflow.is_some() && current.workflow.is_some() && phase_marker(c) {
+            return false;
+        }
         !registered.contains(c)
             || !frozen.allowed_capabilities.contains(c)
             || !current.allowed_capabilities.contains(c)
@@ -196,6 +252,12 @@ pub(super) async fn verify_claim_replay(
                 .ok_or_else(internal)?,
         )?
         .policy;
+        if !independence_ok(tx, &item, &actor.principal_id, &frozen, &current).await? {
+            return Err(error(
+                ErrorCode::ExecutionRevoked,
+                "Current independence policy excludes this execution.",
+            ));
+        }
         let check = WorkItemClaim {
             project_id: project.into(),
             idempotency_key: "replay".into(),
@@ -240,4 +302,114 @@ pub(super) async fn finish_no_work(
     let result = context.finish(&mut tx, result, event).await?;
     tx.commit().await?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod ai_native_authorization_tests {
+    use super::*;
+
+    fn policy(ai: bool) -> Policy {
+        let mut p: Policy = serde_json::from_value(json!({
+            "allowed_engines":["test-engine"], "allowed_capabilities":["develop","rust"],
+            "allowed_paths":["src/**"], "max_parallel_executions":3,
+            "max_attempts_per_phase":3,"max_failed_attempts_per_item":10,
+            "lease":{"default_seconds":300,"min_seconds":60,"max_seconds":900,"hard_deadline_seconds":3600},
+            "retry":{"base_seconds":10,"max_seconds":300,"max_reconciliation_seconds":1800},
+            "validation":{"required":[]},
+            "review":{"min_distinct_approvals":1,"blocking_severities":["BLOCKER","HIGH"],"independent":!ai},
+            "delivery":{"allowed_modes":["MANUAL_ACCEPT"],"require_owner_authorization":true},
+            "resource_policy":{"require_isolated_worktree":true,"exclusive_keys":[]}
+        })).unwrap();
+        p.workflow = ai.then(WorkflowPolicy::default);
+        p
+    }
+
+    #[test]
+    fn generic_role_is_frozen_and_current_only_never_delivery() {
+        let legacy = policy(false);
+        let ai = policy(true);
+        let dev = vec!["DEVELOPER".into()];
+        let observer = vec!["READER".into()];
+        let review = vec!["REVIEWER".into()];
+        assert!(phase_authorized(&dev, "DEVELOP", &legacy, &ai));
+        assert!(!phase_authorized(&dev, "REVIEW", &legacy, &ai));
+        assert!(!phase_authorized(&dev, "VALIDATE", &ai, &legacy));
+        assert!(phase_authorized(&dev, "REVIEW", &ai, &ai));
+        assert!(phase_authorized(&dev, "VALIDATE", &ai, &ai));
+        assert!(!phase_authorized(&dev, "DELIVER", &ai, &ai));
+        assert!(!phase_authorized(&observer, "DEVELOP", &ai, &ai));
+        assert!(!phase_authorized(&observer, "REVIEW", &ai, &ai));
+        assert!(!phase_authorized(&review, "DEVELOP", &ai, &ai));
+        assert!(phase_authorized(&review, "REVIEW", &legacy, &legacy));
+        assert!(!review_independent(&ai, &ai));
+        assert!(review_independent(&ai, &legacy));
+        let mut strict = ai.clone();
+        strict.workflow.as_mut().unwrap().independent_test = true;
+        assert!(test_independent(&ai, &strict));
+        assert!(test_independent(&strict, &ai));
+        assert!(!test_independent(&ai, &ai));
+    }
+
+    #[test]
+    fn ordinary_markers_do_not_block_generic_but_technical_and_path_constraints_do() {
+        let ai = policy(true);
+        let legacy = policy(false);
+        let profile = ExecutorProfileRow {
+            principal_id: "agent".into(),
+            engine: "test-engine".into(),
+            model_label: None,
+            capabilities_json: r#"["develop","rust"]"#.into(),
+            enabled: true,
+            revision: 1,
+            updated_at_ms: 0,
+        };
+        let mut item = WorkRow {
+            id: "item".into(),
+            project_id: "project".into(),
+            run_id: "run".into(),
+            plan_key: "item".into(),
+            role: "ANCHOR".into(),
+            title: String::new(),
+            instructions: String::new(),
+            criterion_ids_json: "[]".into(),
+            allowed_paths_json: r#"["src/lib.rs"]"#.into(),
+            required_capabilities_json: r#"["review","rust"]"#.into(),
+            phase_required_capabilities_json: None,
+            resource_keys_json: "[]".into(),
+            priority: 0,
+            phase: "REVIEW".into(),
+            state: "QUEUED".into(),
+            block_reason: None,
+            paused_from: None,
+            candidate_epoch: 1,
+            candidate_sha: None,
+            fence_seq: 0,
+            revision: 1,
+            available_at_ms: 0,
+            created_at_ms: 0,
+        };
+        let mut input = WorkItemClaim {
+            project_id: "project".into(),
+            idempotency_key: String::new(),
+            work_item_id: None,
+            phase: None,
+            capabilities: None,
+            lease_seconds: None,
+        };
+        assert!(claim_security(None, &item, &profile, &ai, &ai, &input)
+            .unwrap()
+            .is_some());
+        assert!(claim_security(None, &item, &profile, &legacy, &ai, &input)
+            .unwrap()
+            .is_none());
+        input.capabilities = Some(vec!["develop".into()]);
+        assert!(claim_security(None, &item, &profile, &ai, &ai, &input)
+            .unwrap()
+            .is_none());
+        input.capabilities = None;
+        item.allowed_paths_json = r#"["secret/private"]"#.into();
+        assert!(claim_security(None, &item, &profile, &ai, &ai, &input)
+            .unwrap()
+            .is_none());
+    }
 }

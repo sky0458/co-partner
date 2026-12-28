@@ -6,18 +6,39 @@
 export const PIPELINE_STAGES = [
   { key: "TODO", label: "未开始", hint: "草稿 / 待执行" },
   { key: "DEVELOP", label: "开发", hint: "" },
-  { key: "VALIDATE", label: "验证", hint: "" },
-  { key: "REVIEW", label: "审查", hint: "" },
+  { key: "REVIEW", label: "Review", hint: "代码审查" },
+  { key: "VALIDATE", label: "Test", hint: "最终测试验收" },
   { key: "DELIVER", label: "交付", hint: "" },
   { key: "DONE", label: "已完成", hint: "" },
 ] as const;
 
-export const PHASES = ["DEVELOP", "VALIDATE", "REVIEW", "DELIVER"] as const;
+export const PHASES = ["DEVELOP", "REVIEW", "VALIDATE", "DELIVER"] as const;
+export const LEGACY_PHASES = [
+  "DEVELOP",
+  "VALIDATE",
+  "REVIEW",
+  "DELIVER",
+] as const;
+
+/** Missing or malformed frozen policy is treated as legacy, not a relaxed gate. */
+export function isAiNativeWorkflow(workflow: unknown): boolean {
+  return Boolean(
+    workflow &&
+    typeof workflow === "object" &&
+    typeof (workflow as { independent_test?: unknown }).independent_test ===
+      "boolean",
+  );
+}
+
+/** The run's frozen policy, never the project's current policy, determines its timeline. */
+export function workflowPhaseOrder(workflow: unknown) {
+  return isAiNativeWorkflow(workflow) ? PHASES : LEGACY_PHASES;
+}
 
 export const PHASE_LABEL: Record<string, string> = {
   DEVELOP: "开发",
-  VALIDATE: "验证",
-  REVIEW: "审查",
+  VALIDATE: "Test",
+  REVIEW: "Review",
   DELIVER: "交付",
 };
 
@@ -61,31 +82,40 @@ export const ROLE_INFO: Record<string, { label: string; desc: string }> = {
   OWNER: { label: "所有者", desc: "管理项目设置、策略、成员与交付授权" },
   EDITOR: { label: "编辑", desc: "创建与修改需求版本" },
   DISPATCHER: { label: "调度", desc: "激活运行、暂停与恢复执行" },
-  DEVELOPER: { label: "开发", desc: "领取开发工作项并提交候选提交" },
-  VALIDATOR: { label: "验证", desc: "运行测试 / CI 并上报验证证据" },
+  DEVELOPER: {
+    label: "通用 Agent",
+    desc: "新流程可贯穿开发、Review 与 Test；独立性受项目策略控制",
+  },
+  VALIDATOR: {
+    label: "专职 Test",
+    desc: "可选专职角色，运行测试 / CI 并上报验证证据",
+  },
   VERIFIER: { label: "核验", desc: "独立核验上报证据的可信性" },
-  REVIEWER: { label: "审查", desc: "独立审查候选并给出批准或修改意见" },
+  REVIEWER: {
+    label: "专职 Review",
+    desc: "可选专职角色，审查候选并给出批准或修改意见",
+  },
   READER: { label: "只读", desc: "仅查看需求与进度" },
 };
 
 export const ROLE_TEMPLATES = [
   {
     key: "dev",
-    label: "开发代理",
+    label: "通用 Agent",
     roles: ["DEVELOPER"],
-    desc: "领取开发任务并提交候选提交",
+    desc: "默认贯穿开发、Review 与 Test，无需分别授权阶段角色",
   },
   {
     key: "val",
-    label: "验证代理",
+    label: "专职 Test",
     roles: ["VALIDATOR", "VERIFIER"],
     desc: "运行测试、CI 并独立核验证据",
   },
   {
     key: "rev",
-    label: "审查代理",
+    label: "专职 Review",
     roles: ["REVIEWER"],
-    desc: "独立审查，不能审查自己参与开发的候选",
+    desc: "专职审查，是否独立由项目策略决定",
   },
   {
     key: "ro",
@@ -269,9 +299,15 @@ export function freshKey(prefix = "web"): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
-export function defaultPolicyPreset(strict = true) {
+export function defaultPolicyPreset(strict = false) {
   return {
-    allowed_engines: ["claude-code", "codex-cli", "gemini-cli", "human-review"],
+    allowed_engines: [
+      "claude-code",
+      "codex-cli",
+      "gemini-cli",
+      "dot",
+      "human-review",
+    ],
     allowed_capabilities: [
       "rust",
       "typescript",
@@ -310,8 +346,9 @@ export function defaultPolicyPreset(strict = true) {
     review: {
       min_distinct_approvals: strict ? 2 : 1,
       blocking_severities: ["BLOCKER", "HIGH"],
-      independent: true,
+      independent: strict,
     },
+    workflow: { independent_test: strict },
     delivery: {
       allowed_modes: ["MANUAL_ACCEPT", "VERIFIED_MERGE"],
       require_owner_authorization: true,
