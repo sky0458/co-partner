@@ -501,3 +501,201 @@ async fn redesigned_observer_board_inbox_detail_and_executors() {
     );
     assert_eq!(Topic::Inbox, inbox_q.topic);
 }
+
+#[tokio::test]
+async fn task_projection_respects_frozen_native_and_legacy_mixed_dag_phases() {
+    use co_partner::contracts::observer::Observation;
+    use sha2::Digest;
+    let (dir, _store, domain) = fixture().await;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+    )
+    .await
+    .unwrap();
+    let mut fixtures = Vec::new();
+    for (number, legacy) in [(9910_u32, false), (9920, true)] {
+        let registered = domain
+            .project()
+            .project_register(&auth(ADMIN, true), project_command(number))
+            .await
+            .unwrap()
+            .result;
+        let project = registered.project;
+        assert!(registered.policy.policy.workflow.is_some());
+        if legacy {
+            // Isolated fixture: reproduce the persisted pre-workflow policy row
+            // before activating the DAG; no migration or receipt is fabricated.
+            let raw: String = sqlx::query_scalar(
+                "SELECT policy_json FROM project_policies WHERE project_id=? AND version=1",
+            )
+            .bind(&project.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut old: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert!(old.as_object_mut().unwrap().remove("workflow").is_some());
+            let raw = serde_json::to_string(&old).unwrap();
+            let digest = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+            sqlx::query("UPDATE project_policies SET policy_json=?,digest=? WHERE project_id=? AND version=1")
+                .bind(raw)
+                .bind(digest)
+                .bind(&project.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let requirement = domain
+            .requirement()
+            .requirement_create(
+                &auth(OWNER, false),
+                requirement_command(&project.id, number + 1),
+            )
+            .await
+            .unwrap()
+            .result
+            .requirement;
+        let node = |name: &str, deps: Vec<&str>| {
+            json!({
+                "key":name,"title":name,"instructions":"Projection fixture",
+                "criterion_ids":["criterion-1"],"depends_on":deps,
+                "required_capabilities":[],"allowed_paths":["**"],"resource_keys":[]
+            })
+        };
+        let run = domain
+            .requirement()
+            .requirement_activate(
+                &auth(OWNER, false),
+                serde_json::from_value(json!({
+                    "project_id":project.id,"requirement_id":requirement.id,"version":"1",
+                    "expected_revision":"1","idempotency_key":key(number+2),"base_sha":"a".repeat(40),
+                    "plan":{"delivery_key":"anchor","items":[node("a",vec![]),node("b",vec![]),node("anchor",vec!["a","b"])]}
+                })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .result;
+        assert_eq!(run.work_items.len(), 3);
+        assert_eq!(run.run.policy_version, "1");
+        // Projection-only mixed-phase fixture, no pretend execution/evidence.
+        // The genuine workflow transitions themselves are covered by MCP DAG E2E.
+        let result = sqlx::query(
+            "UPDATE work_items SET phase=CASE plan_key WHEN 'a' THEN 'REVIEW' WHEN 'b' THEN 'VALIDATE' ELSE 'DELIVER' END WHERE project_id=? AND run_id=?",
+        )
+        .bind(&project.id)
+        .bind(&run.run.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(result.rows_affected(), 3);
+        if legacy {
+            // Current project policy is native, but the immutable run is still
+            // legacy. A projection must not consult the mutable current policy.
+            let updated = domain
+                .project()
+                .project_policy_update(
+                    &auth(OWNER, false),
+                    ProjectPolicyUpdate {
+                        project_id: project.id.clone(),
+                        expected_revision: project.revision.clone(),
+                        idempotency_key: key(number + 3),
+                        policy: registered.policy.policy,
+                        migrate_run: None,
+                        reason: "upgrade current policy without migrating run".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .result;
+            assert_eq!(updated.policy.version, "2");
+            domain
+                .project()
+                .project_member_set(
+                    &auth(OWNER, false),
+                    ProjectMemberSet {
+                        project_id: project.id.clone(),
+                        expected_revision: updated.project.revision,
+                        idempotency_key: key(number + 4),
+                        principal_id: STRANGER.into(),
+                        roles: vec![ProjectRole::Reader],
+                        enabled: true,
+                        reason: "legacy reader only".into(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        fixtures.push((project.id, requirement.id, legacy));
+    }
+    pool.close().await;
+
+    for board in [false, true] {
+        let q: Observation = serde_json::from_value(json!({
+            "topic":"tasks","board":board,"limit":20
+        }))
+        .unwrap();
+        let visible = domain
+            .observer()
+            .observe(&auth(OWNER, false), &q)
+            .await
+            .unwrap();
+        assert_eq!(visible.rows.len(), 2);
+        assert_eq!(visible.meta["total"], 2);
+        assert_eq!(
+            visible.meta["stageCounts"],
+            json!({"REVIEW":1,"VALIDATE":1})
+        );
+        for (project, req, legacy) in &fixtures {
+            let (stage, phases) = if *legacy {
+                ("VALIDATE", "VALIDATE / REVIEW / DELIVER")
+            } else {
+                ("REVIEW", "REVIEW / VALIDATE / DELIVER")
+            };
+            let row = visible.rows.iter().find(|row| row["id"] == *req).unwrap();
+            assert_eq!(row["stage"], stage);
+            assert_eq!(row["phases"], phases);
+            assert_eq!(row["workState"], "QUEUED");
+            let mut filter = q.clone();
+            filter.project = Some(project.clone());
+            if !board {
+                filter.stage = Some(stage.into());
+            }
+            let filtered = domain
+                .observer()
+                .observe(&auth(OWNER, false), &filter)
+                .await
+                .unwrap();
+            assert_eq!(filtered.rows, vec![row.clone()]);
+            assert_eq!(filtered.meta["total"], 1);
+            assert_eq!(filtered.meta["stageCounts"][stage], 1);
+            if !legacy {
+                assert_eq!(
+                    domain
+                        .observer()
+                        .observe(&auth(STRANGER, false), &filter)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::NotFound
+                );
+            }
+        }
+        let only_legacy = domain
+            .observer()
+            .observe(&auth(STRANGER, false), &q)
+            .await
+            .unwrap();
+        assert_eq!(only_legacy.rows.len(), 1);
+        assert_eq!(only_legacy.rows[0]["id"], fixtures[1].1);
+        assert_eq!(only_legacy.rows[0]["phases"], "VALIDATE / REVIEW / DELIVER");
+        assert_eq!(only_legacy.meta["stageCounts"], json!({"VALIDATE":1}));
+        assert_eq!(only_legacy.meta["total"], 1);
+        let mut general = q;
+        general.keyword = Some(String::new());
+        let full = domain
+            .observer()
+            .observe(&auth(OWNER, false), &general)
+            .await
+            .unwrap();
+        assert_eq!(full, visible, "optimized list/board vs general projection");
+    }
+}

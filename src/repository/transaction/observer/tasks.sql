@@ -3,6 +3,7 @@ WITH permitted AS (
 ), __MATCHES__ records AS MATERIALIZED (
  SELECT r.id,r.project_id,p.name AS project,p.slug AS project_slug,v.title,v.priority,r.head_version,r.revision,r.updated_at_ms,r.archived_at_ms IS NOT NULL AS archived,
  run.id AS run_id,run.revision AS run_revision,run.state AS run_state,
+ json_type(fp.policy_json,'$.workflow') IS 'object' AS native_flow,
  run.id IS NOT NULL AND (
   run.state='PAUSED'
   OR EXISTS(SELECT 1 FROM work_items wi WHERE wi.run_id=run.id AND wi.project_id=r.project_id AND (wi.state IN ('BLOCKED','NEEDS_INPUT','PAUSED','RETRY_WAIT') OR wi.block_reason IS NOT NULL))
@@ -16,15 +17,22 @@ WITH permitted AS (
   WHEN run.id IS NULL OR run.state='CANCELLED' THEN 'TODO'
   WHEN run.state='DONE' THEN 'DONE'
   ELSE coalesce((
-   SELECT wi.phase FROM work_items wi
-   WHERE wi.project_id=r.project_id AND wi.run_id=run.id AND wi.state NOT IN ('DONE','CANCELLED')
-   ORDER BY CASE wi.phase WHEN 'DEVELOP' THEN 1 WHEN 'VALIDATE' THEN 2 WHEN 'REVIEW' THEN 3 WHEN 'DELIVER' THEN 4 ELSE 5 END, wi.id
-   LIMIT 1
+   SELECT phase FROM (
+    SELECT wi.phase,wi.id,
+     CASE wi.phase WHEN 'DEVELOP' THEN 1
+      WHEN 'VALIDATE' THEN 2 + (json_type(fp.policy_json,'$.workflow') IS 'object')
+      WHEN 'REVIEW' THEN 3 - (json_type(fp.policy_json,'$.workflow') IS 'object')
+      WHEN 'DELIVER' THEN 4 ELSE 5 END AS phase_rank
+    FROM work_items wi
+    WHERE wi.project_id=r.project_id AND wi.run_id=run.id AND wi.state NOT IN ('DONE','CANCELLED')
+    ORDER BY phase_rank,wi.id LIMIT 1
+   )
   ),'DELIVER')
  END AS stage
  FROM __SOURCE__ CROSS JOIN projects p ON p.id=r.project_id
  CROSS JOIN requirement_versions v ON (v.project_id,v.requirement_id,v.version)=(r.project_id,r.id,r.head_version)
  LEFT JOIN requirement_runs run ON run.id=(SELECT u.id FROM requirement_runs u WHERE u.project_id=r.project_id AND u.requirement_id=r.id AND u.requirement_version=r.head_version ORDER BY run_no DESC LIMIT 1)
+ LEFT JOIN project_policies fp ON fp.project_id=run.project_id AND fp.version=run.policy_version
  WHERE (?10 OR r.archived_at_ms IS NULL)
  AND (?3 IS NULL OR v.priority=?3)
  AND (?11 IS NULL OR (?11='HIGH' AND v.priority>=70) OR (?11='MEDIUM' AND v.priority>=40 AND v.priority<70) OR (?11='LOW' AND v.priority<40))
@@ -41,7 +49,13 @@ facets AS MATERIALIZED (
 selected_facets AS (SELECT * FROM facets WHERE __FACET_FILTER__),
 display AS (
  SELECT picked.*,
- (SELECT group_concat(phase,' / ') FROM (SELECT DISTINCT wi.phase FROM work_items wi WHERE wi.run_id=picked.run_id AND wi.project_id=picked.project_id AND wi.state NOT IN ('DONE','CANCELLED') ORDER BY wi.phase)) AS phases,
+ (SELECT group_concat(phase,' / ') FROM (
+   SELECT DISTINCT wi.phase,CASE wi.phase WHEN 'DEVELOP' THEN 1
+     WHEN 'VALIDATE' THEN 2 + picked.native_flow WHEN 'REVIEW' THEN 3 - picked.native_flow
+     WHEN 'DELIVER' THEN 4 ELSE 5 END AS phase_rank
+   FROM work_items wi WHERE wi.run_id=picked.run_id AND wi.project_id=picked.project_id AND wi.state NOT IN ('DONE','CANCELLED')
+   ORDER BY phase_rank
+ )) AS phases,
  (SELECT wi.state FROM work_items wi WHERE wi.run_id=picked.run_id AND wi.project_id=picked.project_id AND wi.phase=picked.stage ORDER BY CASE wi.state WHEN 'BLOCKED' THEN 1 WHEN 'NEEDS_INPUT' THEN 2 WHEN 'PAUSED' THEN 3 WHEN 'RETRY_WAIT' THEN 4 WHEN 'RUNNING' THEN 5 WHEN 'QUEUED' THEN 6 WHEN 'APPROVED' THEN 7 ELSE 8 END, wi.id LIMIT 1) AS work_state,
  (picked.run_id IS NOT NULL AND EXISTS(SELECT 1 FROM work_items wi JOIN executions e ON e.project_id=wi.project_id AND e.work_item_id=wi.id WHERE wi.project_id=picked.project_id AND wi.run_id=picked.run_id AND e.reconciliation_state='PENDING')) AS reconcile,
  (SELECT count(*) FROM decisions d WHERE d.project_id=picked.project_id AND d.run_id=picked.run_id AND d.state='OPEN') AS open_decisions,

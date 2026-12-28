@@ -18,6 +18,7 @@ AI Native SDLC control plane: durable executable requirements, task dispatch and
 - 用户在平台外进行需求分析，确认后冻结可执行需求；默认 `DEVELOP → REVIEW → VALIDATE（Test）→ DELIVER`，同一获得项目授权的真实 Agent 可分别领取开发、Review、Test，无需三个角色或换模型。
 - 默认 1 位批准者，不强制独立 Review/Test；可以显式启用独立 Review、独立 Test 或多位不同批准者。可信 Git、证据权威核验、租约、项目成员和 OWNER 交付授权保持，不以自述或角色名称代替真实证据。
 - 已冻结的旧工作流保留顺序和门禁；仅在满足实际候选、执行状态、双版本 CAS 等条件并经 OWNER 明确同意时迁移；不批量改写历史、不丢弃实际证据、不自动启动领取或交付。
+- 混合阶段 DAG 的列表/看板/状态分面和阶段串按每个 Run 的冻结工作流排序；当前策略更新不会改变旧 Run 的显示顺序。追加回归及原 10k WSS 性能实测通过（热筛选 P95 48.5ms、提交可见 P95 62.2ms、HWM 153500 KiB）。
 - [当前流程、MCP 客户端与迁移契约](docs/feat/ai-native-unified-agent/20261228/workflow.zh-CN.md)；旧文档中的强制独立与先验证后审查仅描述原流程，不是新建项目默认。云端候选真实端到端门禁已通过：Rust 75 项、Python 16 项、MCP/原流程及五个 AI-native 场景、实际 Release HTTP/WS 与 Chromium；10k 行热筛选 P95 48.2ms、提交到可见 P95 49.6ms，服务 HWM 175304 KiB（未改变原预算）。远端 CI、现役数据快照与正式部署仍需验证。
 
 ## Version 0.1.6 — 2026-12-28 · Rust 业务分层候选
